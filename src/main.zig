@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.17";
+const app_version = "0.1.18";
 const webtest_cache_gen_rev = "20260601_1";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -271,6 +271,7 @@ const NodeJson = struct {
     port: ?[]const u8 = null,
     naive_server: ?[]const u8 = null,
     naive_port: ?[]const u8 = null,
+    tuic_json: ?std.json.Value = null,
     hy2_server: ?[]const u8 = null,
     hy2_port: ?[]const u8 = null,
     anytls_server: ?[]const u8 = null,
@@ -6005,7 +6006,7 @@ fn parseNodeRecordFromDecodedOwnedJson(allocator: std.mem.Allocator, owned_json:
 
     const node_id = value._id orelse fallback_id;
     const protocol_info = protocolInfo(value.type orelse "", value.xray_prot orelse "");
-    const endpoint = effectiveEndpoint(value);
+    const endpoint = effectiveEndpoint(parsed.arena.allocator(), value);
     const source = value._source orelse "";
     const group = value.group orelse "";
     const source_tag = deriveSourceTag(group, source);
@@ -6551,10 +6552,33 @@ fn protocolInfo(type_id: []const u8, xray_prot: []const u8) struct { short: []co
     return .{ .short = "unknown", .label = "Unknown" };
 }
 
-fn effectiveEndpoint(value: NodeJson) struct { server: []const u8, port: []const u8 } {
+const NodeEndpoint = struct { server: []const u8, port: []const u8 };
+
+// Borrow from the node parse arena until NodeRecord copies the result.
+fn tuicEndpoint(arena: std.mem.Allocator, field: std.json.Value) ?NodeEndpoint {
+    if (field != .string) return null;
+    const text = std.mem.trim(u8, field.string, " \r\t\n");
+    if (text.len == 0) return null;
+    const raw = if (text[0] == '{') text else decodeBase64SmartAlloc(arena, text) catch return null;
+    const Address = struct { server: ?[]const u8 = null, ip: ?[]const u8 = null };
+    const Config = struct { server: ?[]const u8 = null, ip: ?[]const u8 = null, relay: Address = .{} };
+    const cfg = std.json.parseFromSliceLeaky(Config, arena, raw, .{ .ignore_unknown_fields = true }) catch return null;
+    const addr = cfg.server orelse cfg.relay.server orelse return null;
+    const colon = std.mem.lastIndexOfScalar(u8, addr, ':') orelse return null;
+    const host = std.mem.trim(u8, addr[0..colon], "[]");
+    const ip = cfg.ip orelse cfg.relay.ip orelse "";
+    return .{ .server = if (ip.len > 0) ip else host, .port = addr[colon + 1 ..] };
+}
+
+fn effectiveEndpoint(arena: std.mem.Allocator, value: NodeJson) NodeEndpoint {
     if (value.type) |type_id| {
         if (std.mem.eql(u8, type_id, "6")) {
             return .{ .server = value.naive_server orelse "", .port = value.naive_port orelse "" };
+        }
+        if (std.mem.eql(u8, type_id, "7")) {
+            if (value.tuic_json) |field| {
+                if (tuicEndpoint(arena, field)) |endpoint| return endpoint;
+            }
         }
         if (std.mem.eql(u8, type_id, "8")) {
             return .{ .server = value.hy2_server orelse "", .port = value.hy2_port orelse "" };
@@ -7234,4 +7258,24 @@ test "parse skipd list body" {
     try std.testing.expect(std.mem.eql(u8, parsed.command, "list"));
     try std.testing.expect(std.mem.eql(u8, parsed.key, "fss_node_order"));
     try std.testing.expect(std.mem.eql(u8, parsed.value, "1,2,3"));
+}
+
+test "TUIC endpoint cache handles legacy, native and pinned addresses" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const old = "{\"relay\":{\"server\":\"legacy.example:443\"}}";
+    const encoded = try base64EncodeAlloc(a, old);
+    const cases = [_]struct { raw: []const u8, host: []const u8, port: []const u8 }{
+        .{ .raw = old, .host = "legacy.example", .port = "443" },
+        .{ .raw = encoded, .host = "legacy.example", .port = "443" },
+        .{ .raw = "{\"server\":\"native.example:8443\"}", .host = "native.example", .port = "8443" },
+        .{ .raw = "{\"server\":\"[2001:db8::1]:443\"}", .host = "2001:db8::1", .port = "443" },
+        .{ .raw = "{\"relay\":{\"server\":\"old.example:443\"},\"server\":\"new.example:8443\",\"ip\":\"192.0.2.1\"}", .host = "192.0.2.1", .port = "8443" },
+    };
+    for (cases) |case| {
+        const endpoint = effectiveEndpoint(a, .{ .type = "7", .tuic_json = .{ .string = case.raw } });
+        try std.testing.expectEqualStrings(case.host, endpoint.server);
+        try std.testing.expectEqualStrings(case.port, endpoint.port);
+    }
 }
