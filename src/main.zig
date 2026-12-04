@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.18";
+const app_version = "0.1.19";
 const webtest_cache_gen_rev = "20260601_1";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -250,6 +250,16 @@ const SkipdBody = struct {
 };
 
 const NodeJson = struct {
+    v2ray_network: ?std.json.Value = null,
+    xray_network: ?std.json.Value = null,
+    v2ray_use_json: ?std.json.Value = null,
+    xray_use_json: ?std.json.Value = null,
+    v2ray_kcp_seed: ?std.json.Value = null,
+    xray_kcp_seed: ?std.json.Value = null,
+    v2ray_headtype_kcp: ?std.json.Value = null,
+    xray_headtype_kcp: ?std.json.Value = null,
+    xray_flow: ?std.json.Value = null,
+    xray_network_security: ?std.json.Value = null,
     _id: ?[]const u8 = null,
     _schema: ?u64 = null,
     _rev: ?u64 = null,
@@ -306,6 +316,7 @@ const NodeRecord = struct {
     rev: u64,
     created_at: u64,
     updated_at: u64,
+    retired_transport: bool,
     raw_json: []u8,
 
     fn deinit(self: *NodeRecord, allocator: std.mem.Allocator) void {
@@ -1424,6 +1435,7 @@ fn runSyncSource(allocator: std.mem.Allocator, state: *SchemaState, query: Query
             .rev = node.rev,
             .created_at = node.created_at,
             .updated_at = node.updated_at,
+            .retired_transport = node.retired_transport,
             .raw_json = try allocator.dupe(u8, node.raw_json),
         });
     }
@@ -2122,7 +2134,7 @@ fn keepLegacyTypeField(node_type: []const u8, key: []const u8) bool {
         return stringIn(key, &.{ "server", "port", "v2ray_uuid", "v2ray_alterid", "v2ray_security", "v2ray_network", "v2ray_headtype_tcp", "v2ray_headtype_kcp", "v2ray_kcp_seed", "v2ray_headtype_quic", "v2ray_grpc_mode", "v2ray_grpc_authority", "v2ray_network_path", "v2ray_network_host", "v2ray_network_security", "v2ray_network_security_ai", "v2ray_network_security_alpn_h2", "v2ray_network_security_alpn_http", "v2ray_network_security_sni", "v2ray_mux_concurrency", "v2ray_json", "v2ray_use_json", "v2ray_mux_enable" });
     }
     if (std.mem.eql(u8, node_type, "4")) {
-        return stringIn(key, &.{ "server", "port", "xray_uuid", "xray_alterid", "xray_prot", "xray_encryption", "xray_flow", "xray_network", "xray_headtype_tcp", "xray_headtype_kcp", "xray_kcp_seed", "xray_headtype_quic", "xray_grpc_mode", "xray_grpc_authority", "xray_xhttp_mode", "xray_network_path", "xray_network_host", "xray_network_security", "xray_network_security_ai", "xray_network_security_alpn_h2", "xray_network_security_alpn_http", "xray_network_security_sni", "xray_pcs", "xray_vcn", "xray_fingerprint", "xray_publickey", "xray_shortid", "xray_spiderx", "xray_show", "xray_json", "xray_use_json" });
+        return stringIn(key, &.{ "server", "port", "xray_uuid", "xray_alterid", "xray_prot", "xray_encryption", "xray_flow", "xray_network", "xray_headtype_tcp", "xray_headtype_kcp", "xray_kcp_seed", "xray_headtype_quic", "xray_grpc_mode", "xray_grpc_authority", "xray_xhttp_mode", "xray_xhttp_extra", "xray_fm", "xray_network_path", "xray_network_host", "xray_network_security", "xray_network_security_ai", "xray_network_security_alpn_h2", "xray_network_security_alpn_http", "xray_network_security_sni", "xray_pcs", "xray_vcn", "xray_fingerprint", "xray_publickey", "xray_shortid", "xray_spiderx", "xray_show", "xray_json", "xray_use_json" });
     }
     if (std.mem.eql(u8, node_type, "5")) {
         return stringIn(key, &.{ "server", "port", "trojan_ai", "trojan_uuid", "trojan_sni", "trojan_pcs", "trojan_vcn", "trojan_tfo", "trojan_plugin", "trojan_obfs", "trojan_obfshost", "trojan_obfsuri" });
@@ -2654,6 +2666,7 @@ fn cloneNodeSlice(allocator: std.mem.Allocator, nodes: []const NodeRecord) ![]No
             .rev = node.rev,
             .created_at = node.created_at,
             .updated_at = node.updated_at,
+            .retired_transport = node.retired_transport,
             .raw_json = try allocator.dupe(u8, node.raw_json),
         });
     }
@@ -2764,6 +2777,14 @@ fn stripNullJsonValue(allocator: std.mem.Allocator, value: *std.json.Value) !voi
         },
         else => {},
     }
+}
+
+fn putXrayFormObject(arena: std.mem.Allocator, parent: *std.json.Value, key: []const u8, raw: ?[]const u8) !void {
+    const text = raw orelse return;
+    if (text.len == 0) return;
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
+    if (value != .object) return error.InvalidXrayFormObject;
+    try parent.object.put(key, value);
 }
 
 fn writePrettyJsonStripNullsFile(allocator: std.mem.Allocator, path: []const u8, content: []const u8) !void {
@@ -3894,11 +3915,12 @@ fn writeJsonIndexFile(allocator: std.mem.Allocator, dir_path: []const u8, nodes:
         else
             try allocator.dupe(u8, node.type_id);
         defer allocator.free(type_padded);
-        try writer.print("{s}|{s}|{s}|{s}\n", .{
+        try writer.print("{s}|{s}|{s}|{s}{s}\n", .{
             node.id,
             type_padded,
             if (ss_obfs) |value| value else "",
             if (method) |value| value else "",
+            if (node.retired_transport) "|retired" else "",
         });
     }
     const path = try std.fmt.allocPrint(allocator, "{s}/nodes_index.txt", .{dir_path});
@@ -5535,7 +5557,25 @@ fn buildWebtestXrayNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
         },
     );
     defer allocator.free(out_json);
-    try writePrettyJsonStripNullsFile(allocator, out_path, out_json);
+    const extra = try extractStringFieldAlloc(allocator, node.raw_json, "xray_xhttp_extra");
+    defer if (extra) |v| allocator.free(v);
+    const fm = try extractStringFieldAlloc(allocator, node.raw_json, "xray_fm");
+    defer if (fm) |v| allocator.free(v);
+    if ((extra orelse "").len == 0 and (fm orelse "").len == 0) {
+        try writePrettyJsonStripNullsFile(allocator, out_path, out_json);
+    } else {
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var doc = try std.json.parseFromSliceLeaky(std.json.Value, arena, out_json, .{});
+        try stripNullJsonValue(arena, &doc);
+        const stream = doc.object.getPtr("streamSettings").?;
+        if (stream.object.getPtr("xhttpSettings")) |settings| {
+            try putXrayFormObject(arena, settings, "extra", extra);
+        }
+        try putXrayFormObject(arena, stream, "finalmask", fm);
+        try writeFileAtomic(out_path, try std.json.Stringify.valueAlloc(arena, doc, .{ .whitespace = .indent_2 }));
+    }
 
     const meta = try std.fmt.allocPrint(
         allocator,
@@ -5810,6 +5850,7 @@ fn buildWebtestAnyTlsNative(allocator: std.mem.Allocator, node: NodeRecord, node
 }
 
 fn isWebtestXrayLike(node: NodeRecord) bool {
+    if (node.retired_transport) return false;
     return std.mem.eql(u8, node.type_id, "0") or
         std.mem.eql(u8, node.type_id, "3") or
         std.mem.eql(u8, node.type_id, "4") or
@@ -5818,6 +5859,7 @@ fn isWebtestXrayLike(node: NodeRecord) bool {
 }
 
 fn isShuntRuntimeSupported(node: NodeRecord) bool {
+    if (node.retired_transport) return false;
     if (std.mem.eql(u8, node.type_id, "0")) {
         return shuntSupportsSsObfs(node.raw_json);
     }
@@ -5999,6 +6041,26 @@ fn parseNodeRecordFromRawJson(allocator: std.mem.Allocator, raw_json: []const u8
     return try parseNodeRecordFromDecodedOwnedJson(allocator, owned, "");
 }
 
+fn xrayFieldText(value: ?std.json.Value) []const u8 {
+    const v = value orelse return "";
+    return if (v == .string) v.string else "";
+}
+
+fn retiredFormTransport(node: NodeJson) bool {
+    const typ = node.type orelse return false;
+    const x = std.mem.eql(u8, typ, "4");
+    if (!x and !std.mem.eql(u8, typ, "3")) return false;
+    const custom = (if (x) node.xray_use_json else node.v2ray_use_json) orelse std.json.Value.null;
+    if ((custom == .bool and custom.bool) or (custom == .integer and custom.integer == 1) or std.mem.eql(u8, xrayFieldText(custom), "1")) return false;
+    const net = xrayFieldText(if (x) node.xray_network else node.v2ray_network);
+    if (stringIn(net, &.{ "h2", "h3", "http", "quic" })) return true;
+    if (std.mem.eql(u8, net, "kcp")) {
+        const header = xrayFieldText(if (x) node.xray_headtype_kcp else node.v2ray_headtype_kcp);
+        if (!stringIn(header, &.{ "", "none" }) or xrayFieldText(if (x) node.xray_kcp_seed else node.v2ray_kcp_seed).len != 0) return true;
+    }
+    return x and (std.mem.eql(u8, xrayFieldText(node.xray_network_security), "xtls") or !stringIn(xrayFieldText(node.xray_flow), &.{ "", "xtls-rprx-vision", "xtls-rprx-vision-udp443" }));
+}
+
 fn parseNodeRecordFromDecodedOwnedJson(allocator: std.mem.Allocator, owned_json: []u8, fallback_id: []const u8) !NodeRecord {
     var parsed = try std.json.parseFromSlice(NodeJson, allocator, owned_json, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
@@ -6013,6 +6075,7 @@ fn parseNodeRecordFromDecodedOwnedJson(allocator: std.mem.Allocator, owned_json:
 
     return .{
         .id = try allocator.dupe(u8, node_id),
+        .retired_transport = retiredFormTransport(value),
         .type_id = try allocator.dupe(u8, value.type orelse ""),
         .protocol = try allocator.dupe(u8, protocol_info.short),
         .protocol_label = try allocator.dupe(u8, protocol_info.label),
@@ -6793,6 +6856,7 @@ fn findOrCreateWebtestGroup(allocator: std.mem.Allocator, groups: *std.ArrayList
 }
 
 fn webtestGroupTagAlloc(allocator: std.mem.Allocator, node: NodeRecord) ![]u8 {
+    if (node.retired_transport) return allocator.dupe(u8, "retired");
     if (std.mem.eql(u8, node.type_id, "0")) {
         const ss_obfs = try extractStringFieldAlloc(allocator, node.raw_json, "ss_obfs");
         defer if (ss_obfs) |value| allocator.free(value);
@@ -7278,4 +7342,25 @@ test "TUIC endpoint cache handles legacy, native and pinned addresses" {
         try std.testing.expectEqualStrings(case.host, endpoint.server);
         try std.testing.expectEqualStrings(case.port, endpoint.port);
     }
+}
+
+
+test "webtest excludes obsolete form transports without filtering Xray JSON or TLS ALPN" {
+    try std.testing.expect(retiredFormTransport(.{ .type = "4", .xray_network = .{ .string = "quic" } }));
+    try std.testing.expect(retiredFormTransport(.{ .type = "3", .v2ray_network = .{ .string = "http" } }));
+    try std.testing.expect(!retiredFormTransport(.{ .type = "4", .xray_network = .{ .string = "h2" }, .xray_use_json = .{ .string = "1" } }));
+    try std.testing.expect(!retiredFormTransport(.{ .type = "4", .xray_network = .{ .string = "grpc" } }));
+    try std.testing.expect(retiredFormTransport(.{ .type = "4", .xray_network = .{ .string = "kcp" }, .xray_kcp_seed = .{ .string = "old" } }));
+}
+
+test "Xray webtest objects preserve nested null and integer values" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: std.json.Value = .{ .object = std.json.ObjectMap.init(arena) };
+    try putXrayFormObject(arena, &parent, "extra", "{\"n\":9007199254740993,\"nested\":{\"nil\":null}}");
+    const extra = parent.object.get("extra").?.object;
+    try std.testing.expectEqual(@as(i64, 9007199254740993), extra.get("n").?.integer);
+    try std.testing.expect(extra.get("nested").?.object.get("nil").? == .null);
+    try std.testing.expectError(error.InvalidXrayFormObject, putXrayFormObject(arena, &parent, "finalmask", "[]"));
 }
