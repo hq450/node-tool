@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.16";
+const app_version = "0.1.17";
 const webtest_cache_gen_rev = "20260601_1";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -456,6 +456,7 @@ const tracked_plan_fields = [_][]const u8{
     "naive_port",
     "hy2_server",
     "hy2_port",
+    "hy2_hop_interval",
     "hy2_sni",
     "hy2_obfs",
     "hy2_up",
@@ -2132,7 +2133,7 @@ fn keepLegacyTypeField(node_type: []const u8, key: []const u8) bool {
         return std.mem.eql(u8, key, "tuic_json");
     }
     if (std.mem.eql(u8, node_type, "8")) {
-        return stringIn(key, &.{ "hy2_server", "hy2_port", "hy2_pass", "hy2_up", "hy2_dl", "hy2_obfs", "hy2_obfs_pass", "hy2_sni", "hy2_pcs", "hy2_vcn", "hy2_ai", "hy2_tfo", "hy2_cg" });
+        return stringIn(key, &.{ "hy2_server", "hy2_port", "hy2_hop_interval", "hy2_pass", "hy2_up", "hy2_dl", "hy2_obfs", "hy2_obfs_pass", "hy2_sni", "hy2_pcs", "hy2_vcn", "hy2_ai", "hy2_tfo", "hy2_cg" });
     }
     if (std.mem.eql(u8, node_type, "9")) {
         return stringIn(key, &.{ "anytls_server", "anytls_port", "anytls_pass", "anytls_sni", "anytls_ai" });
@@ -2883,7 +2884,7 @@ fn allocHy2Congestion(allocator: std.mem.Allocator, up: ?[]const u8, dl: ?[]cons
     return try allocator.dupe(u8, "bbr");
 }
 
-fn allocHy2FinalmaskJson(allocator: std.mem.Allocator, up: ?[]const u8, dl: ?[]const u8, cg: ?[]const u8, hy2_port_value: []const u8, has_port_range: bool, obfs: ?[]const u8, obfs_pass: ?[]const u8) ![]u8 {
+fn allocHy2FinalmaskJson(allocator: std.mem.Allocator, up: ?[]const u8, dl: ?[]const u8, cg: ?[]const u8, hy2_port_value: []const u8, hop_interval: u31, has_port_range: bool, obfs: ?[]const u8, obfs_pass: ?[]const u8) ![]u8 {
     const has_up = up != null and up.?.len > 0;
     const has_dl = dl != null and dl.?.len > 0;
     const has_obfs = obfs != null and std.mem.eql(u8, obfs.?, "1") and obfs_pass != null and obfs_pass.?.len > 0;
@@ -2923,7 +2924,7 @@ fn allocHy2FinalmaskJson(allocator: std.mem.Allocator, up: ?[]const u8, dl: ?[]c
         }
         if (has_port_range) {
             if (wrote_quic_param) try writer.writeAll(", ");
-            try writer.print("\"udpHop\": {{\"ports\": \"{s}\", \"interval\": 30}}", .{hy2_port_value});
+            try writer.print("\"udpHop\": {{\"ports\": \"{s}\", \"interval\": {d}}}", .{ hy2_port_value, hop_interval });
         }
         try writer.writeByte('}');
         wrote_field = true;
@@ -5659,7 +5660,12 @@ fn buildWebtestHy2Native(allocator: std.mem.Allocator, node: NodeRecord, node_di
     else
         try allocator.dupe(u8, hy2_port_value);
     defer allocator.free(settings_port_literal);
-    const finalmask_value = try allocHy2FinalmaskJson(allocator, up, dl, cg, hy2_port_value, has_port_range, obfs, obfs_pass);
+    const interval_text = try extractStringFieldAlloc(allocator, node.raw_json, "hy2_hop_interval");
+    defer if (interval_text) |value| allocator.free(value);
+    const seconds = interval_text orelse "";
+    const interval: u31 = if (seconds.len == 0) 30 else try std.fmt.parseInt(u31, seconds, 10);
+    if (interval < 5) return error.InvalidHopInterval;
+    const finalmask_value = try allocHy2FinalmaskJson(allocator, up, dl, cg, hy2_port_value, interval, has_port_range, obfs, obfs_pass);
     defer allocator.free(finalmask_value);
     const out_json = try std.fmt.allocPrint(
         allocator,
