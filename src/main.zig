@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.19";
+const app_version = "0.1.20";
 const webtest_cache_gen_rev = "20260601_1";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -6103,6 +6103,25 @@ fn parseNodeRecordFromDecodedOwnedJson(allocator: std.mem.Allocator, owned_json:
     };
 }
 
+// Compare all business and ownership fields, including fields unknown to this version.
+// An identity hash alone excludes name/group/mode and cannot establish equality.
+fn nodeConfigBytes(arena: std.mem.Allocator, root: std.json.Value) ![]u8 {
+    var fields = try root.object.clone();
+    for ([_][]const u8{
+        "_rev",              "_updated_at",         "_created_at", "_migrated_from", "_identity", "_identity_ver",
+        "_identity_primary", "_identity_secondary", "server_ip",   "latency",        "ping",
+    }) |key| _ = fields.swapRemove(key);
+    var out = std.ArrayList(u8){};
+    try writeCanonicalValue(arena, out.writer(arena), .{ .object = fields }, false, 0);
+    return try out.toOwnedSlice(arena);
+}
+
+fn sameStoredNodeConfig(arena: std.mem.Allocator, node: *const NodeRecord, candidate: std.json.Value) !bool {
+    var old = try std.json.parseFromSlice(std.json.Value, arena, node.raw_json, .{});
+    try normalizeNodeDefaultFields(arena, &old.value.object);
+    return std.mem.eql(u8, try nodeConfigBytes(arena, old.value), try nodeConfigBytes(arena, candidate));
+}
+
 fn normalizeNodeJsonForWriteAlloc(allocator: std.mem.Allocator, raw_json: []const u8, assigned_id: []const u8, source_override: ?[]const u8, existing_node: ?*const NodeRecord) ![]u8 {
     if (existing_node) |node| {
         if (std.mem.eql(u8, node.id, assigned_id) and source_override == null and std.mem.eql(u8, raw_json, node.raw_json)) {
@@ -6157,6 +6176,21 @@ fn normalizeNodeJsonForWriteAlloc(allocator: std.mem.Allocator, raw_json: []cons
         if (std.mem.eql(u8, source_scope, "local")) source_url_hash = "";
     }
 
+    try jsonPutString(arena, obj, "_id", assigned_id);
+    try jsonPutInteger(obj, "_schema", 2);
+    try jsonPutString(arena, obj, "_b64_mode", "raw");
+    try jsonPutString(arena, obj, "_source", source);
+    try jsonPutString(arena, obj, "_profile_id", profile_id);
+    try jsonPutString(arena, obj, "_airport_identity", airport_identity);
+    try jsonPutString(arena, obj, "_source_scope", source_scope);
+    try jsonPutString(arena, obj, "_source_url_hash", source_url_hash);
+
+    if (existing_node) |node| {
+        if (node.identity.len != 0 and try sameStoredNodeConfig(arena, node, root.*)) {
+            return try allocator.dupe(u8, node.raw_json);
+        }
+    }
+
     const primary_input = try std.fmt.allocPrint(arena, "{s}\x1f{s}", .{ source_scope, name });
     const identity_primary = try hashShellStyleHex8Alloc(allocator, primary_input);
     defer allocator.free(identity_primary);
@@ -6165,15 +6199,7 @@ fn normalizeNodeJsonForWriteAlloc(allocator: std.mem.Allocator, raw_json: []cons
     const identity_secondary = try hashShellStyleHex8Alloc(allocator, secondary_payload);
     defer allocator.free(identity_secondary);
 
-    try jsonPutString(arena, obj, "_id", assigned_id);
-    try jsonPutInteger(obj, "_schema", 2);
     try jsonPutInteger(obj, "_rev", if (existing_node) |node| @as(i64, @intCast(node.rev + 1)) else @as(i64, 1));
-    try jsonPutString(arena, obj, "_b64_mode", "raw");
-    try jsonPutString(arena, obj, "_source", source);
-    try jsonPutString(arena, obj, "_profile_id", profile_id);
-    try jsonPutString(arena, obj, "_airport_identity", airport_identity);
-    try jsonPutString(arena, obj, "_source_scope", source_scope);
-    try jsonPutString(arena, obj, "_source_url_hash", source_url_hash);
     try jsonPutString(arena, obj, "_identity_primary", identity_primary);
     try jsonPutString(arena, obj, "_identity_secondary", identity_secondary);
     const identity = try std.fmt.allocPrint(arena, "{s}_{s}", .{ identity_primary, identity_secondary });
@@ -7363,4 +7389,33 @@ test "Xray webtest objects preserve nested null and integer values" {
     try std.testing.expectEqual(@as(i64, 9007199254740993), extra.get("n").?.integer);
     try std.testing.expect(extra.get("nested").?.object.get("nil").? == .null);
     try std.testing.expectError(error.InvalidXrayFormObject, putXrayFormObject(arena, &parent, "finalmask", "[]"));
+}
+
+test "unchanged subscription reuses original bytes and meaningful edits advance the revision" {
+    const a = std.testing.allocator;
+    const input =
+        \\{"type":"4","name":"one","_profile_id":"p","group":"g","extension":{"b":2,"a":1}}
+    ;
+    const stored = try normalizeNodeJsonForWriteAlloc(a, input, "17", "subscribe", null);
+    defer a.free(stored);
+    var record = try parseNodeRecordFromRawJson(a, stored);
+    defer record.deinit(a);
+    const reordered =
+        \\{"extension":{"a":1,"b":2},"_profile_id":"p","type":"4","name":"one","group":"g","xray_grpc_mode":"gun","latency":"42","_rev":100}
+    ;
+    const same = try normalizeNodeJsonForWriteAlloc(a, reordered, "17", "subscribe", &record);
+    defer a.free(same);
+    try std.testing.expectEqualStrings(stored, same);
+    for ([_][]const u8{ "name", "mode", "group", "_profile_id", "extension", "xray_network_security_sni" }) |field| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, input, .{});
+        defer parsed.deinit();
+        try parsed.value.object.put(field, .{ .string = "changed" });
+        const raw = try renderCompactJsonAlloc(a, parsed.value);
+        defer a.free(raw);
+        const changed = try normalizeNodeJsonForWriteAlloc(a, raw, "17", "subscribe", &record);
+        defer a.free(changed);
+        var next = try parseNodeRecordFromRawJson(a, changed);
+        defer next.deinit(a);
+        try std.testing.expectEqual(record.rev + 1, next.rev);
+    }
 }
