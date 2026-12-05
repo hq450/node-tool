@@ -1,7 +1,7 @@
 const std = @import("std");
 
-const app_version = "0.1.20";
-const webtest_cache_gen_rev = "20260601_1";
+const app_version = "0.1.21";
+const webtest_cache_gen_rev = "20261205_anytls";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
 const skipd_header_prefix = 16;
@@ -476,6 +476,11 @@ const tracked_plan_fields = [_][]const u8{
     "anytls_server",
     "anytls_port",
     "anytls_sni",
+    "anytls_no_reuse",
+    "anytls_dial_timeout",
+    "anytls_idle_check",
+    "anytls_idle_timeout",
+    "anytls_min_idle",
 };
 
 const PlanFieldChange = struct {
@@ -2149,7 +2154,7 @@ fn keepLegacyTypeField(node_type: []const u8, key: []const u8) bool {
         return stringIn(key, &.{ "hy2_server", "hy2_port", "hy2_hop_interval", "hy2_pass", "hy2_up", "hy2_dl", "hy2_obfs", "hy2_obfs_pass", "hy2_sni", "hy2_pcs", "hy2_vcn", "hy2_ai", "hy2_tfo", "hy2_cg" });
     }
     if (std.mem.eql(u8, node_type, "9")) {
-        return stringIn(key, &.{ "anytls_server", "anytls_port", "anytls_pass", "anytls_sni", "anytls_ai" });
+        return stringIn(key, &.{ "anytls_server", "anytls_port", "anytls_pass", "anytls_sni", "anytls_no_reuse", "anytls_dial_timeout", "anytls_idle_check", "anytls_idle_timeout", "anytls_min_idle", "anytls_ai" });
     }
     return false;
 }
@@ -5747,6 +5752,33 @@ fn buildWebtestHy2Native(allocator: std.mem.Allocator, node: NodeRecord, node_di
     return true;
 }
 
+fn anytlsExtraArgs(a: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var args: std.ArrayList(u8) = .empty;
+    errdefer args.deinit(a);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer parsed.deinit();
+    inline for ([_]struct { field: []const u8, flag: []const u8, min: u32, max: u32 }{
+        .{ .field = "anytls_no_reuse", .flag = "no-reuse", .min = 0, .max = 1 },
+        .{ .field = "anytls_dial_timeout", .flag = "dial-timeout", .min = 1, .max = 3600 },
+        .{ .field = "anytls_idle_check", .flag = "idle-session-check-interval", .min = 6, .max = 86400 },
+        .{ .field = "anytls_idle_timeout", .flag = "idle-session-timeout", .min = 6, .max = 86400 },
+        .{ .field = "anytls_min_idle", .flag = "min-idle-session", .min = 0, .max = 32 },
+    }) |opt| {
+        if (parsed.value.object.get(opt.field)) |val| {
+            if (val != .string) return error.InvalidAnyTlsOption;
+            if (val.string.len > 0) {
+                for (val.string) |c| if (!std.ascii.isDigit(c)) return error.InvalidAnyTlsOption;
+                const n = std.fmt.parseUnsigned(u32, val.string, 10) catch return error.InvalidAnyTlsOption;
+                if (n < opt.min or n > opt.max) return error.InvalidAnyTlsOption;
+                if (comptime std.mem.eql(u8, opt.flag, "no-reuse")) {
+                    if (n == 1) try args.appendSlice(a, " --no-reuse");
+                } else try args.writer(a).print(" --{s} {d}", .{ opt.flag, n });
+            }
+        }
+    }
+    return args.toOwnedSlice(a);
+}
+
 fn anytlsServerAddrAlloc(allocator: std.mem.Allocator, server: []const u8, port: []const u8) ![]u8 {
     if (std.mem.indexOfScalar(u8, server, ':') != null and !(std.mem.startsWith(u8, server, "[") and std.mem.endsWith(u8, server, "]"))) {
         return try std.fmt.allocPrint(allocator, "[{s}]:{s}", .{ server, port });
@@ -5817,14 +5849,16 @@ fn buildWebtestAnyTlsNative(allocator: std.mem.Allocator, node: NodeRecord, node
     try writeFileAtomic(out_path, out_json);
     try writeFileAtomic(pass_path, anytls_pass.?);
 
+    const extra_args = try anytlsExtraArgs(allocator, node.raw_json);
+    defer allocator.free(extra_args);
     const start_script = try std.fmt.allocPrint(
         allocator,
         "#!/bin/sh\n" ++
             "pid_file={s}\n" ++
             "if [ -s \"$pid_file\" ]; then kill \"$(cat \"$pid_file\")\" >/dev/null 2>&1 || true; rm -f \"$pid_file\"; fi\n" ++
-            "\"/koolshare/bin/anytls-zig\" -server {s} --password-file {s} -l {s}{s}{s} >/dev/null 2>&1 &\n" ++
+            "\"/koolshare/bin/anytls-zig\" -server {s} --password-file {s} -l {s}{s}{s}{s} >/dev/null 2>&1 &\n" ++
             "echo $! > \"$pid_file\"\n",
-        .{ pid_path_q, server_addr_q, pass_path_q, listen_q, sni_arg, verify_arg },
+        .{ pid_path_q, server_addr_q, pass_path_q, listen_q, sni_arg, verify_arg, extra_args },
     );
     defer allocator.free(start_script);
     try writeExecutableFileAtomic(start_path, start_script);
@@ -5885,7 +5919,7 @@ fn resolveRuntimeArtifactProfile(value: ?[]const u8) !RuntimeArtifactProfile {
 
 fn runtimeArtifactProfileAcceptsNode(profile: RuntimeArtifactProfile, node: NodeRecord) bool {
     return switch (profile) {
-        .webtest => isWebtestXrayLike(node),
+        .webtest => isWebtestXrayLike(node) or (std.mem.eql(u8, node.type_id, "9") and fileExists("/koolshare/bin/anytls-zig")),
         .shunt => isShuntRuntimeSupported(node),
     };
 }
@@ -7336,6 +7370,7 @@ test "legacy migration fills empty enum defaults" {
     const json = try buildLegacyNodeJsonAlloc(std.testing.allocator, arena, &draft, &.{}, nowMs(), &stats);
     defer std.testing.allocator.free(json);
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+
     defer parsed.deinit();
     const obj = parsed.value.object;
     try std.testing.expect(std.mem.eql(u8, obj.get("ss_obfs").?.string, "0"));
@@ -7369,7 +7404,6 @@ test "TUIC endpoint cache handles legacy, native and pinned addresses" {
         try std.testing.expectEqualStrings(case.port, endpoint.port);
     }
 }
-
 
 test "webtest excludes obsolete form transports without filtering Xray JSON or TLS ALPN" {
     try std.testing.expect(retiredFormTransport(.{ .type = "4", .xray_network = .{ .string = "quic" } }));
@@ -7418,4 +7452,19 @@ test "unchanged subscription reuses original bytes and meaningful edits advance 
         defer next.deinit(a);
         try std.testing.expectEqual(record.rev + 1, next.rev);
     }
+}
+
+test "AnyTLS native hooks validate and canonicalize optional parameters" {
+    const a = std.testing.allocator;
+    const defaults = try anytlsExtraArgs(a, "{}");
+    defer a.free(defaults);
+    try std.testing.expectEqualStrings("", defaults);
+    const custom = try anytlsExtraArgs(a,
+        \\{"anytls_no_reuse":"1","anytls_dial_timeout":"07","anytls_min_idle":"0"}
+    );
+    defer a.free(custom);
+    try std.testing.expectEqualStrings(" --no-reuse --dial-timeout 7 --min-idle-session 0", custom);
+    try std.testing.expectError(error.InvalidAnyTlsOption, anytlsExtraArgs(a,
+        \\{"anytls_idle_timeout":"3"}
+    ));
 }
