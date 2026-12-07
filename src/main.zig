@@ -1,7 +1,7 @@
 const std = @import("std");
 
-const app_version = "0.1.21";
-const webtest_cache_gen_rev = "20261205_anytls";
+const app_version = "0.1.22";
+const webtest_cache_gen_rev = "20261207_ss_http_upgrade";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
 const skipd_header_prefix = 16;
@@ -2895,7 +2895,7 @@ fn allocSsHttpObfsTcpSettingsJson(allocator: std.mem.Allocator, host: ?[]const u
     if (host) |value| {
         if (value.len > 0) try writeJsonString(writer, value);
     }
-    try writer.writeAll("],\"User-Agent\":[\"Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/55.0.2883.75 Safari/537.36\"],\"Accept-Encoding\":[\"gzip, deflate\"],\"Connection\":[\"keep-alive\"],\"Pragma\":[\"no-cache\"]}}}}");
+    try writer.writeAll("],\"User-Agent\":[\"Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/55.0.2883.75 Safari/537.36\"],\"Accept-Encoding\":[\"gzip, deflate\"],\"Connection\":[\"Upgrade\"],\"Upgrade\":[\"websocket\"],\"Pragma\":[\"no-cache\"]}}}}");
     return try out.toOwnedSlice(allocator);
 }
 
@@ -7467,4 +7467,23 @@ test "AnyTLS native hooks validate and canonicalize optional parameters" {
     try std.testing.expectError(error.InvalidAnyTlsOption, anytlsExtraArgs(a,
         \\{"anytls_idle_timeout":"3"}
     ));
+}
+
+test "SS HTTP obfs emits the simple-obfs upgrade headers with optional Host" {
+    const a = std.testing.allocator;
+    for ([_]?[]const u8{ null, "example.test" }) |host| {
+        const settings = try allocSsHttpObfsTcpSettingsJson(a, host);
+        defer a.free(settings);
+        const json = try std.json.parseFromSlice(std.json.Value, a, settings, .{});
+        defer json.deinit();
+        const headers = json.value.object.get("header").?.object.get("request").?.object.get("headers").?.object;
+        try std.testing.expectEqualStrings("Upgrade", headers.get("Connection").?.array.items[0].string);
+        try std.testing.expectEqualStrings("websocket", headers.get("Upgrade").?.array.items[0].string);
+        const hosts = headers.get("Host").?.array.items;
+        if (host) |value| {
+            try std.testing.expectEqualStrings(value, hosts[0].string);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), hosts.len);
+        }
+    }
 }
