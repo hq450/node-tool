@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.24";
+const app_version = "0.1.25";
 const webtest_cache_gen_rev = "20261207_ss_http_upgrade";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -4257,7 +4257,10 @@ fn buildWebtestObfsStartPortMap(allocator: std.mem.Allocator, ids_file: []const 
         const node = nodes[idx];
         if (std.mem.eql(u8, node.type_id, "0")) {
             if (!containsSsTlsObfs(node.raw_json)) continue;
-        } else if (!std.mem.eql(u8, node.type_id, "9")) {
+        } else if (!std.mem.eql(u8, node.type_id, "1") and
+            !std.mem.eql(u8, node.type_id, "7") and
+            !std.mem.eql(u8, node.type_id, "9"))
+        {
             continue;
         }
         try obfs_ids.append(allocator, node.id);
@@ -4785,6 +4788,9 @@ fn buildWebtestNodeArtifactNative(allocator: std.mem.Allocator, node: NodeRecord
     if (std.mem.eql(u8, node.type_id, "0")) {
         return try buildWebtestSsNative(allocator, node, node_dir, meta_dir, runtime_cfg, obfs_start_ports.get(node.id));
     }
+    if (std.mem.eql(u8, node.type_id, "1")) {
+        return try buildWebtestSsrNative(allocator, node, node_dir, meta_dir, runtime_cfg, obfs_start_ports.get(node.id));
+    }
     if (std.mem.eql(u8, node.type_id, "3")) {
         return try buildWebtestVmessNative(allocator, node, node_dir, meta_dir, runtime_cfg);
     }
@@ -4793,6 +4799,9 @@ fn buildWebtestNodeArtifactNative(allocator: std.mem.Allocator, node: NodeRecord
     }
     if (std.mem.eql(u8, node.type_id, "5")) {
         return try buildWebtestTrojanNative(allocator, node, node_dir, meta_dir, runtime_cfg);
+    }
+    if (std.mem.eql(u8, node.type_id, "7")) {
+        return try buildWebtestTuicNative(allocator, node, node_dir, meta_dir, runtime_cfg, obfs_start_ports.get(node.id));
     }
     if (std.mem.eql(u8, node.type_id, "8")) {
         return try buildWebtestHy2Native(allocator, node, node_dir, meta_dir, runtime_cfg);
@@ -4884,6 +4893,28 @@ fn webtestNativeFallbackReason(allocator: std.mem.Allocator, node: NodeRecord, o
         const password = try extractStringFieldAlloc(allocator, node.raw_json, "trojan_uuid");
         defer if (password) |value| allocator.free(value);
         if (password == null or password.?.len == 0) return "trojan_password_missing";
+        return "native_supported";
+    }
+    if (std.mem.eql(u8, node.type_id, "1")) {
+        const method = try extractStringFieldAlloc(allocator, node.raw_json, "method");
+        defer if (method) |value| allocator.free(value);
+        const password = try extractStringFieldAlloc(allocator, node.raw_json, "password");
+        defer if (password) |value| allocator.free(value);
+        if (node.server.len == 0 or node.port.len == 0) return "ssr_missing_server_or_port";
+        if (method == null or method.?.len == 0 or password == null or password.?.len == 0) return "ssr_missing_method_or_password";
+        if (obfs_start_port == null) return "ssr_port_unavailable";
+        return "native_supported";
+    }
+    if (std.mem.eql(u8, node.type_id, "7")) {
+        const tuic_raw = try extractTuicConfigJsonAlloc(allocator, node.raw_json);
+        defer if (tuic_raw) |value| allocator.free(value);
+        if (tuic_raw == null or tuic_raw.?.len == 0) return "tuic_json_missing";
+        if (obfs_start_port == null) return "tuic_port_unavailable";
+        const listen_probe = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{obfs_start_port.?});
+        defer allocator.free(listen_probe);
+        const normalized = buildTuicShuntRuntimeJsonAlloc(allocator, tuic_raw.?, listen_probe) catch return "tuic_json_invalid";
+        if (normalized == null) return "tuic_json_invalid";
+        allocator.free(normalized.?);
         return "native_supported";
     }
     if (std.mem.eql(u8, node.type_id, "8")) {
@@ -5928,6 +5959,284 @@ fn buildWebtestAnyTlsNative(allocator: std.mem.Allocator, node: NodeRecord, node
     return true;
 }
 
+fn buildWebtestSsrNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir: []const u8, meta_dir: []const u8, runtime_cfg: WebtestRuntimeConfig, start_port_opt: ?u16) !bool {
+    const start_port = start_port_opt orelse return false;
+    if (node.server.len == 0 or node.port.len == 0) return false;
+    const server_port_num = std.fmt.parseUnsigned(u16, node.port, 10) catch return false;
+    if (server_port_num == 0) return false;
+    const method = try extractStringFieldAlloc(allocator, node.raw_json, "method");
+    defer if (method) |value| allocator.free(value);
+    const password = try extractStringFieldAlloc(allocator, node.raw_json, "password");
+    defer if (password) |value| allocator.free(value);
+    if (method == null or method.?.len == 0 or password == null or password.?.len == 0) return false;
+
+    const rss_protocol = try extractStringFieldAlloc(allocator, node.raw_json, "rss_protocol");
+    defer if (rss_protocol) |value| allocator.free(value);
+    const rss_protocol_param = try extractStringFieldAlloc(allocator, node.raw_json, "rss_protocol_param");
+    defer if (rss_protocol_param) |value| allocator.free(value);
+    const rss_obfs = try extractStringFieldAlloc(allocator, node.raw_json, "rss_obfs");
+    defer if (rss_obfs) |value| allocator.free(value);
+    const rss_obfs_param = try extractStringFieldAlloc(allocator, node.raw_json, "rss_obfs_param");
+    defer if (rss_obfs_param) |value| allocator.free(value);
+
+    const out_path = try std.fmt.allocPrint(allocator, "{s}/{s}_outbounds.json", .{ node_dir, node.id });
+    defer allocator.free(out_path);
+    const meta_path = try std.fmt.allocPrint(allocator, "{s}/{s}.meta", .{ meta_dir, node.id });
+    defer allocator.free(meta_path);
+    const start_path = try std.fmt.allocPrint(allocator, "{s}/{s}_start.sh", .{ node_dir, node.id });
+    defer allocator.free(start_path);
+    const stop_path = try std.fmt.allocPrint(allocator, "{s}/{s}_stop.sh", .{ node_dir, node.id });
+    defer allocator.free(stop_path);
+    const conf_path = try std.fmt.allocPrint(allocator, "{s}/{s}_ssr.json", .{ node_dir, node.id });
+    defer allocator.free(conf_path);
+    const pid_path = try std.fmt.allocPrint(allocator, "{s}/{s}_ssr.pid", .{ node_dir, node.id });
+    defer allocator.free(pid_path);
+    const port_text = try std.fmt.allocPrint(allocator, "{d}", .{start_port});
+    defer allocator.free(port_text);
+
+    const out_json = try std.fmt.allocPrint(
+        allocator,
+        "{{\n" ++
+            "  \"tag\": \"proxy{s}\",\n" ++
+            "  \"protocol\": \"socks\",\n" ++
+            "  \"settings\": {{\"servers\": [{{\"address\": \"127.0.0.1\", \"port\": {s}}}]}}\n" ++
+            "}}\n",
+        .{ node.id, port_text },
+    );
+    defer allocator.free(out_json);
+    try writeFileAtomic(out_path, out_json);
+
+    const server_json = try allocJsonStringOrEmpty(allocator, node.server);
+    defer allocator.free(server_json);
+    const pass_json = try allocJsonStringOrEmpty(allocator, password.?);
+    defer allocator.free(pass_json);
+    const method_json = try allocJsonStringOrEmpty(allocator, method.?);
+    defer allocator.free(method_json);
+    const proto_val = if (rss_protocol) |v| (if (v.len > 0) v else "origin") else "origin";
+    const proto_json = try allocJsonStringOrEmpty(allocator, proto_val);
+    defer allocator.free(proto_json);
+    const proto_param_json = try allocJsonStringOrEmpty(allocator, rss_protocol_param);
+    defer allocator.free(proto_param_json);
+    const obfs_val = if (rss_obfs) |v| (if (v.len > 0) v else "plain") else "plain";
+    const obfs_json = try allocJsonStringOrEmpty(allocator, obfs_val);
+    defer allocator.free(obfs_json);
+    const obfs_param_json = try allocJsonStringOrEmpty(allocator, rss_obfs_param);
+    defer allocator.free(obfs_param_json);
+
+    const ssr_conf = try std.fmt.allocPrint(
+        allocator,
+        "{{\n" ++
+            "  \"server\": {s},\n" ++
+            "  \"server_port\": {d},\n" ++
+            "  \"local_address\": \"127.0.0.1\",\n" ++
+            "  \"local_port\": {d},\n" ++
+            "  \"password\": {s},\n" ++
+            "  \"timeout\": 600,\n" ++
+            "  \"protocol\": {s},\n" ++
+            "  \"protocol_param\": {s},\n" ++
+            "  \"obfs\": {s},\n" ++
+            "  \"obfs_param\": {s},\n" ++
+            "  \"method\": {s}\n" ++
+            "}}\n",
+        .{ server_json, server_port_num, start_port, pass_json, proto_json, proto_param_json, obfs_json, obfs_param_json, method_json },
+    );
+    defer allocator.free(ssr_conf);
+    try writeFileAtomic(conf_path, ssr_conf);
+
+    const conf_q = try shellQuoteAlloc(allocator, conf_path);
+    defer allocator.free(conf_q);
+    const pid_q = try shellQuoteAlloc(allocator, pid_path);
+    defer allocator.free(pid_q);
+    const start_script = try std.fmt.allocPrint(
+        allocator,
+        "#!/bin/sh\n" ++
+            "pid_file={s}\n" ++
+            "if [ -s \"$pid_file\" ]; then kill \"$(cat \"$pid_file\")\" >/dev/null 2>&1 || true; rm -f \"$pid_file\"; fi\n" ++
+            "\"/koolshare/bin/rss-local\" -b 127.0.0.1 -l {s} -c {s} -u -f \"$pid_file\" >/dev/null 2>&1\n",
+        .{ pid_q, port_text, conf_q },
+    );
+    defer allocator.free(start_script);
+    try writeExecutableFileAtomic(start_path, start_script);
+
+    const stop_script = try std.fmt.allocPrint(
+        allocator,
+        "#!/bin/sh\n" ++
+            "pid_file={s}\n" ++
+            "if [ -s \"$pid_file\" ]; then kill \"$(cat \"$pid_file\")\" >/dev/null 2>&1 || true; rm -f \"$pid_file\"; fi\n",
+        .{pid_q},
+    );
+    defer allocator.free(stop_script);
+    try writeExecutableFileAtomic(stop_path, stop_script);
+
+    const meta = try std.fmt.allocPrint(
+        allocator,
+        "node_type=1\nnode_rev={d}\nlinux_ver={s}\nss_basic_tfo={s}\nserver_resolv_mode={s}\nserver_resolver={s}\nbuilder=native\nbuilder_reason=native\nhas_start=1\nhas_stop=1\nstart_port={s}\nbuilt_at={d}\n",
+        .{ node.rev, runtime_cfg.linux_ver, runtime_cfg.tfo, runtime_cfg.resolv_mode, runtime_cfg.resolver, port_text, std.time.timestamp() },
+    );
+    defer allocator.free(meta);
+    try writeFileAtomic(meta_path, meta);
+    return true;
+}
+
+fn extractTuicConfigJsonAlloc(allocator: std.mem.Allocator, raw_json: []const u8) !?[]u8 {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw_json, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const field = parsed.value.object.get("tuic_json") orelse return null;
+    switch (field) {
+        .object => return try renderCompactJsonAlloc(allocator, field),
+        .string => {
+            const trimmed = std.mem.trim(u8, field.string, " \r\t\n");
+            if (trimmed.len == 0) return null;
+            if (trimmed[0] == '{') return try allocator.dupe(u8, trimmed);
+            return decodeBase64SmartAlloc(allocator, trimmed) catch return null;
+        },
+        else => return null,
+    }
+}
+
+fn buildTuicShuntRuntimeJsonAlloc(allocator: std.mem.Allocator, tuic_raw: []const u8, listen_addr: []const u8) !?[]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, tuic_raw, .{}) catch return null;
+    if (parsed != .object) return null;
+
+    var out_obj = std.json.ObjectMap.init(arena);
+    const has_relay = parsed.object.get("relay") != null;
+    const allowed_legacy_keys = [_][]const u8{
+        "relay",                     "server",           "uuid",                      "password",
+        "ip",                        "ipstack_prefer",   "udp_relay_mode",            "zero_rtt_handshake",
+        "timeout",                   "heartbeat",        "gc_interval",               "gc_lifetime",
+        "proxy",                     "reconnect",        "reconnect_initial_backoff", "reconnect_max_backoff",
+        "tls",                       "backend",          "log_level",
+    };
+
+    var it = parsed.object.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (has_relay and !stringIn(key, &allowed_legacy_keys)) continue;
+        try out_obj.put(key, entry.value_ptr.*);
+    }
+
+    var has_server = false;
+    if (out_obj.get("server")) |v| {
+        if (v == .string and v.string.len > 0) has_server = true;
+    }
+    if (out_obj.getPtr("relay")) |relay_ptr| {
+        if (relay_ptr.* == .object) {
+            _ = relay_ptr.object.swapRemove("startup_mode");
+            _ = relay_ptr.object.swapRemove("lazy");
+            if (relay_ptr.object.get("server")) |rs| {
+                if (rs == .string and rs.string.len > 0) has_server = true;
+            }
+            if (relay_ptr.object.get("ip")) |rip| {
+                if (rip == .string and rip.string.len == 0) _ = relay_ptr.object.swapRemove("ip");
+            }
+            if (relay_ptr.object.getPtr("skip_cert_verify")) |scv| {
+                if (scv.* == .string) {
+                    if (std.mem.eql(u8, scv.string, "true")) {
+                        scv.* = .{ .bool = true };
+                    } else if (std.mem.eql(u8, scv.string, "false")) {
+                        scv.* = .{ .bool = false };
+                    }
+                }
+            }
+        }
+    }
+    if (!has_server) return null;
+
+    if (out_obj.get("ip")) |ip_val| {
+        if (ip_val == .string and ip_val.string.len == 0) _ = out_obj.swapRemove("ip");
+    }
+
+    var local_obj = std.json.ObjectMap.init(arena);
+    try local_obj.put("server", .{ .string = try arena.dupe(u8, listen_addr) });
+    try out_obj.put("local", .{ .object = local_obj });
+    try out_obj.put("log_level", .{ .string = "warn" });
+    try out_obj.put("lazy", .{ .bool = true });
+
+    const compact = try renderCompactJsonAlloc(allocator, .{ .object = out_obj });
+    return compact;
+}
+
+fn buildWebtestTuicNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir: []const u8, meta_dir: []const u8, runtime_cfg: WebtestRuntimeConfig, start_port_opt: ?u16) !bool {
+    const start_port = start_port_opt orelse return false;
+    const tuic_raw = try extractTuicConfigJsonAlloc(allocator, node.raw_json);
+    defer if (tuic_raw) |value| allocator.free(value);
+    if (tuic_raw == null or tuic_raw.?.len == 0) return false;
+
+    const port_text = try std.fmt.allocPrint(allocator, "{d}", .{start_port});
+    defer allocator.free(port_text);
+    const listen_addr = try std.fmt.allocPrint(allocator, "127.0.0.1:{s}", .{port_text});
+    defer allocator.free(listen_addr);
+
+    const tuic_conf = (try buildTuicShuntRuntimeJsonAlloc(allocator, tuic_raw.?, listen_addr)) orelse return false;
+    defer allocator.free(tuic_conf);
+
+    const out_path = try std.fmt.allocPrint(allocator, "{s}/{s}_outbounds.json", .{ node_dir, node.id });
+    defer allocator.free(out_path);
+    const meta_path = try std.fmt.allocPrint(allocator, "{s}/{s}.meta", .{ meta_dir, node.id });
+    defer allocator.free(meta_path);
+    const start_path = try std.fmt.allocPrint(allocator, "{s}/{s}_start.sh", .{ node_dir, node.id });
+    defer allocator.free(start_path);
+    const stop_path = try std.fmt.allocPrint(allocator, "{s}/{s}_stop.sh", .{ node_dir, node.id });
+    defer allocator.free(stop_path);
+    const conf_path = try std.fmt.allocPrint(allocator, "{s}/{s}_tuic.json", .{ node_dir, node.id });
+    defer allocator.free(conf_path);
+    const pid_path = try std.fmt.allocPrint(allocator, "{s}/{s}_tuic.pid", .{ node_dir, node.id });
+    defer allocator.free(pid_path);
+
+    const out_json = try std.fmt.allocPrint(
+        allocator,
+        "{{\n" ++
+            "  \"tag\": \"proxy{s}\",\n" ++
+            "  \"protocol\": \"socks\",\n" ++
+            "  \"settings\": {{\"servers\": [{{\"address\": \"127.0.0.1\", \"port\": {s}}}]}}\n" ++
+            "}}\n",
+        .{ node.id, port_text },
+    );
+    defer allocator.free(out_json);
+    try writeFileAtomic(out_path, out_json);
+    try writeFileAtomic(conf_path, tuic_conf);
+
+    const conf_q = try shellQuoteAlloc(allocator, conf_path);
+    defer allocator.free(conf_q);
+    const pid_q = try shellQuoteAlloc(allocator, pid_path);
+    defer allocator.free(pid_q);
+    const start_script = try std.fmt.allocPrint(
+        allocator,
+        "#!/bin/sh\n" ++
+            "pid_file={s}\n" ++
+            "if [ -s \"$pid_file\" ]; then kill \"$(cat \"$pid_file\")\" >/dev/null 2>&1 || true; rm -f \"$pid_file\"; fi\n" ++
+            "\"/koolshare/bin/tuic-client\" -c {s} >/dev/null 2>&1 &\n" ++
+            "echo $! > \"$pid_file\"\n",
+        .{ pid_q, conf_q },
+    );
+    defer allocator.free(start_script);
+    try writeExecutableFileAtomic(start_path, start_script);
+
+    const stop_script = try std.fmt.allocPrint(
+        allocator,
+        "#!/bin/sh\n" ++
+            "pid_file={s}\n" ++
+            "if [ -s \"$pid_file\" ]; then kill \"$(cat \"$pid_file\")\" >/dev/null 2>&1 || true; rm -f \"$pid_file\"; fi\n",
+        .{pid_q},
+    );
+    defer allocator.free(stop_script);
+    try writeExecutableFileAtomic(stop_path, stop_script);
+
+    const meta = try std.fmt.allocPrint(
+        allocator,
+        "node_type=7\nnode_rev={d}\nlinux_ver={s}\nss_basic_tfo={s}\nserver_resolv_mode={s}\nserver_resolver={s}\nbuilder=native\nbuilder_reason=native\nhas_start=1\nhas_stop=1\nstart_port={s}\nbuilt_at={d}\n",
+        .{ node.rev, runtime_cfg.linux_ver, runtime_cfg.tfo, runtime_cfg.resolv_mode, runtime_cfg.resolver, port_text, std.time.timestamp() },
+    );
+    defer allocator.free(meta);
+    try writeFileAtomic(meta_path, meta);
+    return true;
+}
+
 fn isWebtestXrayLike(node: NodeRecord) bool {
     if (node.retired_transport) return false;
     return std.mem.eql(u8, node.type_id, "0") or
@@ -5946,7 +6255,9 @@ fn isShuntRuntimeSupported(node: NodeRecord) bool {
         std.mem.eql(u8, node.type_id, "4") or
         std.mem.eql(u8, node.type_id, "5") or
         std.mem.eql(u8, node.type_id, "8") or
-        (std.mem.eql(u8, node.type_id, "9") and fileExists("/koolshare/bin/anytls-zig"));
+        (std.mem.eql(u8, node.type_id, "9") and fileExists("/koolshare/bin/anytls-zig")) or
+        (std.mem.eql(u8, node.type_id, "1") and fileExists("/koolshare/bin/rss-local")) or
+        (std.mem.eql(u8, node.type_id, "7") and fileExists("/koolshare/bin/tuic-client"));
 }
 
 fn runtimeArtifactProfileLabel(profile: RuntimeArtifactProfile) []const u8 {
@@ -7532,4 +7843,33 @@ test "SS HTTP obfs emits the simple-obfs upgrade headers with optional Host" {
             try std.testing.expectEqual(@as(usize, 0), hosts.len);
         }
     }
+}
+
+test "TUIC shunt runtime JSON normalizes legacy relay and 2.x configs with lazy listen" {
+    const a = std.testing.allocator;
+    const legacy =
+        \\{"relay":{"server":"dc9.sadog.me:28443","uuid":"u","password":"p","skip_cert_verify":"true","startup_mode":"eager","ip":""},"extra":"drop"}
+    ;
+    const out1 = (try buildTuicShuntRuntimeJsonAlloc(a, legacy, "127.0.0.1:24567")).?;
+    defer a.free(out1);
+    const p1 = try std.json.parseFromSlice(std.json.Value, a, out1, .{});
+    defer p1.deinit();
+    try std.testing.expect(p1.value.object.get("extra") == null);
+    try std.testing.expectEqualStrings("127.0.0.1:24567", p1.value.object.get("local").?.object.get("server").?.string);
+    try std.testing.expect(p1.value.object.get("lazy").?.bool);
+    const r1 = p1.value.object.get("relay").?.object;
+    try std.testing.expect(r1.get("skip_cert_verify").?.bool);
+    try std.testing.expect(r1.get("startup_mode") == null);
+    try std.testing.expect(r1.get("ip") == null);
+
+    const native =
+        \\{"server":"dc9.sadog.me:28443","uuid":"u","password":"p","ip":"","tls":{"sni":"dc9.sadog.me","alpn":["h3"]},"backend":{"mode":"quinn"}}
+    ;
+    const out2 = (try buildTuicShuntRuntimeJsonAlloc(a, native, "127.0.0.1:24568")).?;
+    defer a.free(out2);
+    const p2 = try std.json.parseFromSlice(std.json.Value, a, out2, .{});
+    defer p2.deinit();
+    try std.testing.expect(p2.value.object.get("ip") == null);
+    try std.testing.expectEqualStrings("127.0.0.1:24568", p2.value.object.get("local").?.object.get("server").?.string);
+    try std.testing.expect(p2.value.object.get("lazy").?.bool);
 }
