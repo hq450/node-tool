@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.23";
+const app_version = "0.1.24";
 const webtest_cache_gen_rev = "20261207_ss_http_upgrade";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -5699,7 +5699,18 @@ fn buildWebtestHy2Native(allocator: std.mem.Allocator, node: NodeRecord, node_di
     defer allocator.free(out_path);
     const meta_path = try std.fmt.allocPrint(allocator, "{s}/{s}.meta", .{ meta_dir, node.id });
     defer allocator.free(meta_path);
-    const hy2_port_value = if (hy2_port != null and hy2_port.?.len > 0) hy2_port.? else node.port;
+    const raw_hy2_port_value = if (hy2_port != null and hy2_port.?.len > 0) hy2_port.? else node.port;
+    var hy2_port_buf: std.ArrayList(u8) = .empty;
+    defer hy2_port_buf.deinit(allocator);
+    for (raw_hy2_port_value) |ch| {
+        if (ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n') continue;
+        try hy2_port_buf.append(allocator, switch (ch) {
+            '/' => ',',
+            ':' => '-',
+            else => ch,
+        });
+    }
+    const hy2_port_value = hy2_port_buf.items;
     const has_port_range = std.mem.indexOfScalar(u8, hy2_port_value, ',') != null or std.mem.indexOfScalar(u8, hy2_port_value, '-') != null;
     const settings_port_literal = if (has_port_range)
         try allocator.dupe(u8, "null")
