@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.22";
+const app_version = "0.1.23";
 const webtest_cache_gen_rev = "20261207_ss_http_upgrade";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -5849,6 +5849,40 @@ fn buildWebtestAnyTlsNative(allocator: std.mem.Allocator, node: NodeRecord, node
     try writeFileAtomic(out_path, out_json);
     try writeFileAtomic(pass_path, anytls_pass.?);
 
+    const endpoint_path = try std.fmt.allocPrint(allocator, "{s}/{s}_anytls_endpoint.json", .{ node_dir, node.id });
+    defer allocator.free(endpoint_path);
+    const listen_json = try allocJsonStringOrEmpty(allocator, listen_addr);
+    defer allocator.free(listen_json);
+    const server_json = try allocJsonStringOrEmpty(allocator, server_addr);
+    defer allocator.free(server_json);
+    const pass_json = try allocJsonStringOrEmpty(allocator, anytls_pass.?);
+    defer allocator.free(pass_json);
+    const sni_json = try allocJsonStringOrEmpty(allocator, anytls_sni);
+    defer allocator.free(sni_json);
+    const insecure_bool = anytls_ai != null and std.mem.eql(u8, anytls_ai.?, "1");
+    const no_reuse_raw = try extractStringFieldAlloc(allocator, node.raw_json, "anytls_no_reuse");
+    defer if (no_reuse_raw) |v| allocator.free(v);
+    const reuse_bool = !(no_reuse_raw != null and std.mem.eql(u8, no_reuse_raw.?, "1"));
+    const dial_to_raw = try extractStringFieldAlloc(allocator, node.raw_json, "anytls_dial_timeout");
+    defer if (dial_to_raw) |v| allocator.free(v);
+    const dial_to = if (dial_to_raw) |v| (std.fmt.parseInt(u32, v, 10) catch 10) else 10;
+    const idle_to_raw = try extractStringFieldAlloc(allocator, node.raw_json, "anytls_idle_timeout");
+    defer if (idle_to_raw) |v| allocator.free(v);
+    const idle_to = if (idle_to_raw) |v| (std.fmt.parseInt(u32, v, 10) catch 30) else 30;
+    const idle_chk_raw = try extractStringFieldAlloc(allocator, node.raw_json, "anytls_idle_check");
+    defer if (idle_chk_raw) |v| allocator.free(v);
+    const idle_chk = if (idle_chk_raw) |v| (std.fmt.parseInt(u32, v, 10) catch 6) else 6;
+    const min_idle_raw = try extractStringFieldAlloc(allocator, node.raw_json, "anytls_min_idle");
+    defer if (min_idle_raw) |v| allocator.free(v);
+    const min_idle = if (min_idle_raw) |v| (std.fmt.parseInt(u32, v, 10) catch 0) else 0;
+    const endpoint_json = try std.fmt.allocPrint(
+        allocator,
+        "{{\"listen\":{s},\"server\":{s},\"password\":{s},\"sni\":{s},\"insecure\":{},\"reuse\":{},\"dial_timeout\":{d},\"idle_session_timeout\":{d},\"idle_session_check_interval\":{d},\"min_idle_session\":{d}}}\n",
+        .{ listen_json, server_json, pass_json, sni_json, insecure_bool, reuse_bool, dial_to, idle_to, idle_chk, min_idle },
+    );
+    defer allocator.free(endpoint_json);
+    try writeFileAtomic(endpoint_path, endpoint_json);
+
     const extra_args = try anytlsExtraArgs(allocator, node.raw_json);
     defer allocator.free(extra_args);
     const start_script = try std.fmt.allocPrint(
@@ -5900,7 +5934,8 @@ fn isShuntRuntimeSupported(node: NodeRecord) bool {
     return std.mem.eql(u8, node.type_id, "3") or
         std.mem.eql(u8, node.type_id, "4") or
         std.mem.eql(u8, node.type_id, "5") or
-        std.mem.eql(u8, node.type_id, "8");
+        std.mem.eql(u8, node.type_id, "8") or
+        (std.mem.eql(u8, node.type_id, "9") and fileExists("/koolshare/bin/anytls-zig"));
 }
 
 fn runtimeArtifactProfileLabel(profile: RuntimeArtifactProfile) []const u8 {
