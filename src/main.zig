@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.30";
+const app_version = "0.1.31";
 const webtest_cache_gen_rev = "20261210_chain_v1";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -2896,7 +2896,17 @@ fn wrapUserOutboundJsonAlloc(allocator: std.mem.Allocator, user_json: []const u8
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, arena, user_json, .{});
+    const trimmed = std.mem.trim(u8, user_json, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const json_src = if (trimmed[0] == '{')
+        trimmed
+    else
+        decodeBase64SmartAlloc(arena, trimmed) catch trimmed;
+
+    var parsed = std.json.parseFromSlice(std.json.Value, arena, json_src, .{}) catch |err| switch (err) {
+        error.SyntaxError, error.UnexpectedEndOfInput, error.InvalidCharacter, error.UnexpectedToken => return null,
+        else => return err,
+    };
     const root = &parsed.value;
     if (root.* != .object) return null;
 
@@ -4862,6 +4872,14 @@ fn collectMissingWebtestIds(allocator: std.mem.Allocator, node_dir: []const u8, 
         defer allocator.free(out_json_path);
         const meta_path = try std.fmt.allocPrint(allocator, "{s}/{s}.meta", .{ meta_dir, node_id });
         defer allocator.free(meta_path);
+        if (std.mem.eql(u8, node.type_id, "10")) {
+            const chain_pair = try resolveChainEndpoints(allocator, node, nodes);
+            if (chain_pair == null) {
+                std.fs.cwd().deleteFile(out_json_path) catch {};
+                std.fs.cwd().deleteFile(meta_path) catch {};
+                continue;
+            }
+        }
         if (fileExists(out_json_path) and fileExists(meta_path)) {
             const cached_rev = try readMetaValueAlloc(allocator, meta_path, "node_rev");
             defer allocator.free(cached_rev);
@@ -4916,6 +4934,11 @@ fn buildWebtestNodeArtifactsWithShell(allocator: std.mem.Allocator, ids_file: []
         const node_id = std.mem.trim(u8, raw_line, " \t\r\n");
         if (node_id.len == 0) continue;
         if (findNodeIndexById(nodes, node_id)) |idx| {
+            if (std.mem.eql(u8, nodes[idx].type_id, "10")) {
+                if ((try resolveChainEndpoints(allocator, nodes[idx], nodes)) == null) {
+                    continue;
+                }
+            }
             if (try buildWebtestNodeArtifactNative(allocator, nodes[idx], nodes, node_dir, meta_dir, runtime_cfg, obfs_start_ports)) {
                 continue;
             }
@@ -7218,13 +7241,29 @@ fn normalizeLegacyB64Fields(arena: std.mem.Allocator, obj: *std.json.ObjectMap, 
     const b64_mode = try jsonGetStringAlloc(arena, obj, "_b64_mode");
     const source = source_hint;
     const should_decode = !std.mem.eql(u8, b64_mode, "raw") and (source.len == 0 or std.mem.eql(u8, source, "subscribe"));
-    if (!should_decode) return;
+    if (should_decode) {
+        try maybeDecodeLegacyB64Field(arena, obj, "password", false);
+        try maybeDecodeLegacyB64Field(arena, obj, "naive_pass", false);
+        try maybeDecodeLegacyB64Field(arena, obj, "v2ray_json", true);
+        try maybeDecodeLegacyB64Field(arena, obj, "xray_json", true);
+        try maybeDecodeLegacyB64Field(arena, obj, "tuic_json", true);
+        return;
+    }
+    try maybeDecodeJsonConfigB64Field(arena, obj, "v2ray_json");
+    try maybeDecodeJsonConfigB64Field(arena, obj, "xray_json");
+    try maybeDecodeJsonConfigB64Field(arena, obj, "tuic_json");
+}
 
-    try maybeDecodeLegacyB64Field(arena, obj, "password", false);
-    try maybeDecodeLegacyB64Field(arena, obj, "naive_pass", false);
-    try maybeDecodeLegacyB64Field(arena, obj, "v2ray_json", true);
-    try maybeDecodeLegacyB64Field(arena, obj, "xray_json", true);
-    try maybeDecodeLegacyB64Field(arena, obj, "tuic_json", true);
+fn maybeDecodeJsonConfigB64Field(arena: std.mem.Allocator, obj: *std.json.ObjectMap, key: []const u8) !void {
+    const value = obj.get(key) orelse return;
+    if (value != .string) return;
+    const trimmed = std.mem.trim(u8, value.string, " \t\r\n");
+    if (trimmed.len == 0 or trimmed[0] == '{' or trimmed[0] == '[') return;
+    const decoded = decodeBase64SmartAlloc(arena, trimmed) catch return;
+    const parsed = std.json.parseFromSlice(std.json.Value, arena, decoded, .{}) catch return;
+    if (parsed.value != .object) return;
+    const final_value = try renderCompactJsonAlloc(arena, parsed.value);
+    try obj.put(key, .{ .string = final_value });
 }
 
 fn maybeDecodeLegacyB64Field(arena: std.mem.Allocator, obj: *std.json.ObjectMap, key: []const u8, compact_json: bool) !void {
