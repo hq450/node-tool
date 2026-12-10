@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.28";
+const app_version = "0.1.29";
 const webtest_cache_gen_rev = "20261210_chain_v1";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -115,10 +115,14 @@ const DbPair = struct {
 
 const ProfileState = struct {
     id: []u8,
+    name: []u8,
+    scope: []u8,
     enabled: bool,
 
     fn deinit(self: *ProfileState, allocator: std.mem.Allocator) void {
         allocator.free(self.id);
+        allocator.free(self.name);
+        allocator.free(self.scope);
     }
 };
 
@@ -1274,6 +1278,13 @@ fn runWebtestGroups(allocator: std.mem.Allocator, nodes: []const NodeRecord, que
     const output_dir = query.output_dir orelse return error.InvalidArguments;
     try ensureDirExistsCompat(output_dir);
 
+    const profiles = try loadProfileStatesAlloc(allocator, query.socket_path);
+    defer freeProfileStates(allocator, profiles);
+    const card_order_csv = try loadCardOrderCsvAlloc(allocator, query.socket_path);
+    defer allocator.free(card_order_csv);
+    const ordered_indices = try computeFrontendDisplayOrderIndicesAlloc(allocator, nodes, profiles, card_order_csv);
+    defer allocator.free(ordered_indices);
+
     var groups = std.ArrayList(WebtestGroupBucket){};
     defer {
         for (groups.items) |*group| group.deinit(allocator);
@@ -1281,13 +1292,18 @@ fn runWebtestGroups(allocator: std.mem.Allocator, nodes: []const NodeRecord, que
     }
     var xray_group = std.ArrayList(u8){};
     defer xray_group.deinit(allocator);
+    var display_order = std.ArrayList(u8){};
+    defer display_order.deinit(allocator);
     var nodes_file_name = std.ArrayList(u8){};
     defer nodes_file_name.deinit(allocator);
 
-    for (nodes) |node| {
+    for (ordered_indices) |node_idx| {
+        const node = nodes[node_idx];
         const tag = try webtestGroupTagAlloc(allocator, node);
         defer allocator.free(tag);
         if (tag.len == 0) continue;
+        try display_order.appendSlice(allocator, node.id);
+        try display_order.append(allocator, '\n');
         const idx = try findOrCreateWebtestGroup(allocator, &groups, output_dir, tag);
         try groups.items[idx].content.appendSlice(allocator, node.id);
         try groups.items[idx].content.append(allocator, '\n');
@@ -1306,6 +1322,11 @@ fn runWebtestGroups(allocator: std.mem.Allocator, nodes: []const NodeRecord, que
         const xray_path = try std.fmt.allocPrint(allocator, "{s}/wt_xray_group.txt", .{output_dir});
         defer allocator.free(xray_path);
         try writeFileAtomic(xray_path, xray_group.items);
+    }
+    if (display_order.items.len > 0) {
+        const display_path = try std.fmt.allocPrint(allocator, "{s}/wt_display_order.txt", .{output_dir});
+        defer allocator.free(display_path);
+        try writeFileAtomic(display_path, display_order.items);
     }
     const names_path = try std.fmt.allocPrint(allocator, "{s}/nodes_file_name.txt", .{output_dir});
     defer allocator.free(names_path);
@@ -7430,7 +7451,143 @@ fn bumpStatItem(allocator: std.mem.Allocator, items: *std.ArrayList(StatItem), k
     });
 }
 
-fn loadProfileStatesAlloc(allocator: std.mem.Allocator) ![]ProfileState {
+fn slugifySubscriptionProfileIdentityAlloc(allocator: std.mem.Allocator, raw: []const u8, fallback: []const u8) ![]u8 {
+    var buf = std.ArrayList(u8){};
+    defer buf.deinit(allocator);
+    var prev_underscore = false;
+    for (raw) |ch| {
+        const lower = std.ascii.toLower(ch);
+        if ((lower >= 'a' and lower <= 'z') or (lower >= '0' and lower <= '9')) {
+            try buf.append(allocator, lower);
+            prev_underscore = false;
+        } else if (buf.items.len > 0 and !prev_underscore) {
+            try buf.append(allocator, '_');
+            prev_underscore = true;
+        }
+    }
+    while (buf.items.len > 0 and buf.items[buf.items.len - 1] == '_') {
+        _ = buf.pop();
+    }
+    if (buf.items.len == 0) {
+        return try allocator.dupe(u8, fallback);
+    }
+    return try buf.toOwnedSlice(allocator);
+}
+
+fn buildSubscriptionProfileScopeAlloc(allocator: std.mem.Allocator, last_group: []const u8, last_url_hash: []const u8) ![]u8 {
+    const trimmed_group = std.mem.trim(u8, last_group, " \t\r\n");
+    const trimmed_hash = std.mem.trim(u8, last_url_hash, " \t\r\n");
+    if (trimmed_group.len == 0) return try allocator.dupe(u8, "");
+    const slug = try slugifySubscriptionProfileIdentityAlloc(allocator, trimmed_group, "sub");
+    defer allocator.free(slug);
+    if (trimmed_hash.len > 0) {
+        return try std.fmt.allocPrint(allocator, "{s}_{s}", .{ slug, trimmed_hash });
+    }
+    return try allocator.dupe(u8, slug);
+}
+
+fn jsonObjectStringField(obj: std.json.ObjectMap, key: []const u8) []const u8 {
+    const val = obj.get(key) orelse return "";
+    return switch (val) {
+        .string => |s| s,
+        else => "",
+    };
+}
+
+fn loadProfileStatesFromSkipdAlloc(allocator: std.mem.Allocator, socket_path: []const u8) ![]ProfileState {
+    var client = SkipdClient.connect(socket_path) catch return try allocator.alloc(ProfileState, 0);
+    defer client.deinit();
+
+    const ids_csv = (client.getAlloc(allocator, "ss_subprof_ids") catch return try allocator.alloc(ProfileState, 0)) orelse
+        return try allocator.alloc(ProfileState, 0);
+    defer allocator.free(ids_csv);
+
+    var out = std.ArrayList(ProfileState){};
+    errdefer {
+        for (out.items) |*item| item.deinit(allocator);
+        out.deinit(allocator);
+    }
+
+    var it = std.mem.splitScalar(u8, ids_csv, ',');
+    while (it.next()) |raw_id| {
+        const pid = std.mem.trim(u8, raw_id, " \t\r\n");
+        if (pid.len == 0) continue;
+
+        const key = try std.fmt.allocPrint(allocator, "ss_subprof_{s}", .{pid});
+        defer allocator.free(key);
+        const raw_b64 = (client.getAlloc(allocator, key) catch null) orelse continue;
+        defer allocator.free(raw_b64);
+        const trimmed_b64 = std.mem.trim(u8, raw_b64, " \t\r\n");
+        if (trimmed_b64.len == 0) continue;
+        const decoded = try base64DecodeOrDupAlloc(allocator, trimmed_b64);
+        defer allocator.free(decoded);
+
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, decoded, .{}) catch continue;
+        defer parsed.deinit();
+        if (parsed.value != .object) continue;
+        const obj = parsed.value.object;
+        const id_str = jsonObjectStringField(obj, "id");
+        const final_id = if (id_str.len > 0) id_str else pid;
+        const name_str = jsonObjectStringField(obj, "name");
+        const enabled = if (obj.get("enabled")) |ev| switch (ev) {
+            .bool => |b| b,
+            else => true,
+        } else true;
+
+        var last_group_buf: []u8 = try allocator.dupe(u8, jsonObjectStringField(obj, "last_group"));
+        defer allocator.free(last_group_buf);
+        var last_hash_buf: []u8 = try allocator.dupe(u8, jsonObjectStringField(obj, "last_url_hash"));
+        defer allocator.free(last_hash_buf);
+
+        const state_key = try std.fmt.allocPrint(allocator, "ss_subprof_{s}_state", .{pid});
+        defer allocator.free(state_key);
+        if (client.getAlloc(allocator, state_key) catch null) |state_b64| {
+            defer allocator.free(state_b64);
+            const trimmed_state = std.mem.trim(u8, state_b64, " \t\r\n");
+            if (trimmed_state.len > 0) {
+                const state_decoded = try base64DecodeOrDupAlloc(allocator, trimmed_state);
+                defer allocator.free(state_decoded);
+                if (std.json.parseFromSlice(std.json.Value, allocator, state_decoded, .{})) |state_parsed| {
+                    var sp = state_parsed;
+                    defer sp.deinit();
+                    if (sp.value == .object) {
+                        const lg = jsonObjectStringField(sp.value.object, "last_group");
+                        if (lg.len > 0) {
+                            allocator.free(last_group_buf);
+                            last_group_buf = try allocator.dupe(u8, lg);
+                        }
+                        const lh = jsonObjectStringField(sp.value.object, "last_url_hash");
+                        if (lh.len > 0) {
+                            allocator.free(last_hash_buf);
+                            last_hash_buf = try allocator.dupe(u8, lh);
+                        }
+                    }
+                } else |_| {}
+            }
+        }
+
+        const scope = try buildSubscriptionProfileScopeAlloc(allocator, last_group_buf, last_hash_buf);
+        errdefer allocator.free(scope);
+        const dup_id = try allocator.dupe(u8, final_id);
+        errdefer allocator.free(dup_id);
+        const dup_name = try allocator.dupe(u8, name_str);
+        errdefer allocator.free(dup_name);
+
+        try out.append(allocator, .{
+            .id = dup_id,
+            .name = dup_name,
+            .scope = scope,
+            .enabled = enabled,
+        });
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+fn loadProfileStatesAlloc(allocator: std.mem.Allocator, socket_path: []const u8) ![]ProfileState {
+    const from_skipd = try loadProfileStatesFromSkipdAlloc(allocator, socket_path);
+    if (from_skipd.len > 0) return from_skipd;
+    allocator.free(from_skipd);
+
     const runtime_path = "/tmp/upload/ss_subscribe_profiles.json";
     const file = std.fs.openFileAbsolute(runtime_path, .{}) catch return try allocator.alloc(ProfileState, 0);
     defer file.close();
@@ -7438,7 +7595,7 @@ fn loadProfileStatesAlloc(allocator: std.mem.Allocator) ![]ProfileState {
     defer allocator.free(contents);
     if (contents.len == 0) return try allocator.alloc(ProfileState, 0);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, contents, .{});
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, contents, .{}) catch return try allocator.alloc(ProfileState, 0);
     defer parsed.deinit();
     if (parsed.value != .object) return try allocator.alloc(ProfileState, 0);
     const items = parsed.value.object.get("items") orelse return try allocator.alloc(ProfileState, 0);
@@ -7451,15 +7608,180 @@ fn loadProfileStatesAlloc(allocator: std.mem.Allocator) ![]ProfileState {
     }
     for (items.array.items) |item| {
         if (item != .object) continue;
-        const id_value = item.object.get("id") orelse continue;
-        const enabled_value = item.object.get("enabled") orelse continue;
-        if (id_value != .string or enabled_value != .bool) continue;
+        const obj = item.object;
+        const id_value = obj.get("id") orelse continue;
+        if (id_value != .string or id_value.string.len == 0) continue;
+        const enabled = if (obj.get("enabled")) |ev| switch (ev) {
+            .bool => |b| b,
+            else => true,
+        } else true;
+        const name_str = jsonObjectStringField(obj, "name");
+        const scope = try buildSubscriptionProfileScopeAlloc(
+            allocator,
+            jsonObjectStringField(obj, "last_group"),
+            jsonObjectStringField(obj, "last_url_hash"),
+        );
+        errdefer allocator.free(scope);
+        const dup_id = try allocator.dupe(u8, id_value.string);
+        errdefer allocator.free(dup_id);
+        const dup_name = try allocator.dupe(u8, name_str);
+        errdefer allocator.free(dup_name);
+
         try out.append(allocator, .{
-            .id = try allocator.dupe(u8, id_value.string),
-            .enabled = enabled_value.bool,
+            .id = dup_id,
+            .name = dup_name,
+            .scope = scope,
+            .enabled = enabled,
         });
     }
     return try out.toOwnedSlice(allocator);
+}
+
+fn loadCardOrderCsvAlloc(allocator: std.mem.Allocator, socket_path: []const u8) ![]u8 {
+    var client = SkipdClient.connect(socket_path) catch return try allocator.dupe(u8, "");
+    defer client.deinit();
+    return (client.getAlloc(allocator, "ss_basic_node_card_order") catch null) orelse try allocator.dupe(u8, "");
+}
+
+fn findProfileForNode(profiles: []const ProfileState, node: NodeRecord) ?*const ProfileState {
+    if (!std.mem.eql(u8, node.source, "subscribe")) return null;
+    if (node.profile_id.len > 0) {
+        for (profiles) |*p| {
+            if (std.mem.eql(u8, p.id, node.profile_id)) return p;
+        }
+    }
+    if (node.source_scope.len > 0) {
+        for (profiles) |*p| {
+            if (p.scope.len > 0 and std.mem.eql(u8, p.scope, node.source_scope)) return p;
+        }
+        if (std.mem.startsWith(u8, node.source_scope, "profile_")) {
+            const suffix = node.source_scope["profile_".len..];
+            for (profiles) |*p| {
+                if (std.mem.eql(u8, p.id, suffix)) return p;
+            }
+        }
+    }
+    return null;
+}
+
+const DisplaySectionItem = struct {
+    node_index: usize,
+    card_rank: ?usize,
+};
+
+const DisplaySection = struct {
+    identity: []u8,
+    priority: u8,
+    first_order: usize,
+    items: std.ArrayList(DisplaySectionItem) = .{},
+
+    fn deinit(self: *DisplaySection, allocator: std.mem.Allocator) void {
+        allocator.free(self.identity);
+        self.items.deinit(allocator);
+    }
+};
+
+fn compareDisplaySectionItem(_: void, a: DisplaySectionItem, b: DisplaySectionItem) bool {
+    if (a.card_rank != null and b.card_rank != null) {
+        return a.card_rank.? < b.card_rank.?;
+    }
+    if (a.card_rank != null) return true;
+    if (b.card_rank != null) return false;
+    return a.node_index < b.node_index;
+}
+
+fn compareDisplaySection(_: void, a: DisplaySection, b: DisplaySection) bool {
+    if (a.priority != b.priority) {
+        return a.priority < b.priority;
+    }
+    return a.first_order < b.first_order;
+}
+
+fn computeFrontendDisplayOrderIndicesAlloc(
+    allocator: std.mem.Allocator,
+    nodes: []const NodeRecord,
+    profiles: []const ProfileState,
+    card_order_csv: []const u8,
+) ![]usize {
+    var card_rank = std.StringHashMap(usize).init(allocator);
+    defer card_rank.deinit();
+
+    var rank_idx: usize = 0;
+    var order_it = std.mem.splitScalar(u8, card_order_csv, ',');
+    while (order_it.next()) |raw_item| {
+        const trimmed = std.mem.trim(u8, raw_item, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        if (!card_rank.contains(trimmed)) {
+            try card_rank.put(trimmed, rank_idx);
+            rank_idx += 1;
+        }
+    }
+
+    var sections = std.ArrayList(DisplaySection){};
+    defer {
+        for (sections.items) |*sec| sec.deinit(allocator);
+        sections.deinit(allocator);
+    }
+
+    for (nodes, 0..) |node, idx| {
+        const is_subscribe = std.mem.eql(u8, node.source, "subscribe");
+        const priority: u8 = if (is_subscribe) 1 else 0;
+        const label: []const u8 = if (is_subscribe) blk: {
+            if (findProfileForNode(profiles, node)) |profile| {
+                if (profile.name.len > 0) break :blk profile.name;
+            }
+            if (node.group.len > 0) break :blk node.group;
+            break :blk "订阅节点";
+        } else "本地节点";
+
+        const identity = try std.fmt.allocPrint(allocator, "{s}{s}", .{
+            if (is_subscribe) "subscribe:" else "local:",
+            label,
+        });
+        errdefer allocator.free(identity);
+
+        var sec_idx: ?usize = null;
+        for (sections.items, 0..) |sec, s_i| {
+            if (std.mem.eql(u8, sec.identity, identity)) {
+                sec_idx = s_i;
+                break;
+            }
+        }
+        if (sec_idx) |found_idx| {
+            allocator.free(identity);
+            try sections.items[found_idx].items.append(allocator, .{
+                .node_index = idx,
+                .card_rank = card_rank.get(node.id),
+            });
+        } else {
+            var new_sec = DisplaySection{
+                .identity = identity,
+                .priority = priority,
+                .first_order = idx,
+            };
+            errdefer new_sec.deinit(allocator);
+            try new_sec.items.append(allocator, .{
+                .node_index = idx,
+                .card_rank = card_rank.get(node.id),
+            });
+            try sections.append(allocator, new_sec);
+        }
+    }
+
+    for (sections.items) |*sec| {
+        std.mem.sort(DisplaySectionItem, sec.items.items, {}, compareDisplaySectionItem);
+    }
+    std.mem.sort(DisplaySection, sections.items, {}, compareDisplaySection);
+
+    var ordered = try allocator.alloc(usize, nodes.len);
+    var out_i: usize = 0;
+    for (sections.items) |sec| {
+        for (sec.items.items) |item| {
+            ordered[out_i] = item.node_index;
+            out_i += 1;
+        }
+    }
+    return ordered;
 }
 
 fn freeProfileStates(allocator: std.mem.Allocator, items: []ProfileState) void {
@@ -7485,7 +7807,7 @@ fn filterNodeSliceInPlace(allocator: std.mem.Allocator, nodes: *[]NodeRecord, qu
     const name_value = query.name orelse "";
     const identity_value = query.identity orelse "";
     const ids_csv_value = query.ids_csv orelse "";
-    const profile_states = if (query.effective) try loadProfileStatesAlloc(allocator) else try allocator.alloc(ProfileState, 0);
+    const profile_states = if (query.effective) try loadProfileStatesAlloc(allocator, query.socket_path) else try allocator.alloc(ProfileState, 0);
     defer freeProfileStates(allocator, profile_states);
 
     var kept = std.ArrayList(NodeRecord){};
@@ -8738,4 +9060,74 @@ test "buildWebtestChainNative generates relay outbound and dialerProxy landing o
     try std.testing.expectEqualStrings("proxy10", sockopt.get("dialerProxy").?.string);
     try std.testing.expect(sockopt.get("tcpFastOpen") == null);
     try std.testing.expectEqualStrings("h3", stream.get("tlsSettings").?.object.get("alpn").?.array.items[0].string);
+}
+
+test "computeFrontendDisplayOrderIndicesAlloc matches local-first sections and card order" {
+    const a = std.testing.allocator;
+    var n_local_old = try parseNodeRecordFromRawJson(a,
+        \\{"_id":"2","type":"8","_source":"manual","name":"la-hy2"}
+    );
+    defer n_local_old.deinit(a);
+    var n_sub_a1 = try parseNodeRecordFromRawJson(a,
+        \\{"_id":"586","type":"3","_source":"subscribe","_profile_id":"p_a","group":"raw_a","name":"A-vmess"}
+    );
+    defer n_sub_a1.deinit(a);
+    var n_sub_a2 = try parseNodeRecordFromRawJson(a,
+        \\{"_id":"538","type":"9","_source":"subscribe","_source_scope":"sub_a_1639","group":"raw_a","name":"A-anytls"}
+    );
+    defer n_sub_a2.deinit(a);
+    var n_sub_b1 = try parseNodeRecordFromRawJson(a,
+        \\{"_id":"201","type":"0","_source":"subscribe","_profile_id":"p_b","group":"raw_b","name":"B-ss"}
+    );
+    defer n_sub_b1.deinit(a);
+    var n_sub_a3 = try parseNodeRecordFromRawJson(a,
+        \\{"_id":"540","type":"9","_source":"subscribe","_profile_id":"p_a","group":"raw_a","name":"A-anytls-2"}
+    );
+    defer n_sub_a3.deinit(a);
+    var n_local_new = try parseNodeRecordFromRawJson(a,
+        \\{"_id":"611","type":"10","_source":"user","name":"chain-new"}
+    );
+    defer n_local_new.deinit(a);
+
+    const nodes = [_]NodeRecord{ n_local_old, n_sub_a1, n_sub_a2, n_sub_b1, n_sub_a3, n_local_new };
+
+    const scope_a = try buildSubscriptionProfileScopeAlloc(a, "Sub.A", "1639");
+    defer a.free(scope_a);
+    try std.testing.expectEqualStrings("sub_a_1639", scope_a);
+
+    const profiles = [_]ProfileState{
+        .{
+            .id = @constCast("p_a"),
+            .name = @constCast("精灵"),
+            .scope = scope_a,
+            .enabled = true,
+        },
+        .{
+            .id = @constCast("p_b"),
+            .name = @constCast("ssLinks"),
+            .scope = @constCast(""),
+            .enabled = true,
+        },
+    };
+
+    // Without card order: local (2, 611), then 精灵 (586, 538, 540), then ssLinks (201)
+    const ord_default = try computeFrontendDisplayOrderIndicesAlloc(a, &nodes, &profiles, "");
+    defer a.free(ord_default);
+    try std.testing.expectEqual(@as(usize, 6), ord_default.len);
+    try std.testing.expectEqualStrings("2", nodes[ord_default[0]].id);
+    try std.testing.expectEqualStrings("611", nodes[ord_default[1]].id);
+    try std.testing.expectEqualStrings("586", nodes[ord_default[2]].id);
+    try std.testing.expectEqualStrings("538", nodes[ord_default[3]].id);
+    try std.testing.expectEqualStrings("540", nodes[ord_default[4]].id);
+    try std.testing.expectEqualStrings("201", nodes[ord_default[5]].id);
+
+    // With card order moving 611 ahead of 2 and 540 ahead of 538 (without crossing sections!)
+    const ord_custom = try computeFrontendDisplayOrderIndicesAlloc(a, &nodes, &profiles, "201,611,540,538");
+    defer a.free(ord_custom);
+    try std.testing.expectEqualStrings("611", nodes[ord_custom[0]].id);
+    try std.testing.expectEqualStrings("2", nodes[ord_custom[1]].id);
+    try std.testing.expectEqualStrings("540", nodes[ord_custom[2]].id);
+    try std.testing.expectEqualStrings("538", nodes[ord_custom[3]].id);
+    try std.testing.expectEqualStrings("586", nodes[ord_custom[4]].id);
+    try std.testing.expectEqualStrings("201", nodes[ord_custom[5]].id);
 }
