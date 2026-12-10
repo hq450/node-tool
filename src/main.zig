@@ -1,7 +1,7 @@
 const std = @import("std");
 
-const app_version = "0.1.27";
-const webtest_cache_gen_rev = "20261210_hy2_fm_udphop";
+const app_version = "0.1.28";
+const webtest_cache_gen_rev = "20261210_chain_v1";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
 const skipd_header_prefix = 16;
@@ -28,6 +28,7 @@ const Command = enum {
     compact_ids,
     warm_cache,
     runtime_artifact,
+    validate_chain,
     reorder,
     plan,
     migrate_legacy,
@@ -96,6 +97,9 @@ const QueryOptions = struct {
     warm_direct_domains: bool = false,
     warm_webtest: bool = false,
     duplicate_match: ?[]const u8 = null,
+    relay_id: ?[]const u8 = null,
+    landing_id: ?[]const u8 = null,
+    resolve_dns: bool = false,
     socket_path: []const u8 = skipd_socket_path_default,
 };
 
@@ -482,6 +486,10 @@ const tracked_plan_fields = [_][]const u8{
     "anytls_idle_check",
     "anytls_idle_timeout",
     "anytls_min_idle",
+    "chain_relay_id",
+    "chain_relay_identity",
+    "chain_landing_id",
+    "chain_landing_identity",
 };
 
 const PlanFieldChange = struct {
@@ -699,7 +707,7 @@ fn run() !void {
         .prune_export_sources => {
             try runPruneExportSources(allocator, options.query);
         },
-        .list, .stat, .find, .airport_domains, .export_sources, .webtest_groups, .node2json, .runtime_artifact => {
+        .list, .stat, .find, .airport_domains, .export_sources, .webtest_groups, .node2json => {
             var nodes = try loadSchema2Nodes(allocator, options.query.socket_path);
             defer freeNodeSlice(allocator, nodes);
             try filterNodeSliceInPlace(allocator, &nodes, options.query);
@@ -715,9 +723,24 @@ fn run() !void {
                 .export_sources => try runExportSources(allocator, nodes, options.query),
                 .webtest_groups => try runWebtestGroups(allocator, nodes, options.query),
                 .node2json => try runNode2Json(allocator, nodes, options.query),
-                .runtime_artifact => try runRuntimeArtifact(allocator, nodes, options.query),
                 else => unreachable,
             }
+        },
+        .runtime_artifact => {
+            const all_nodes = try loadSchema2Nodes(allocator, options.query.socket_path);
+            defer freeNodeSlice(allocator, all_nodes);
+            var selected = try loadSchema2Nodes(allocator, options.query.socket_path);
+            defer freeNodeSlice(allocator, selected);
+            try filterNodeSliceInPlace(allocator, &selected, options.query);
+            if (options.query.ids_file) |ids_file| {
+                try filterNodeSliceByIdsFileInPlace(allocator, &selected, ids_file);
+            }
+            try runRuntimeArtifact(allocator, all_nodes, selected, options.query);
+        },
+        .validate_chain => {
+            const all_nodes = try loadSchema2Nodes(allocator, options.query.socket_path);
+            defer freeNodeSlice(allocator, all_nodes);
+            try runValidateChain(allocator, all_nodes, options.query);
         },
         .find_duplicates => {
             var state = try loadSchema2State(allocator, options.query.socket_path);
@@ -783,6 +806,7 @@ fn parseArgs(args: []const []const u8) !Options {
         if (std.mem.eql(u8, args[1], "compact-ids")) break :blk Command.compact_ids;
         if (std.mem.eql(u8, args[1], "warm-cache")) break :blk Command.warm_cache;
         if (std.mem.eql(u8, args[1], "runtime-artifact")) break :blk Command.runtime_artifact;
+        if (std.mem.eql(u8, args[1], "validate-chain")) break :blk Command.validate_chain;
         if (std.mem.eql(u8, args[1], "reorder")) break :blk Command.reorder;
         if (std.mem.eql(u8, args[1], "plan")) break :blk Command.plan;
         if (std.mem.eql(u8, args[1], "migrate-legacy")) break :blk Command.migrate_legacy;
@@ -921,6 +945,16 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             query.duplicate_match = args[i];
+        } else if (std.mem.eql(u8, arg, "--relay-id")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            query.relay_id = args[i];
+        } else if (std.mem.eql(u8, arg, "--landing-id")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            query.landing_id = args[i];
+        } else if (std.mem.eql(u8, arg, "--resolve-dns")) {
+            query.resolve_dns = true;
         } else if (std.mem.eql(u8, arg, "--socket")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -1719,13 +1753,13 @@ fn runWarmCache(allocator: std.mem.Allocator, state: *SchemaState, query: QueryO
     }
 }
 
-fn runRuntimeArtifact(allocator: std.mem.Allocator, nodes: []const NodeRecord, query: QueryOptions) !void {
+fn runRuntimeArtifact(allocator: std.mem.Allocator, all_nodes: []const NodeRecord, selected_nodes: []const NodeRecord, query: QueryOptions) !void {
     const output_dir = query.output_dir orelse return error.InvalidArguments;
     const profile = try resolveRuntimeArtifactProfile(query.profile);
-    const count = try materializeRuntimeArtifactsFresh(allocator, query.socket_path, nodes, output_dir, profile);
+    const count = try materializeRuntimeArtifactsFresh(allocator, query.socket_path, all_nodes, selected_nodes, output_dir, profile);
     const meta_dir = try std.fmt.allocPrint(allocator, "{s}/meta", .{output_dir});
     defer allocator.free(meta_dir);
-    var summary = try collectRuntimeArtifactSummary(allocator, meta_dir, nodes, profile);
+    var summary = try collectRuntimeArtifactSummary(allocator, meta_dir, selected_nodes, profile);
     defer summary.deinit(allocator);
 
     const stdout = std.fs.File.stdout().deprecatedWriter();
@@ -1734,6 +1768,29 @@ fn runRuntimeArtifact(allocator: std.mem.Allocator, nodes: []const NodeRecord, q
     try stdout.print("output_dir: {s}\n", .{output_dir});
     try stdout.print("count: {d}\n", .{count});
     try writeRuntimeArtifactSummary(stdout, summary);
+}
+
+fn runValidateChain(allocator: std.mem.Allocator, all_nodes: []const NodeRecord, query: QueryOptions) !void {
+    const relay_id = query.relay_id orelse return error.InvalidArguments;
+    const landing_id = query.landing_id orelse return error.InvalidArguments;
+    const stdout = std.fs.File.stdout().deprecatedWriter();
+    const stderr = std.fs.File.stderr().deprecatedWriter();
+
+    const r_idx = findNodeIndexById(all_nodes, relay_id) orelse {
+        try stderr.print("error: 前置节点不存在\n", .{});
+        std.process.exit(1);
+    };
+    const l_idx = findNodeIndexById(all_nodes, landing_id) orelse {
+        try stderr.print("error: 落地节点不存在\n", .{});
+        std.process.exit(1);
+    };
+    const require_bins = fileExists("/koolshare/bin/xray");
+    if (try validateChainPairAlloc(allocator, all_nodes[r_idx], all_nodes[l_idx], query.resolve_dns, require_bins)) |err_msg| {
+        defer allocator.free(err_msg);
+        try stderr.print("error: {s}\n", .{err_msg});
+        std.process.exit(1);
+    }
+    try stdout.print("ok: valid\n", .{});
 }
 
 fn filterNodeSliceByIdsFileInPlace(allocator: std.mem.Allocator, nodes: *[]NodeRecord, ids_file: []const u8) !void {
@@ -2161,6 +2218,9 @@ fn keepLegacyTypeField(node_type: []const u8, key: []const u8) bool {
     }
     if (std.mem.eql(u8, node_type, "9")) {
         return stringIn(key, &.{ "anytls_server", "anytls_port", "anytls_pass", "anytls_sni", "anytls_no_reuse", "anytls_dial_timeout", "anytls_idle_check", "anytls_idle_timeout", "anytls_min_idle", "anytls_ai" });
+    }
+    if (std.mem.eql(u8, node_type, "10")) {
+        return stringIn(key, &.{ "chain_relay_id", "chain_relay_identity", "chain_landing_id", "chain_landing_identity" });
     }
     return false;
 }
@@ -4552,18 +4612,27 @@ fn persistRuntimeArtifactSummaryMeta(allocator: std.mem.Allocator, meta_path: []
     try upsertMetaValue(meta_path, "builder_shell_reasons", reasons.items);
 }
 
-fn materializeRuntimeArtifactsFresh(allocator: std.mem.Allocator, socket_path: []const u8, nodes: []const NodeRecord, output_dir: []const u8, profile: RuntimeArtifactProfile) !usize {
+fn materializeRuntimeArtifactsFresh(allocator: std.mem.Allocator, socket_path: []const u8, all_nodes: []const NodeRecord, selected_nodes: []const NodeRecord, output_dir: []const u8, profile: RuntimeArtifactProfile) !usize {
     var paths = try initRuntimeArtifactPaths(allocator, output_dir);
     defer paths.deinit(allocator);
 
     try resetRuntimeArtifactOutput(paths);
-    _ = try warmJsonCache(allocator, nodes);
+    _ = try warmJsonCache(allocator, all_nodes);
 
     var ids = std.ArrayList([]const u8){};
     defer ids.deinit(allocator);
-    for (nodes) |node| {
+    for (selected_nodes) |node| {
         if (!runtimeArtifactProfileAcceptsNode(profile, node)) continue;
-        try ids.append(allocator, node.id);
+        if (!containsSliceConst(ids.items, node.id)) {
+            try ids.append(allocator, node.id);
+        }
+        if (std.mem.eql(u8, node.type_id, "10")) {
+            if (try resolveChainEndpoints(allocator, node, all_nodes)) |pair| {
+                if (!containsSliceConst(ids.items, pair.relay.id)) {
+                    try ids.append(allocator, pair.relay.id);
+                }
+            }
+        }
     }
     std.mem.sort([]const u8, ids.items, {}, lessThanNumericString);
 
@@ -4582,12 +4651,12 @@ fn materializeRuntimeArtifactsFresh(allocator: std.mem.Allocator, socket_path: [
 
     var runtime_cfg = try loadWebtestRuntimeConfig(allocator, socket_path);
     defer runtime_cfg.deinit(allocator);
-    var obfs_start_ports = try buildWebtestObfsStartPortMap(allocator, ids_file, nodes, paths.index_file);
+    var obfs_start_ports = try buildWebtestObfsStartPortMap(allocator, ids_file, all_nodes, paths.index_file);
     defer obfs_start_ports.deinit();
-    try buildWebtestNodeArtifactsWithShell(allocator, ids_file, nodes, paths.root_dir, paths.node_dir, paths.meta_dir, runtime_cfg, &obfs_start_ports);
+    try buildWebtestNodeArtifactsWithShell(allocator, ids_file, all_nodes, paths.root_dir, paths.node_dir, paths.meta_dir, runtime_cfg, &obfs_start_ports);
     try writeRuntimeArtifactIndexAndAggregate(allocator, paths, ids.items);
     try writeWebtestGlobalMeta(allocator, socket_path, paths.global_meta_file, ids.items, runtimeArtifactProfileLabel(profile));
-    var summary = try collectRuntimeArtifactSummary(allocator, paths.meta_dir, nodes, profile);
+    var summary = try collectRuntimeArtifactSummary(allocator, paths.meta_dir, selected_nodes, profile);
     defer summary.deinit(allocator);
     try persistRuntimeArtifactSummaryMeta(allocator, paths.global_meta_file, summary);
     return ids.items.len;
@@ -4609,7 +4678,16 @@ fn warmWebtestArtifacts(allocator: std.mem.Allocator, socket_path: []const u8, n
     defer ids.deinit(allocator);
     for (nodes) |node| {
         if (!isWebtestXrayLike(node)) continue;
-        try ids.append(allocator, node.id);
+        if (!containsSliceConst(ids.items, node.id)) {
+            try ids.append(allocator, node.id);
+        }
+        if (std.mem.eql(u8, node.type_id, "10")) {
+            if (try resolveChainEndpoints(allocator, node, nodes)) |pair| {
+                if (!containsSliceConst(ids.items, pair.relay.id)) {
+                    try ids.append(allocator, pair.relay.id);
+                }
+            }
+        }
     }
     std.mem.sort([]const u8, ids.items, {}, lessThanNumericString);
 
@@ -4768,7 +4846,30 @@ fn collectMissingWebtestIds(allocator: std.mem.Allocator, node_dir: []const u8, 
             defer allocator.free(cached_rev);
             const current_rev = try std.fmt.allocPrint(allocator, "{d}", .{node.rev});
             defer allocator.free(current_rev);
-            if (std.mem.eql(u8, cached_rev, current_rev)) continue;
+            if (std.mem.eql(u8, cached_rev, current_rev)) {
+                if (!std.mem.eql(u8, node.type_id, "10")) continue;
+                if (try resolveChainEndpoints(allocator, node, nodes)) |pair| {
+                    const cached_r_id = try readMetaValueAlloc(allocator, meta_path, "chain_relay_id");
+                    defer allocator.free(cached_r_id);
+                    const cached_l_id = try readMetaValueAlloc(allocator, meta_path, "chain_landing_id");
+                    defer allocator.free(cached_l_id);
+                    const cached_r_rev = try readMetaValueAlloc(allocator, meta_path, "chain_relay_rev");
+                    defer allocator.free(cached_r_rev);
+                    const cached_l_rev = try readMetaValueAlloc(allocator, meta_path, "chain_landing_rev");
+                    defer allocator.free(cached_l_rev);
+                    const cur_r_rev = try std.fmt.allocPrint(allocator, "{d}", .{pair.relay.rev});
+                    defer allocator.free(cur_r_rev);
+                    const cur_l_rev = try std.fmt.allocPrint(allocator, "{d}", .{pair.landing.rev});
+                    defer allocator.free(cur_l_rev);
+                    if (std.mem.eql(u8, cached_r_id, pair.relay.id) and
+                        std.mem.eql(u8, cached_l_id, pair.landing.id) and
+                        std.mem.eql(u8, cached_r_rev, cur_r_rev) and
+                        std.mem.eql(u8, cached_l_rev, cur_l_rev))
+                    {
+                        continue;
+                    }
+                }
+            }
         }
         try writer.writeAll(node_id);
         try writer.writeByte('\n');
@@ -4794,10 +4895,10 @@ fn buildWebtestNodeArtifactsWithShell(allocator: std.mem.Allocator, ids_file: []
         const node_id = std.mem.trim(u8, raw_line, " \t\r\n");
         if (node_id.len == 0) continue;
         if (findNodeIndexById(nodes, node_id)) |idx| {
-            if (try buildWebtestNodeArtifactNative(allocator, nodes[idx], node_dir, meta_dir, runtime_cfg, obfs_start_ports)) {
+            if (try buildWebtestNodeArtifactNative(allocator, nodes[idx], nodes, node_dir, meta_dir, runtime_cfg, obfs_start_ports)) {
                 continue;
             }
-            try shell_reasons.put(node_id, try webtestNativeFallbackReason(allocator, nodes[idx], obfs_start_ports.get(node_id)));
+            try shell_reasons.put(node_id, try webtestNativeFallbackReason(allocator, nodes[idx], nodes, obfs_start_ports.get(node_id)));
         } else {
             try shell_reasons.put(node_id, "node_not_found");
         }
@@ -4891,7 +4992,7 @@ fn loadWebtestRuntimeConfig(allocator: std.mem.Allocator, socket_path: []const u
     };
 }
 
-fn buildWebtestNodeArtifactNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir: []const u8, meta_dir: []const u8, runtime_cfg: WebtestRuntimeConfig, obfs_start_ports: *const std.StringHashMap(u16)) !bool {
+fn buildWebtestLeafNodeArtifactNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir: []const u8, meta_dir: []const u8, runtime_cfg: WebtestRuntimeConfig, obfs_start_ports: *const std.StringHashMap(u16)) !bool {
     if (std.mem.eql(u8, node.type_id, "0")) {
         return try buildWebtestSsNative(allocator, node, node_dir, meta_dir, runtime_cfg, obfs_start_ports.get(node.id));
     }
@@ -4919,7 +5020,14 @@ fn buildWebtestNodeArtifactNative(allocator: std.mem.Allocator, node: NodeRecord
     return false;
 }
 
-fn webtestNativeFallbackReason(allocator: std.mem.Allocator, node: NodeRecord, obfs_start_port: ?u16) ![]const u8 {
+fn buildWebtestNodeArtifactNative(allocator: std.mem.Allocator, node: NodeRecord, all_nodes: []const NodeRecord, node_dir: []const u8, meta_dir: []const u8, runtime_cfg: WebtestRuntimeConfig, obfs_start_ports: *const std.StringHashMap(u16)) !bool {
+    if (std.mem.eql(u8, node.type_id, "10")) {
+        return try buildWebtestChainNative(allocator, node, all_nodes, node_dir, meta_dir, runtime_cfg, obfs_start_ports);
+    }
+    return try buildWebtestLeafNodeArtifactNative(allocator, node, node_dir, meta_dir, runtime_cfg, obfs_start_ports);
+}
+
+fn webtestNativeFallbackReason(allocator: std.mem.Allocator, node: NodeRecord, all_nodes: []const NodeRecord, obfs_start_port: ?u16) ![]const u8 {
     if (std.mem.eql(u8, node.type_id, "0")) {
         const method = try extractStringFieldAlloc(allocator, node.raw_json, "method");
         defer if (method) |value| allocator.free(value);
@@ -5035,6 +5143,14 @@ fn webtestNativeFallbackReason(allocator: std.mem.Allocator, node: NodeRecord, o
         defer if (pass) |value| allocator.free(value);
         if (pass == null or pass.?.len == 0) return "anytls_password_missing";
         if (obfs_start_port == null) return "anytls_port_unavailable";
+        return "native_supported";
+    }
+    if (std.mem.eql(u8, node.type_id, "10")) {
+        const pair = (try resolveChainEndpoints(allocator, node, all_nodes)) orelse return "chain_endpoint_missing";
+        if (try validateChainPairAlloc(allocator, pair.relay, pair.landing, false, false)) |err_msg| {
+            allocator.free(err_msg);
+            return "chain_pair_invalid";
+        }
         return "native_supported";
     }
     return "protocol_not_supported";
@@ -6370,13 +6486,339 @@ fn buildWebtestTuicNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
     return true;
 }
 
+const ChainEndpointPair = struct {
+    relay: NodeRecord,
+    landing: NodeRecord,
+};
+
+fn normalizeHostAlloc(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len >= 2 and s[0] == '[' and s[s.len - 1] == ']') {
+        s = s[1 .. s.len - 1];
+    }
+    while (s.len > 0 and s[s.len - 1] == '.') {
+        s = s[0 .. s.len - 1];
+    }
+    const out = try allocator.alloc(u8, s.len);
+    for (s, 0..) |ch, i| {
+        out[i] = std.ascii.toLower(ch);
+    }
+    return out;
+}
+
+fn isNonEmptyAirportKey(val: []const u8) bool {
+    const trimmed = std.mem.trim(u8, val, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    if (std.ascii.eqlIgnoreCase(trimmed, "local")) return false;
+    if (std.ascii.eqlIgnoreCase(trimmed, "sub")) return false;
+    return true;
+}
+
+fn isSubscribeNodeRecord(node: NodeRecord) bool {
+    if (std.ascii.eqlIgnoreCase(node.source, "subscribe")) return true;
+    if (std.mem.trim(u8, node.profile_id, " \t\r\n").len > 0) return true;
+    if (isNonEmptyAirportKey(node.airport_identity)) return true;
+    if (isNonEmptyAirportKey(node.source_scope)) return true;
+    if (std.mem.trim(u8, node.source_url_hash, " \t\r\n").len > 0) return true;
+    if (std.mem.trim(u8, node.group, " \t\r\n").len > 0) return true;
+    return false;
+}
+
+fn sameNonEmptyIgnoreCase(a: []const u8, b: []const u8) bool {
+    const ta = std.mem.trim(u8, a, " \t\r\n");
+    const tb = std.mem.trim(u8, b, " \t\r\n");
+    return ta.len > 0 and tb.len > 0 and std.ascii.eqlIgnoreCase(ta, tb);
+}
+
+fn sameAirportNodes(a: NodeRecord, b: NodeRecord) bool {
+    if (!isSubscribeNodeRecord(a) or !isSubscribeNodeRecord(b)) return false;
+    if (sameNonEmptyIgnoreCase(a.profile_id, b.profile_id)) return true;
+    if (isNonEmptyAirportKey(a.airport_identity) and isNonEmptyAirportKey(b.airport_identity) and
+        std.ascii.eqlIgnoreCase(std.mem.trim(u8, a.airport_identity, " \t\r\n"), std.mem.trim(u8, b.airport_identity, " \t\r\n")))
+    {
+        return true;
+    }
+    if (isNonEmptyAirportKey(a.source_scope) and isNonEmptyAirportKey(b.source_scope) and
+        std.ascii.eqlIgnoreCase(std.mem.trim(u8, a.source_scope, " \t\r\n"), std.mem.trim(u8, b.source_scope, " \t\r\n")))
+    {
+        return true;
+    }
+    if (sameNonEmptyIgnoreCase(a.source_url_hash, b.source_url_hash)) return true;
+    if (sameNonEmptyIgnoreCase(a.group, b.group)) return true;
+    return false;
+}
+
+fn isChainRelayTypeAllowed(node: NodeRecord, require_bins: bool) bool {
+    if (node.retired_transport) return false;
+    if (std.mem.eql(u8, node.type_id, "0") or
+        std.mem.eql(u8, node.type_id, "3") or
+        std.mem.eql(u8, node.type_id, "4") or
+        std.mem.eql(u8, node.type_id, "5") or
+        std.mem.eql(u8, node.type_id, "8"))
+    {
+        return true;
+    }
+    if (std.mem.eql(u8, node.type_id, "1")) return !require_bins or fileExists("/koolshare/bin/rss-local");
+    if (std.mem.eql(u8, node.type_id, "7")) return !require_bins or fileExists("/koolshare/bin/tuic-client");
+    if (std.mem.eql(u8, node.type_id, "9")) return !require_bins or fileExists("/koolshare/bin/anytls-zig");
+    return false;
+}
+
+fn isChainLandingTypeAllowed(node: NodeRecord) bool {
+    if (node.retired_transport) return false;
+    if (std.mem.eql(u8, node.type_id, "0")) {
+        return !containsSsTlsObfs(node.raw_json);
+    }
+    return std.mem.eql(u8, node.type_id, "3") or
+        std.mem.eql(u8, node.type_id, "4") or
+        std.mem.eql(u8, node.type_id, "5") or
+        std.mem.eql(u8, node.type_id, "8");
+}
+
+fn formatAddressIpAlloc(allocator: std.mem.Allocator, addr: std.net.Address) ![]u8 {
+    var buf = std.ArrayList(u8){};
+    errdefer buf.deinit(allocator);
+    const writer = buf.writer(allocator);
+    switch (addr.any.family) {
+        std.posix.AF.INET => {
+            const bytes: *const [4]u8 = @ptrCast(&addr.in.sa.addr);
+            try writer.print("{d}.{d}.{d}.{d}", .{ bytes[0], bytes[1], bytes[2], bytes[3] });
+        },
+        std.posix.AF.INET6 => {
+            var tmp: [64]u8 = undefined;
+            const full = std.fmt.bufPrint(&tmp, "{f}", .{addr}) catch return error.FormatFailed;
+            // Format for IPv6 Address is "[addr]:port"
+            const trimmed = if (std.mem.startsWith(u8, full, "[")) blk: {
+                const close = std.mem.indexOfScalar(u8, full, ']') orelse full.len;
+                break :blk full[1..close];
+            } else full;
+            try writer.writeAll(trimmed);
+        },
+        else => return error.UnsupportedAddressFamily,
+    }
+    return try buf.toOwnedSlice(allocator);
+}
+
+fn resolveHostIpsAlloc(allocator: std.mem.Allocator, host: []const u8) !std.ArrayList([]u8) {
+    var ips = std.ArrayList([]u8){};
+    errdefer {
+        for (ips.items) |ip| allocator.free(ip);
+        ips.deinit(allocator);
+    }
+    if (host.len == 0) return ips;
+    if (std.net.Address.parseIp(host, 0)) |parsed| {
+        const s = try formatAddressIpAlloc(allocator, parsed);
+        try ips.append(allocator, s);
+        return ips;
+    } else |_| {}
+
+    const list = std.net.getAddressList(allocator, host, 80) catch return ips;
+    defer list.deinit();
+    for (list.addrs) |addr| {
+        const s = formatAddressIpAlloc(allocator, addr) catch continue;
+        var dup = false;
+        for (ips.items) |existing| {
+            if (std.ascii.eqlIgnoreCase(existing, s)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            allocator.free(s);
+        } else {
+            try ips.append(allocator, s);
+        }
+    }
+    return ips;
+}
+
+fn validateChainPairAlloc(allocator: std.mem.Allocator, relay: NodeRecord, landing: NodeRecord, resolve_dns: bool, require_bins: bool) !?[]u8 {
+    if (std.mem.eql(u8, relay.id, landing.id)) {
+        return try allocator.dupe(u8, "前置节点与落地节点不能为同一节点");
+    }
+    if (relay.identity.len > 0 and std.mem.eql(u8, relay.identity, landing.identity)) {
+        return try allocator.dupe(u8, "前置节点与落地节点不能为同一节点");
+    }
+    if (!isChainRelayTypeAllowed(relay, require_bins)) {
+        return try allocator.dupe(u8, "该前置节点协议不支持作为链式前置（或缺少对应客户端二进制）");
+    }
+    if (!isChainLandingTypeAllowed(landing)) {
+        return try allocator.dupe(u8, "该落地节点协议不支持作为链式落地（落地仅支持 Xray 原生协议）");
+    }
+    if (sameAirportNodes(relay, landing)) {
+        return try allocator.dupe(u8, "同一机场的节点不能互为链式代理");
+    }
+    const r_host = try normalizeHostAlloc(allocator, relay.server);
+    defer allocator.free(r_host);
+    const l_host = try normalizeHostAlloc(allocator, landing.server);
+    defer allocator.free(l_host);
+    if (r_host.len > 0 and l_host.len > 0 and std.mem.eql(u8, r_host, l_host)) {
+        return try std.fmt.allocPrint(allocator, "前置节点与落地节点服务器地址相同（{s}），禁止互链", .{r_host});
+    }
+    if (resolve_dns and r_host.len > 0 and l_host.len > 0) {
+        var r_ips = try resolveHostIpsAlloc(allocator, r_host);
+        defer {
+            for (r_ips.items) |ip| allocator.free(ip);
+            r_ips.deinit(allocator);
+        }
+        var l_ips = try resolveHostIpsAlloc(allocator, l_host);
+        defer {
+            for (l_ips.items) |ip| allocator.free(ip);
+            l_ips.deinit(allocator);
+        }
+        for (r_ips.items) |rip| {
+            for (l_ips.items) |lip| {
+                if (std.ascii.eqlIgnoreCase(rip, lip)) {
+                    return try std.fmt.allocPrint(allocator, "前置节点与落地节点解析到相同服务器 IP（{s}），禁止互链", .{rip});
+                }
+            }
+        }
+    }
+    return null;
+}
+
+fn findNodeByIdOrIdentity(all_nodes: []const NodeRecord, target_id: ?[]const u8, target_identity: ?[]const u8) ?NodeRecord {
+    if (target_id) |tid| {
+        if (tid.len > 0) {
+            if (findNodeIndexById(all_nodes, tid)) |idx| {
+                const candidate = all_nodes[idx];
+                if (target_identity == null or target_identity.?.len == 0 or candidate.identity.len == 0 or std.mem.eql(u8, candidate.identity, target_identity.?)) {
+                    return candidate;
+                }
+            }
+        }
+    }
+    if (target_identity) |ident| {
+        if (ident.len > 0) {
+            for (all_nodes) |candidate| {
+                if (std.mem.eql(u8, candidate.identity, ident)) return candidate;
+            }
+        }
+    }
+    return null;
+}
+
+fn resolveChainEndpoints(allocator: std.mem.Allocator, chain_node: NodeRecord, all_nodes: []const NodeRecord) !?ChainEndpointPair {
+    const r_id = try extractStringFieldAlloc(allocator, chain_node.raw_json, "chain_relay_id");
+    defer if (r_id) |v| allocator.free(v);
+    const r_ident = try extractStringFieldAlloc(allocator, chain_node.raw_json, "chain_relay_identity");
+    defer if (r_ident) |v| allocator.free(v);
+    const l_id = try extractStringFieldAlloc(allocator, chain_node.raw_json, "chain_landing_id");
+    defer if (l_id) |v| allocator.free(v);
+    const l_ident = try extractStringFieldAlloc(allocator, chain_node.raw_json, "chain_landing_identity");
+    defer if (l_ident) |v| allocator.free(v);
+
+    const relay = findNodeByIdOrIdentity(all_nodes, r_id, r_ident) orelse return null;
+    const landing = findNodeByIdOrIdentity(all_nodes, l_id, l_ident) orelse return null;
+    return .{ .relay = relay, .landing = landing };
+}
+
+fn buildWebtestChainNative(
+    allocator: std.mem.Allocator,
+    node: NodeRecord,
+    all_nodes: []const NodeRecord,
+    node_dir: []const u8,
+    meta_dir: []const u8,
+    runtime_cfg: WebtestRuntimeConfig,
+    obfs_start_ports: *const std.StringHashMap(u16),
+) !bool {
+    const pair = (try resolveChainEndpoints(allocator, node, all_nodes)) orelse return false;
+    if (try validateChainPairAlloc(allocator, pair.relay, pair.landing, false, false)) |err_msg| {
+        allocator.free(err_msg);
+        return false;
+    }
+
+    // Ensure relay outbound artifact exists in node_dir
+    const relay_out_path = try std.fmt.allocPrint(allocator, "{s}/{s}_outbounds.json", .{ node_dir, pair.relay.id });
+    defer allocator.free(relay_out_path);
+    if (!fileExists(relay_out_path)) {
+        const relay_ok = try buildWebtestLeafNodeArtifactNative(allocator, pair.relay, node_dir, meta_dir, runtime_cfg, obfs_start_ports);
+        if (!relay_ok) return false;
+    }
+
+    // Build landing outbound into a temporary directory, then rewrite tag & inject dialerProxy
+    const tmp_root = try std.fmt.allocPrint(allocator, "{s}/.chain_tmp_{s}_{d}", .{ node_dir, node.id, std.time.microTimestamp() });
+    defer {
+        std.fs.cwd().deleteTree(tmp_root) catch {};
+        allocator.free(tmp_root);
+    }
+    const tmp_nodes = try std.fmt.allocPrint(allocator, "{s}/nodes", .{tmp_root});
+    defer allocator.free(tmp_nodes);
+    const tmp_meta = try std.fmt.allocPrint(allocator, "{s}/meta", .{tmp_root});
+    defer allocator.free(tmp_meta);
+    try ensureDirExistsCompat(tmp_nodes);
+    try ensureDirExistsCompat(tmp_meta);
+
+    const empty_ports = std.StringHashMap(u16).init(allocator);
+    const landing_ok = try buildWebtestLeafNodeArtifactNative(allocator, pair.landing, tmp_nodes, tmp_meta, runtime_cfg, &empty_ports);
+    if (!landing_ok) return false;
+
+    const tmp_landing_out = try std.fmt.allocPrint(allocator, "{s}/{s}_outbounds.json", .{ tmp_nodes, pair.landing.id });
+    defer allocator.free(tmp_landing_out);
+    const landing_bytes = try readFileAllocCompat(allocator, tmp_landing_out, max_skipd_frame);
+    defer allocator.free(landing_bytes);
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var doc = try std.json.parseFromSliceLeaky(std.json.Value, arena, landing_bytes, .{});
+    if (doc != .object) return false;
+
+    const chain_tag = try std.fmt.allocPrint(arena, "proxy{s}", .{node.id});
+    const relay_tag = try std.fmt.allocPrint(arena, "proxy{s}", .{pair.relay.id});
+    try doc.object.put("tag", .{ .string = chain_tag });
+    _ = doc.object.orderedRemove("sockopt");
+
+    if (doc.object.getPtr("streamSettings") == null or doc.object.getPtr("streamSettings").?.* != .object) {
+        try doc.object.put("streamSettings", .{ .object = std.json.ObjectMap.init(arena) });
+    }
+    const stream = doc.object.getPtr("streamSettings").?;
+    if (stream.object.getPtr("sockopt") == null or stream.object.getPtr("sockopt").?.* != .object) {
+        try stream.object.put("sockopt", .{ .object = std.json.ObjectMap.init(arena) });
+    }
+    const sockopt = stream.object.getPtr("sockopt").?;
+    _ = sockopt.object.orderedRemove("tcpFastOpen");
+    try sockopt.object.put("dialerProxy", .{ .string = relay_tag });
+
+    const rendered = try std.json.Stringify.valueAlloc(arena, doc, .{ .whitespace = .indent_2 });
+    const out_path = try std.fmt.allocPrint(allocator, "{s}/{s}_outbounds.json", .{ node_dir, node.id });
+    defer allocator.free(out_path);
+    const meta_path = try std.fmt.allocPrint(allocator, "{s}/{s}.meta", .{ meta_dir, node.id });
+    defer allocator.free(meta_path);
+    try writeFileAtomic(out_path, rendered);
+
+    const meta = try std.fmt.allocPrint(
+        allocator,
+        "node_type=10\nnode_rev={d}\nchain_relay_id={s}\nchain_relay_rev={d}\nchain_relay_type={s}\nchain_landing_id={s}\nchain_landing_rev={d}\nchain_landing_type={s}\nlinux_ver={s}\nss_basic_tfo={s}\nserver_resolv_mode={s}\nserver_resolver={s}\nbuilder=native\nbuilder_reason=native\nhas_start=0\nhas_stop=0\nstart_port=\nbuilt_at={d}\n",
+        .{
+            node.rev,
+            pair.relay.id,
+            pair.relay.rev,
+            pair.relay.type_id,
+            pair.landing.id,
+            pair.landing.rev,
+            pair.landing.type_id,
+            runtime_cfg.linux_ver,
+            runtime_cfg.tfo,
+            runtime_cfg.resolv_mode,
+            runtime_cfg.resolver,
+            std.time.timestamp(),
+        },
+    );
+    defer allocator.free(meta);
+    try writeFileAtomic(meta_path, meta);
+    return true;
+}
+
 fn isWebtestXrayLike(node: NodeRecord) bool {
     if (node.retired_transport) return false;
     return std.mem.eql(u8, node.type_id, "0") or
         std.mem.eql(u8, node.type_id, "3") or
         std.mem.eql(u8, node.type_id, "4") or
         std.mem.eql(u8, node.type_id, "5") or
-        std.mem.eql(u8, node.type_id, "8");
+        std.mem.eql(u8, node.type_id, "8") or
+        std.mem.eql(u8, node.type_id, "10");
 }
 
 fn isShuntRuntimeSupported(node: NodeRecord) bool {
@@ -6388,6 +6830,7 @@ fn isShuntRuntimeSupported(node: NodeRecord) bool {
         std.mem.eql(u8, node.type_id, "4") or
         std.mem.eql(u8, node.type_id, "5") or
         std.mem.eql(u8, node.type_id, "8") or
+        std.mem.eql(u8, node.type_id, "10") or
         (std.mem.eql(u8, node.type_id, "9") and fileExists("/koolshare/bin/anytls-zig")) or
         (std.mem.eql(u8, node.type_id, "1") and fileExists("/koolshare/bin/rss-local")) or
         (std.mem.eql(u8, node.type_id, "7") and fileExists("/koolshare/bin/tuic-client"));
@@ -7162,6 +7605,7 @@ fn protocolInfo(type_id: []const u8, xray_prot: []const u8) struct { short: []co
     if (std.mem.eql(u8, type_id, "7")) return .{ .short = "tuic", .label = "TUIC" };
     if (std.mem.eql(u8, type_id, "8")) return .{ .short = "hysteria2", .label = "Hysteria2" };
     if (std.mem.eql(u8, type_id, "9")) return .{ .short = "anytls", .label = "AnyTLS" };
+    if (std.mem.eql(u8, type_id, "10")) return .{ .short = "chain", .label = "Chain" };
     return .{ .short = "unknown", .label = "Unknown" };
 }
 
@@ -7431,7 +7875,8 @@ fn isWebtestXrayLikeTag(tag: []const u8) bool {
         std.mem.eql(u8, tag, "03") or
         std.mem.eql(u8, tag, "04") or
         std.mem.eql(u8, tag, "05") or
-        std.mem.eql(u8, tag, "08");
+        std.mem.eql(u8, tag, "08") or
+        std.mem.eql(u8, tag, "10");
 }
 
 fn writeSourceBuckets(allocator: std.mem.Allocator, buckets: *std.ArrayList(SourceExportBucket)) !void {
@@ -7679,6 +8124,7 @@ fn printUsage(writer: anytype) !void {
             "  node-tool compact-ids [options]\n" ++
             "  node-tool warm-cache [options]\n" ++
             "  node-tool runtime-artifact [options]\n" ++
+            "  node-tool validate-chain [options]\n" ++
             "  node-tool reorder [options]\n" ++
             "  node-tool plan [options]\n" ++
             "  node-tool migrate-legacy [options]\n" ++
@@ -7707,6 +8153,7 @@ fn printCommandUsage(command: Command, writer: anytype) !void {
         .compact_ids => try writer.writeAll("Usage: node-tool compact-ids [--dry-run] [--socket path]\n"),
         .warm_cache => try writer.writeAll("Usage: node-tool warm-cache [--env] [--json] [--direct-domains] [--webtest] [--ids 1,2,3 | --ids-file /tmp/ids.txt] [--source user|subscribe] [--source-tag tag] [--profile-id value] [--effective] [--airport-identity value] [--group name] [--protocol type] [--name keyword] [--identity value] [--socket path]\n"),
         .runtime_artifact => try writer.writeAll("Usage: node-tool runtime-artifact --profile webtest|shunt --output-dir /tmp/fancyss_runtime [--ids 1,2,3 | --ids-file /tmp/ids.txt] [--source user|subscribe] [--source-tag tag] [--profile-id value] [--effective] [--airport-identity value] [--group name] [--protocol type] [--name keyword] [--identity value] [--socket path]\n"),
+        .validate_chain => try writer.writeAll("Usage: node-tool validate-chain --relay-id <id> --landing-id <id> [--resolve-dns] [--socket path]\n"),
         .reorder => try writer.writeAll("Usage: node-tool reorder [--ids 5,3,1 | --sort name|created|updated|id|protocol] [--source user|subscribe] [--source-tag tag] [--profile-id value] [--airport-identity value] [--group name] [--protocol type] [--name keyword] [--identity value] [--dry-run] [--socket path]\n"),
         .plan => try writer.writeAll("Usage: node-tool plan [--input nodes.jsonl | --stdin] [--mode append|replace] [--reuse-ids] [--source user|subscribe] [--format json|text|shell] [--socket path]\n"),
         .migrate_legacy => try writer.writeAll("Usage: node-tool migrate-legacy [--meta /tmp/legacy_subscribe_sources.tsv] [--dry-run] [--socket path]\n"),
@@ -8179,4 +8626,116 @@ test "webtest native builders emit ALPN h3 for XHTTP VLESS, VMess, and Trojan" {
     try std.testing.expectEqual(@as(usize, 2), trojan_alpn.len);
     try std.testing.expectEqualStrings("h3", trojan_alpn[0].string);
     try std.testing.expectEqualStrings("http/1.1", trojan_alpn[1].string);
+}
+
+test "chain validation enforces same-airport, same-server, same-IP, and role restrictions" {
+    const a = std.testing.allocator;
+
+    var sub_a1 = try parseNodeRecordFromRawJson(a,
+        \\{"_id":"10","type":"9","_source":"subscribe","_profile_id":"prof_a","_airport_identity":"airport_a","anytls_server":"hk1.a.test","anytls_port":"443","anytls_pass":"pw"}
+    );
+    defer sub_a1.deinit(a);
+    var sub_a2 = try parseNodeRecordFromRawJson(a,
+        \\{"_id":"11","type":"4","_source":"subscribe","_profile_id":"prof_a","_airport_identity":"airport_a","server":"us1.a.test","port":"443","xray_prot":"vless","xray_uuid":"11111111-1111-1111-1111-111111111111"}
+    );
+    defer sub_a2.deinit(a);
+    var sub_b1 = try parseNodeRecordFromRawJson(a,
+        \\{"_id":"12","type":"4","_source":"subscribe","_profile_id":"prof_b","_airport_identity":"airport_b","server":"us1.b.test","port":"443","xray_prot":"vless","xray_uuid":"11111111-1111-1111-1111-111111111111"}
+    );
+    defer sub_b1.deinit(a);
+    var local_1 = try parseNodeRecordFromRawJson(a,
+        \\{"_id":"20","type":"5","_source":"user","_airport_identity":"local","server":"127.0.0.1","port":"443","trojan_uuid":"pw"}
+    );
+    defer local_1.deinit(a);
+    var local_2 = try parseNodeRecordFromRawJson(a,
+        \\{"_id":"21","type":"4","_source":"user","_airport_identity":"local","server":"localhost","port":"8443","xray_prot":"vless","xray_uuid":"11111111-1111-1111-1111-111111111111"}
+    );
+    defer local_2.deinit(a);
+    var local_3 = try parseNodeRecordFromRawJson(a,
+        \\{"_id":"22","type":"4","_source":"user","_airport_identity":"local","server":"dc9.example.test","port":"29443","xray_prot":"vless","xray_uuid":"11111111-1111-1111-1111-111111111111","xray_network":"xhttp","xray_network_security":"tls","xray_network_security_alpn_h3":"1"}
+    );
+    defer local_3.deinit(a);
+
+    // Same airport rejected
+    const err_same_airport = (try validateChainPairAlloc(a, sub_a1, sub_a2, false, false)).?;
+    defer a.free(err_same_airport);
+    try std.testing.expect(std.mem.indexOf(u8, err_same_airport, "同一机场") != null);
+
+    // Cross airport allowed (AnyTLS relay -> VLESS landing)
+    try std.testing.expect((try validateChainPairAlloc(a, sub_a1, sub_b1, false, false)) == null);
+
+    // AnyTLS as landing rejected
+    const err_role = (try validateChainPairAlloc(a, sub_b1, sub_a1, false, false)).?;
+    defer a.free(err_role);
+    try std.testing.expect(std.mem.indexOf(u8, err_role, "落地") != null);
+
+    // Local + Local different servers allowed (without DNS), rejected with DNS when localhost == 127.0.0.1!
+    try std.testing.expect((try validateChainPairAlloc(a, local_1, local_3, false, false)) == null);
+    const err_same_ip = (try validateChainPairAlloc(a, local_1, local_2, true, false)).?;
+    defer a.free(err_same_ip);
+    try std.testing.expect(std.mem.indexOf(u8, err_same_ip, "127.0.0.1") != null);
+
+    // Same node rejected
+    const err_self = (try validateChainPairAlloc(a, local_3, local_3, false, false)).?;
+    defer a.free(err_self);
+    try std.testing.expect(std.mem.indexOf(u8, err_self, "同一节点") != null);
+}
+
+test "buildWebtestChainNative generates relay outbound and dialerProxy landing outbound" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(root_path);
+    const node_dir = try std.fmt.allocPrint(a, "{s}/nodes", .{root_path});
+    defer a.free(node_dir);
+    const meta_dir = try std.fmt.allocPrint(a, "{s}/meta", .{root_path});
+    defer a.free(meta_dir);
+    try std.fs.cwd().makePath(node_dir);
+    try std.fs.cwd().makePath(meta_dir);
+    const runtime_cfg = WebtestRuntimeConfig{
+        .linux_ver = @constCast("54"),
+        .tfo = @constCast("1"),
+        .resolv_mode = @constCast("0"),
+        .resolver = @constCast(""),
+    };
+
+    var relay = try parseNodeRecordFromRawJson(a,
+        \\{"_id":"10","type":"9","_source":"subscribe","_profile_id":"prof_a","_airport_identity":"airport_a","anytls_server":"hk.a.test","anytls_port":"443","anytls_pass":"secret"}
+    );
+    defer relay.deinit(a);
+    var landing = try parseNodeRecordFromRawJson(a,
+        \\{"_id":"22","type":"4","_source":"user","_airport_identity":"local","server":"dc9.example.test","port":"29443","xray_prot":"vless","xray_uuid":"11111111-1111-1111-1111-111111111111","xray_network":"xhttp","xray_network_path":"/xh","xray_network_security":"tls","xray_network_security_sni":"dc9.example.test","xray_network_security_alpn_h3":"1"}
+    );
+    defer landing.deinit(a);
+    var chain = try parseNodeRecordFromRawJson(a,
+        \\{"_id":"99","type":"10","_source":"user","_airport_identity":"local","name":"HK->LA","chain_relay_id":"10","chain_landing_id":"22"}
+    );
+    defer chain.deinit(a);
+
+    const all_nodes = [_]NodeRecord{ relay, landing, chain };
+    var ports = std.StringHashMap(u16).init(a);
+    defer ports.deinit();
+    try ports.put(relay.id, 34567);
+
+    try std.testing.expect(try buildWebtestChainNative(a, chain, &all_nodes, node_dir, meta_dir, runtime_cfg, &ports));
+
+    // Verify relay outbound exists
+    const relay_out_path = try std.fmt.allocPrint(a, "{s}/10_outbounds.json", .{node_dir});
+    defer a.free(relay_out_path);
+    try std.testing.expect(fileExists(relay_out_path));
+
+    // Verify chain outbound has tag proxy99, dialerProxy proxy10, no tcpFastOpen, and keeps alpn=["h3"]
+    const chain_out_path = try std.fmt.allocPrint(a, "{s}/99_outbounds.json", .{node_dir});
+    defer a.free(chain_out_path);
+    const chain_bytes = try std.fs.cwd().readFileAlloc(a, chain_out_path, 65536);
+    defer a.free(chain_bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, chain_bytes, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("proxy99", parsed.value.object.get("tag").?.string);
+    const stream = parsed.value.object.get("streamSettings").?.object;
+    const sockopt = stream.get("sockopt").?.object;
+    try std.testing.expectEqualStrings("proxy10", sockopt.get("dialerProxy").?.string);
+    try std.testing.expect(sockopt.get("tcpFastOpen") == null);
+    try std.testing.expectEqualStrings("h3", stream.get("tlsSettings").?.object.get("alpn").?.array.items[0].string);
 }
