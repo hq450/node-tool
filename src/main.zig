@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.26";
+const app_version = "0.1.27";
 const webtest_cache_gen_rev = "20261210_hy2_fm_udphop";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -2015,14 +2015,19 @@ fn buildLegacyNodeJsonAlloc(allocator: std.mem.Allocator, arena: std.mem.Allocat
     try normalizeLegacyBoolField(arena, &draft.fields, "v2ray_use_json");
     try normalizeLegacyBoolField(arena, &draft.fields, "v2ray_mux_enable");
     try normalizeLegacyBoolField(arena, &draft.fields, "v2ray_network_security_ai");
+    try normalizeLegacyBoolField(arena, &draft.fields, "v2ray_network_security_alpn_h3");
     try normalizeLegacyBoolField(arena, &draft.fields, "v2ray_network_security_alpn_h2");
     try normalizeLegacyBoolField(arena, &draft.fields, "v2ray_network_security_alpn_http");
     try normalizeLegacyBoolField(arena, &draft.fields, "xray_use_json");
     try normalizeLegacyBoolField(arena, &draft.fields, "xray_network_security_ai");
+    try normalizeLegacyBoolField(arena, &draft.fields, "xray_network_security_alpn_h3");
     try normalizeLegacyBoolField(arena, &draft.fields, "xray_network_security_alpn_h2");
     try normalizeLegacyBoolField(arena, &draft.fields, "xray_network_security_alpn_http");
     try normalizeLegacyBoolField(arena, &draft.fields, "xray_show");
     try normalizeLegacyBoolField(arena, &draft.fields, "trojan_ai");
+    try normalizeLegacyBoolField(arena, &draft.fields, "trojan_alpn_h3");
+    try normalizeLegacyBoolField(arena, &draft.fields, "trojan_alpn_h2");
+    try normalizeLegacyBoolField(arena, &draft.fields, "trojan_alpn_http");
     try normalizeLegacyBoolField(arena, &draft.fields, "trojan_tfo");
     try normalizeLegacyBoolField(arena, &draft.fields, "hy2_ai");
     try normalizeLegacyBoolField(arena, &draft.fields, "hy2_tfo");
@@ -2137,13 +2142,13 @@ fn keepLegacyTypeField(node_type: []const u8, key: []const u8) bool {
         return stringIn(key, &.{ "server", "port", "method", "password", "rss_protocol", "rss_protocol_param", "rss_obfs", "rss_obfs_param" });
     }
     if (std.mem.eql(u8, node_type, "3")) {
-        return stringIn(key, &.{ "server", "port", "v2ray_uuid", "v2ray_alterid", "v2ray_security", "v2ray_network", "v2ray_headtype_tcp", "v2ray_headtype_kcp", "v2ray_kcp_seed", "v2ray_headtype_quic", "v2ray_grpc_mode", "v2ray_grpc_authority", "v2ray_network_path", "v2ray_network_host", "v2ray_network_security", "v2ray_network_security_ai", "v2ray_network_security_alpn_h2", "v2ray_network_security_alpn_http", "v2ray_network_security_sni", "v2ray_mux_concurrency", "v2ray_json", "v2ray_use_json", "v2ray_mux_enable" });
+        return stringIn(key, &.{ "server", "port", "v2ray_uuid", "v2ray_alterid", "v2ray_security", "v2ray_network", "v2ray_headtype_tcp", "v2ray_headtype_kcp", "v2ray_kcp_seed", "v2ray_headtype_quic", "v2ray_grpc_mode", "v2ray_grpc_authority", "v2ray_network_path", "v2ray_network_host", "v2ray_network_security", "v2ray_network_security_ai", "v2ray_network_security_alpn_h3", "v2ray_network_security_alpn_h2", "v2ray_network_security_alpn_http", "v2ray_network_security_sni", "v2ray_mux_concurrency", "v2ray_json", "v2ray_use_json", "v2ray_mux_enable" });
     }
     if (std.mem.eql(u8, node_type, "4")) {
-        return stringIn(key, &.{ "server", "port", "xray_uuid", "xray_alterid", "xray_prot", "xray_encryption", "xray_flow", "xray_network", "xray_headtype_tcp", "xray_headtype_kcp", "xray_kcp_seed", "xray_headtype_quic", "xray_grpc_mode", "xray_grpc_authority", "xray_xhttp_mode", "xray_xhttp_extra", "xray_fm", "xray_network_path", "xray_network_host", "xray_network_security", "xray_network_security_ai", "xray_network_security_alpn_h2", "xray_network_security_alpn_http", "xray_network_security_sni", "xray_pcs", "xray_vcn", "xray_fingerprint", "xray_publickey", "xray_shortid", "xray_spiderx", "xray_show", "xray_json", "xray_use_json" });
+        return stringIn(key, &.{ "server", "port", "xray_uuid", "xray_alterid", "xray_prot", "xray_encryption", "xray_flow", "xray_network", "xray_headtype_tcp", "xray_headtype_kcp", "xray_kcp_seed", "xray_headtype_quic", "xray_grpc_mode", "xray_grpc_authority", "xray_xhttp_mode", "xray_xhttp_extra", "xray_fm", "xray_network_path", "xray_network_host", "xray_network_security", "xray_network_security_ai", "xray_network_security_alpn_h3", "xray_network_security_alpn_h2", "xray_network_security_alpn_http", "xray_network_security_sni", "xray_pcs", "xray_vcn", "xray_fingerprint", "xray_publickey", "xray_shortid", "xray_spiderx", "xray_show", "xray_json", "xray_use_json" });
     }
     if (std.mem.eql(u8, node_type, "5")) {
-        return stringIn(key, &.{ "server", "port", "trojan_ai", "trojan_uuid", "trojan_sni", "trojan_pcs", "trojan_vcn", "trojan_tfo", "trojan_plugin", "trojan_obfs", "trojan_obfshost", "trojan_obfsuri" });
+        return stringIn(key, &.{ "server", "port", "trojan_ai", "trojan_uuid", "trojan_sni", "trojan_alpn_h3", "trojan_alpn_h2", "trojan_alpn_http", "trojan_pcs", "trojan_vcn", "trojan_tfo", "trojan_plugin", "trojan_obfs", "trojan_obfshost", "trojan_obfsuri" });
     }
     if (std.mem.eql(u8, node_type, "6")) {
         return stringIn(key, &.{ "naive_prot", "naive_server", "naive_port", "naive_user", "naive_pass" });
@@ -5261,6 +5266,8 @@ fn buildWebtestVmessNative(allocator: std.mem.Allocator, node: NodeRecord, node_
     defer if (grpc_mode) |value| allocator.free(value);
     const security_sni = try extractStringFieldAlloc(allocator, node.raw_json, "v2ray_network_security_sni");
     defer if (security_sni) |value| allocator.free(value);
+    const alpn_h3 = try extractStringFieldAlloc(allocator, node.raw_json, "v2ray_network_security_alpn_h3");
+    defer if (alpn_h3) |value| allocator.free(value);
     const alpn_h2 = try extractStringFieldAlloc(allocator, node.raw_json, "v2ray_network_security_alpn_h2");
     defer if (alpn_h2) |value| allocator.free(value);
     const alpn_http = try extractStringFieldAlloc(allocator, node.raw_json, "v2ray_network_security_alpn_http");
@@ -5297,14 +5304,7 @@ fn buildWebtestVmessNative(allocator: std.mem.Allocator, node: NodeRecord, node_
     const sni_json = try allocJsonStringOrNull(allocator, if (effective_sni.len > 0) effective_sni else null);
     defer allocator.free(sni_json);
 
-    const alpn_json = if (alpn_h2 != null and std.mem.eql(u8, alpn_h2.?, "1") and alpn_http != null and std.mem.eql(u8, alpn_http.?, "1"))
-        try allocator.dupe(u8, "[\"h2\",\"http/1.1\"]")
-    else if (alpn_h2 != null and std.mem.eql(u8, alpn_h2.?, "1"))
-        try allocator.dupe(u8, "[\"h2\"]")
-    else if (alpn_http != null and std.mem.eql(u8, alpn_http.?, "1"))
-        try allocator.dupe(u8, "[\"http/1.1\"]")
-    else
-        try allocator.dupe(u8, "null");
+    const alpn_json = try buildAlpnJsonAlloc(allocator, alpn_h3, alpn_h2, alpn_http);
     defer allocator.free(alpn_json);
 
     const tls_json = if (std.mem.eql(u8, sec, "tls"))
@@ -5507,6 +5507,8 @@ fn buildWebtestXrayNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
     defer if (grpc_mode) |value| allocator.free(value);
     const security_sni = try extractStringFieldAlloc(allocator, node.raw_json, "xray_network_security_sni");
     defer if (security_sni) |value| allocator.free(value);
+    const alpn_h3 = try extractStringFieldAlloc(allocator, node.raw_json, "xray_network_security_alpn_h3");
+    defer if (alpn_h3) |value| allocator.free(value);
     const alpn_h2 = try extractStringFieldAlloc(allocator, node.raw_json, "xray_network_security_alpn_h2");
     defer if (alpn_h2) |value| allocator.free(value);
     const alpn_http = try extractStringFieldAlloc(allocator, node.raw_json, "xray_network_security_alpn_http");
@@ -5585,14 +5587,7 @@ fn buildWebtestXrayNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
         );
     defer allocator.free(user_json);
 
-    const alpn_json = if (alpn_h2 != null and std.mem.eql(u8, alpn_h2.?, "1") and alpn_http != null and std.mem.eql(u8, alpn_http.?, "1"))
-        try allocator.dupe(u8, "[\"h2\",\"http/1.1\"]")
-    else if (alpn_h2 != null and std.mem.eql(u8, alpn_h2.?, "1"))
-        try allocator.dupe(u8, "[\"h2\"]")
-    else if (alpn_http != null and std.mem.eql(u8, alpn_http.?, "1"))
-        try allocator.dupe(u8, "[\"http/1.1\"]")
-    else
-        try allocator.dupe(u8, "null");
+    const alpn_json = try buildAlpnJsonAlloc(allocator, alpn_h3, alpn_h2, alpn_http);
     defer allocator.free(alpn_json);
 
     const tls_json = if (std.mem.eql(u8, sec, "tls"))
@@ -5731,6 +5726,12 @@ fn buildWebtestTrojanNative(allocator: std.mem.Allocator, node: NodeRecord, node
     if (password == null or password.?.len == 0) return false;
     const sni = try extractStringFieldAlloc(allocator, node.raw_json, "trojan_sni");
     defer if (sni) |value| allocator.free(value);
+    const alpn_h3 = try extractStringFieldAlloc(allocator, node.raw_json, "trojan_alpn_h3");
+    defer if (alpn_h3) |value| allocator.free(value);
+    const alpn_h2 = try extractStringFieldAlloc(allocator, node.raw_json, "trojan_alpn_h2");
+    defer if (alpn_h2) |value| allocator.free(value);
+    const alpn_http = try extractStringFieldAlloc(allocator, node.raw_json, "trojan_alpn_http");
+    defer if (alpn_http) |value| allocator.free(value);
     const pcs = try extractStringFieldAlloc(allocator, node.raw_json, "trojan_pcs");
     defer if (pcs) |value| allocator.free(value);
     const vcn = try extractStringFieldAlloc(allocator, node.raw_json, "trojan_vcn");
@@ -5752,6 +5753,8 @@ fn buildWebtestTrojanNative(allocator: std.mem.Allocator, node: NodeRecord, node
     const meta_path = try std.fmt.allocPrint(allocator, "{s}/{s}.meta", .{ meta_dir, node.id });
     defer allocator.free(meta_path);
     const tcp_fast_open = !std.mem.eql(u8, runtime_cfg.linux_ver, "26") and tfo != null and std.mem.eql(u8, tfo.?, "1");
+    const alpn_json = try buildAlpnJsonAlloc(allocator, alpn_h3, alpn_h2, alpn_http);
+    defer allocator.free(alpn_json);
     const ws_json = if (is_ws)
         try std.fmt.allocPrint(allocator, "{{\"path\":\"{s}\",\"host\":\"{s}\"}}", .{ if (obfsuri) |value| value else "", if (obfshost) |value| value else "" })
     else
@@ -5769,6 +5772,7 @@ fn buildWebtestTrojanNative(allocator: std.mem.Allocator, node: NodeRecord, node
             "    \"network\": \"{s}\",\n" ++
             "    \"security\": \"tls\",\n" ++
             "    \"tlsSettings\": {{\n" ++
+            "      \"alpn\": {s},\n" ++
             "      \"serverName\": \"{s}\",\n" ++
             "      \"pinnedPeerCertSha256\": \"{s}\",\n" ++
             "      \"verifyPeerCertByName\": \"{s}\"\n" ++
@@ -5783,6 +5787,7 @@ fn buildWebtestTrojanNative(allocator: std.mem.Allocator, node: NodeRecord, node
             node.port,
             password.?,
             if (is_ws) "ws" else "tcp",
+            alpn_json,
             if (sni) |value| value else "",
             if (pcs) |value| value else "",
             if (vcn) |value| value else "",
@@ -5791,7 +5796,7 @@ fn buildWebtestTrojanNative(allocator: std.mem.Allocator, node: NodeRecord, node
         },
     );
     defer allocator.free(out_json);
-    try writeFileAtomic(out_path, out_json);
+    try writePrettyJsonStripNullsFile(allocator, out_path, out_json);
 
     const meta = try std.fmt.allocPrint(
         allocator,
@@ -5801,6 +5806,33 @@ fn buildWebtestTrojanNative(allocator: std.mem.Allocator, node: NodeRecord, node
     defer allocator.free(meta);
     try writeFileAtomic(meta_path, meta);
     return true;
+}
+
+fn buildAlpnJsonAlloc(allocator: std.mem.Allocator, alpn_h3: ?[]const u8, alpn_h2: ?[]const u8, alpn_http: ?[]const u8) ![]u8 {
+    const has_h3 = alpn_h3 != null and std.mem.eql(u8, alpn_h3.?, "1");
+    const has_h2 = alpn_h2 != null and std.mem.eql(u8, alpn_h2.?, "1");
+    const has_http = alpn_http != null and std.mem.eql(u8, alpn_http.?, "1");
+    if (!has_h3 and !has_h2 and !has_http) return try allocator.dupe(u8, "null");
+    var buf = std.ArrayList(u8){};
+    errdefer buf.deinit(allocator);
+    const writer = buf.writer(allocator);
+    try writer.writeByte('[');
+    var first = true;
+    if (has_h3) {
+        try writer.writeAll("\"h3\"");
+        first = false;
+    }
+    if (has_h2) {
+        if (!first) try writer.writeByte(',');
+        try writer.writeAll("\"h2\"");
+        first = false;
+    }
+    if (has_http) {
+        if (!first) try writer.writeByte(',');
+        try writer.writeAll("\"http/1.1\"");
+    }
+    try writer.writeByte(']');
+    return try buf.toOwnedSlice(allocator);
 }
 
 fn buildWebtestHy2Native(allocator: std.mem.Allocator, node: NodeRecord, node_dir: []const u8, meta_dir: []const u8, runtime_cfg: WebtestRuntimeConfig) !bool {
@@ -8051,4 +8083,100 @@ test "Hysteria2 finalmask emits modern udphop and merges optional hy2_fm overlay
 
     try std.testing.expectEqualStrings("20000", hy2FirstPortSlice("20000-30000"));
     try std.testing.expectEqualStrings("443", hy2FirstPortSlice("443,20000-30000"));
+}
+
+test "buildAlpnJsonAlloc formats h3, h2, http/1.1 in canonical order" {
+    const a = std.testing.allocator;
+    const cases = [_]struct {
+        h3: ?[]const u8,
+        h2: ?[]const u8,
+        http: ?[]const u8,
+        expected: []const u8,
+    }{
+        .{ .h3 = null, .h2 = null, .http = null, .expected = "null" },
+        .{ .h3 = "0", .h2 = "0", .http = "0", .expected = "null" },
+        .{ .h3 = "1", .h2 = "0", .http = "0", .expected = "[\"h3\"]" },
+        .{ .h3 = "1", .h2 = "1", .http = "0", .expected = "[\"h3\",\"h2\"]" },
+        .{ .h3 = "1", .h2 = "0", .http = "1", .expected = "[\"h3\",\"http/1.1\"]" },
+        .{ .h3 = "1", .h2 = "1", .http = "1", .expected = "[\"h3\",\"h2\",\"http/1.1\"]" },
+        .{ .h3 = "0", .h2 = "1", .http = "1", .expected = "[\"h2\",\"http/1.1\"]" },
+    };
+    for (cases) |c| {
+        const got = try buildAlpnJsonAlloc(a, c.h3, c.h2, c.http);
+        defer a.free(got);
+        try std.testing.expectEqualStrings(c.expected, got);
+    }
+}
+
+test "webtest native builders emit ALPN h3 for XHTTP VLESS, VMess, and Trojan" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(root_path);
+    const node_dir = try std.fmt.allocPrint(a, "{s}/nodes", .{root_path});
+    defer a.free(node_dir);
+    const meta_dir = try std.fmt.allocPrint(a, "{s}/meta", .{root_path});
+    defer a.free(meta_dir);
+    try std.fs.cwd().makePath(node_dir);
+    try std.fs.cwd().makePath(meta_dir);
+    const runtime_cfg = WebtestRuntimeConfig{
+        .linux_ver = @constCast("54"),
+        .tfo = @constCast("0"),
+        .resolv_mode = @constCast("0"),
+        .resolver = @constCast(""),
+    };
+
+    // 1. VLESS + XHTTP + TLS + ALPN h3 only (HTTP/3)
+    const vless_raw =
+        \\{"_id":"1","type":"4","server":"xhttp.example.com","port":"443","xray_prot":"vless","xray_uuid":"11111111-1111-1111-1111-111111111111","xray_network":"xhttp","xray_xhttp_mode":"auto","xray_network_path":"/xh","xray_network_security":"tls","xray_network_security_sni":"xhttp.example.com","xray_network_security_alpn_h3":"1"}
+    ;
+    var vless_rec = try parseNodeRecordFromRawJson(a, vless_raw);
+    defer vless_rec.deinit(a);
+    try std.testing.expect(try buildWebtestXrayNative(a, vless_rec, node_dir, meta_dir, runtime_cfg));
+    const vless_out_path = try std.fmt.allocPrint(a, "{s}/1_outbounds.json", .{node_dir});
+    defer a.free(vless_out_path);
+    const vless_bytes = try std.fs.cwd().readFileAlloc(a, vless_out_path, 65536);
+    defer a.free(vless_bytes);
+    const vless_doc = try std.json.parseFromSlice(std.json.Value, a, vless_bytes, .{});
+    defer vless_doc.deinit();
+    const vless_alpn = vless_doc.value.object.get("streamSettings").?.object.get("tlsSettings").?.object.get("alpn").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), vless_alpn.len);
+    try std.testing.expectEqualStrings("h3", vless_alpn[0].string);
+
+    // 2. VMess + WS + TLS + ALPN h3,h2
+    const vmess_raw =
+        \\{"_id":"2","type":"3","server":"vmess.example.com","port":"443","v2ray_uuid":"22222222-2222-2222-2222-222222222222","v2ray_network":"ws","v2ray_network_security":"tls","v2ray_network_security_sni":"vmess.example.com","v2ray_network_security_alpn_h3":"1","v2ray_network_security_alpn_h2":"1"}
+    ;
+    var vmess_rec = try parseNodeRecordFromRawJson(a, vmess_raw);
+    defer vmess_rec.deinit(a);
+    try std.testing.expect(try buildWebtestVmessNative(a, vmess_rec, node_dir, meta_dir, runtime_cfg));
+    const vmess_out_path = try std.fmt.allocPrint(a, "{s}/2_outbounds.json", .{node_dir});
+    defer a.free(vmess_out_path);
+    const vmess_bytes = try std.fs.cwd().readFileAlloc(a, vmess_out_path, 65536);
+    defer a.free(vmess_bytes);
+    const vmess_doc = try std.json.parseFromSlice(std.json.Value, a, vmess_bytes, .{});
+    defer vmess_doc.deinit();
+    const vmess_alpn = vmess_doc.value.object.get("streamSettings").?.object.get("tlsSettings").?.object.get("alpn").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), vmess_alpn.len);
+    try std.testing.expectEqualStrings("h3", vmess_alpn[0].string);
+    try std.testing.expectEqualStrings("h2", vmess_alpn[1].string);
+
+    // 3. Trojan + TLS + ALPN h3,http/1.1
+    const trojan_raw =
+        \\{"_id":"3","type":"5","server":"trojan.example.com","port":"443","trojan_uuid":"secret-pw","trojan_sni":"trojan.example.com","trojan_alpn_h3":"1","trojan_alpn_http":"1"}
+    ;
+    var trojan_rec = try parseNodeRecordFromRawJson(a, trojan_raw);
+    defer trojan_rec.deinit(a);
+    try std.testing.expect(try buildWebtestTrojanNative(a, trojan_rec, node_dir, meta_dir, runtime_cfg));
+    const trojan_out_path = try std.fmt.allocPrint(a, "{s}/3_outbounds.json", .{node_dir});
+    defer a.free(trojan_out_path);
+    const trojan_bytes = try std.fs.cwd().readFileAlloc(a, trojan_out_path, 65536);
+    defer a.free(trojan_bytes);
+    const trojan_doc = try std.json.parseFromSlice(std.json.Value, a, trojan_bytes, .{});
+    defer trojan_doc.deinit();
+    const trojan_alpn = trojan_doc.value.object.get("streamSettings").?.object.get("tlsSettings").?.object.get("alpn").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), trojan_alpn.len);
+    try std.testing.expectEqualStrings("h3", trojan_alpn[0].string);
+    try std.testing.expectEqualStrings("http/1.1", trojan_alpn[1].string);
 }
