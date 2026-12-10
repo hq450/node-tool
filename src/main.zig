@@ -2907,7 +2907,10 @@ fn allocHy2Congestion(allocator: std.mem.Allocator, up: ?[]const u8, dl: ?[]cons
         if (cg != null and cg.?.len > 0) return try allocator.dupe(u8, cg.?);
         return try allocator.dupe(u8, "brutal");
     }
-    if (!has_up and !has_dl) return try allocator.dupe(u8, "bbr");
+    if (!has_up and !has_dl) {
+        if (cg != null and std.mem.eql(u8, cg.?, "reno")) return try allocator.dupe(u8, "reno");
+        return try allocator.dupe(u8, "bbr");
+    }
     if (cg != null and cg.?.len > 0) return try allocator.dupe(u8, cg.?);
     return try allocator.dupe(u8, "bbr");
 }
