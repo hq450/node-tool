@@ -1,7 +1,7 @@
 const std = @import("std");
 
-const app_version = "0.1.25";
-const webtest_cache_gen_rev = "20261207_ss_http_upgrade";
+const app_version = "0.1.26";
+const webtest_cache_gen_rev = "20261210_hy2_fm_udphop";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
 const skipd_header_prefix = 16;
@@ -473,6 +473,7 @@ const tracked_plan_fields = [_][]const u8{
     "hy2_obfs",
     "hy2_up",
     "hy2_dl",
+    "hy2_fm",
     "anytls_server",
     "anytls_port",
     "anytls_sni",
@@ -2151,7 +2152,7 @@ fn keepLegacyTypeField(node_type: []const u8, key: []const u8) bool {
         return std.mem.eql(u8, key, "tuic_json");
     }
     if (std.mem.eql(u8, node_type, "8")) {
-        return stringIn(key, &.{ "hy2_server", "hy2_port", "hy2_hop_interval", "hy2_pass", "hy2_up", "hy2_dl", "hy2_obfs", "hy2_obfs_pass", "hy2_sni", "hy2_pcs", "hy2_vcn", "hy2_ai", "hy2_tfo", "hy2_cg" });
+        return stringIn(key, &.{ "hy2_server", "hy2_port", "hy2_hop_interval", "hy2_pass", "hy2_up", "hy2_dl", "hy2_obfs", "hy2_obfs_pass", "hy2_sni", "hy2_pcs", "hy2_vcn", "hy2_ai", "hy2_tfo", "hy2_cg", "hy2_fm" });
     }
     if (std.mem.eql(u8, node_type, "9")) {
         return stringIn(key, &.{ "anytls_server", "anytls_port", "anytls_pass", "anytls_sni", "anytls_no_reuse", "anytls_dial_timeout", "anytls_idle_check", "anytls_idle_timeout", "anytls_min_idle", "anytls_ai" });
@@ -2911,58 +2912,156 @@ fn allocHy2Congestion(allocator: std.mem.Allocator, up: ?[]const u8, dl: ?[]cons
     return try allocator.dupe(u8, "bbr");
 }
 
-fn allocHy2FinalmaskJson(allocator: std.mem.Allocator, up: ?[]const u8, dl: ?[]const u8, cg: ?[]const u8, hy2_port_value: []const u8, hop_interval: u31, has_port_range: bool, obfs: ?[]const u8, obfs_pass: ?[]const u8) ![]u8 {
+fn hy2FirstPortSlice(port_spec: []const u8) []const u8 {
+    var end: usize = port_spec.len;
+    if (std.mem.indexOfScalar(u8, port_spec, ',')) |idx| end = @min(end, idx);
+    if (std.mem.indexOfScalar(u8, port_spec, '-')) |idx| end = @min(end, idx);
+    return port_spec[0..end];
+}
+
+fn jsonMaskType(val: std.json.Value) ?[]const u8 {
+    if (val != .object) return null;
+    const t = val.object.get("type") orelse return null;
+    if (t != .string or t.string.len == 0) return null;
+    return t.string;
+}
+
+fn allocHy2FinalmaskJson(
+    allocator: std.mem.Allocator,
+    up: ?[]const u8,
+    dl: ?[]const u8,
+    cg: ?[]const u8,
+    hy2_port_value: []const u8,
+    hop_interval: u31,
+    has_port_range: bool,
+    obfs: ?[]const u8,
+    obfs_pass: ?[]const u8,
+    hy2_fm: ?[]const u8,
+) ![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
     const has_up = up != null and up.?.len > 0;
     const has_dl = dl != null and dl.?.len > 0;
     const has_obfs = obfs != null and std.mem.eql(u8, obfs.?, "1") and obfs_pass != null and obfs_pass.?.len > 0;
+    const congestion = try allocHy2Congestion(a, up, dl, cg);
 
-    const congestion = try allocHy2Congestion(allocator, up, dl, cg);
-    defer allocator.free(congestion);
-    const has_quic_params = congestion.len > 0 or has_up or has_dl or has_port_range;
-    if (!has_quic_params and !has_obfs) return try allocator.dupe(u8, "");
+    var qp = std.json.ObjectMap.init(a);
+    if (congestion.len > 0) try qp.put("congestion", .{ .string = congestion });
+    if (has_up) try qp.put("brutalUp", .{ .string = try std.fmt.allocPrint(a, "{s}mbps", .{up.?}) });
+    if (has_dl) try qp.put("brutalDown", .{ .string = try std.fmt.allocPrint(a, "{s}mbps", .{dl.?}) });
 
-    const up_value = if (has_up) try std.fmt.allocPrint(allocator, "{s}mbps", .{up.?}) else try allocator.dupe(u8, "");
-    defer allocator.free(up_value);
-    const dl_value = if (has_dl) try std.fmt.allocPrint(allocator, "{s}mbps", .{dl.?}) else try allocator.dupe(u8, "");
-    defer allocator.free(dl_value);
-
-    var out = std.ArrayList(u8){};
-    defer out.deinit(allocator);
-    const writer = out.writer(allocator);
-    try writer.writeAll(",\n    \"finalmask\": {");
-
-    var wrote_field = false;
-    if (has_quic_params) {
-        try writer.writeAll("\"quicParams\": {");
-        var wrote_quic_param = false;
-        if (congestion.len > 0) {
-            try writer.print("\"congestion\": \"{s}\"", .{congestion});
-            wrote_quic_param = true;
-        }
-        if (has_up) {
-            if (wrote_quic_param) try writer.writeAll(", ");
-            try writer.print("\"brutalUp\": \"{s}\"", .{up_value});
-            wrote_quic_param = true;
-        }
-        if (has_dl) {
-            if (wrote_quic_param) try writer.writeAll(", ");
-            try writer.print("\"brutalDown\": \"{s}\"", .{dl_value});
-            wrote_quic_param = true;
-        }
-        if (has_port_range) {
-            if (wrote_quic_param) try writer.writeAll(", ");
-            try writer.print("\"udpHop\": {{\"ports\": \"{s}\", \"interval\": {d}}}", .{ hy2_port_value, hop_interval });
-        }
-        try writer.writeByte('}');
-        wrote_field = true;
+    var base_udp = std.json.Array.init(a);
+    if (has_port_range) {
+        var hop_settings = std.json.ObjectMap.init(a);
+        try hop_settings.put("mode", .{ .string = "intervalLocal,intervalRemote" });
+        try hop_settings.put("remotePorts", .{ .string = hy2_port_value });
+        try hop_settings.put("interval", .{ .integer = hop_interval });
+        var hop_obj = std.json.ObjectMap.init(a);
+        try hop_obj.put("type", .{ .string = "udphop" });
+        try hop_obj.put("settings", .{ .object = hop_settings });
+        try base_udp.append(.{ .object = hop_obj });
     }
-
     if (has_obfs) {
-        if (wrote_field) try writer.writeAll(", ");
-        try writer.print("\"udp\": [{{\"type\": \"salamander\", \"settings\": {{\"password\": \"{s}\"}}}}]", .{obfs_pass.?});
+        var sal_settings = std.json.ObjectMap.init(a);
+        try sal_settings.put("password", .{ .string = obfs_pass.? });
+        var sal_obj = std.json.ObjectMap.init(a);
+        try sal_obj.put("type", .{ .string = "salamander" });
+        try sal_obj.put("settings", .{ .object = sal_settings });
+        try base_udp.append(.{ .object = sal_obj });
     }
-    try writer.writeByte('}');
-    return try out.toOwnedSlice(allocator);
+
+    var final_udp = base_udp;
+    var other_keys = std.json.ObjectMap.init(a);
+
+    if (hy2_fm) |raw_fm| {
+        const trimmed = std.mem.trim(u8, raw_fm, " \t\r\n");
+        if (trimmed.len > 0) {
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, trimmed, .{}) catch return error.InvalidHy2Finalmask;
+            if (parsed != .object) return error.InvalidHy2Finalmask;
+            var it = parsed.object.iterator();
+            while (it.next()) |entry| {
+                const key = entry.key_ptr.*;
+                const val = entry.value_ptr.*;
+                if (std.mem.eql(u8, key, "quicParams")) {
+                    if (val == .null) {
+                        qp.clearRetainingCapacity();
+                    } else if (val == .object) {
+                        var qit = val.object.iterator();
+                        while (qit.next()) |qentry| {
+                            if (qentry.value_ptr.* == .null) {
+                                _ = qp.orderedRemove(qentry.key_ptr.*);
+                            } else {
+                                try qp.put(qentry.key_ptr.*, qentry.value_ptr.*);
+                            }
+                        }
+                    } else {
+                        return error.InvalidHy2Finalmask;
+                    }
+                } else if (std.mem.eql(u8, key, "udp")) {
+                    if (val == .null) {
+                        final_udp = std.json.Array.init(a);
+                    } else if (val == .array) {
+                        const over = val.array.items;
+                        var merged_udp = std.json.Array.init(a);
+                        if (over.len == 0) {
+                            // explicitly cleared
+                        } else if (over.len == 1 and jsonMaskType(over[0]) != null) {
+                            const over_type = jsonMaskType(over[0]).?;
+                            var replaced = false;
+                            for (base_udp.items) |b_item| {
+                                if (!replaced and jsonMaskType(b_item) != null and std.mem.eql(u8, jsonMaskType(b_item).?, over_type)) {
+                                    try merged_udp.append(over[0]);
+                                    replaced = true;
+                                } else {
+                                    try merged_udp.append(b_item);
+                                }
+                            }
+                            if (!replaced) try merged_udp.append(over[0]);
+                        } else {
+                            for (base_udp.items) |b_item| {
+                                var matched = false;
+                                if (jsonMaskType(b_item)) |bt| {
+                                    for (over) |o_item| {
+                                        if (jsonMaskType(o_item)) |ot| {
+                                            if (std.mem.eql(u8, bt, ot)) {
+                                                matched = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (!matched) try merged_udp.append(b_item);
+                            }
+                            for (over) |o_item| try merged_udp.append(o_item);
+                        }
+                        final_udp = merged_udp;
+                    } else {
+                        return error.InvalidHy2Finalmask;
+                    }
+                } else if (val != .null) {
+                    try other_keys.put(key, val);
+                }
+            }
+        }
+    }
+
+    var fm_obj = std.json.ObjectMap.init(a);
+    var oit = other_keys.iterator();
+    while (oit.next()) |entry| {
+        try fm_obj.put(entry.key_ptr.*, entry.value_ptr.*);
+    }
+    if (final_udp.items.len > 0) {
+        try fm_obj.put("udp", .{ .array = final_udp });
+    }
+    if (qp.count() > 0) {
+        try fm_obj.put("quicParams", .{ .object = qp });
+    }
+    if (fm_obj.count() == 0) return try allocator.dupe(u8, "");
+
+    const rendered = try renderCompactJsonAlloc(a, .{ .object = fm_obj });
+    return try std.fmt.allocPrint(allocator, ",\n    \"finalmask\": {s}", .{rendered});
 }
 
 fn isIpLiteral(host: []const u8) bool {
@@ -5725,6 +5824,8 @@ fn buildWebtestHy2Native(allocator: std.mem.Allocator, node: NodeRecord, node_di
     defer if (tfo) |value| allocator.free(value);
     const cg = try extractStringFieldAlloc(allocator, node.raw_json, "hy2_cg");
     defer if (cg) |value| allocator.free(value);
+    const hy2_fm = try extractStringFieldAlloc(allocator, node.raw_json, "hy2_fm");
+    defer if (hy2_fm) |value| allocator.free(value);
     const tcp_fast_open = !std.mem.eql(u8, runtime_cfg.linux_ver, "26") and tfo != null and std.mem.eql(u8, tfo.?, "1");
     const out_path = try std.fmt.allocPrint(allocator, "{s}/{s}_outbounds.json", .{ node_dir, node.id });
     defer allocator.free(out_path);
@@ -5743,17 +5844,14 @@ fn buildWebtestHy2Native(allocator: std.mem.Allocator, node: NodeRecord, node_di
     }
     const hy2_port_value = hy2_port_buf.items;
     const has_port_range = std.mem.indexOfScalar(u8, hy2_port_value, ',') != null or std.mem.indexOfScalar(u8, hy2_port_value, '-') != null;
-    const settings_port_literal = if (has_port_range)
-        try allocator.dupe(u8, "null")
-    else
-        try allocator.dupe(u8, hy2_port_value);
+    const settings_port_literal = try allocator.dupe(u8, hy2FirstPortSlice(hy2_port_value));
     defer allocator.free(settings_port_literal);
     const interval_text = try extractStringFieldAlloc(allocator, node.raw_json, "hy2_hop_interval");
     defer if (interval_text) |value| allocator.free(value);
     const seconds = interval_text orelse "";
     const interval: u31 = if (seconds.len == 0) 30 else try std.fmt.parseInt(u31, seconds, 10);
     if (interval < 5) return error.InvalidHopInterval;
-    const finalmask_value = try allocHy2FinalmaskJson(allocator, up, dl, cg, hy2_port_value, interval, has_port_range, obfs, obfs_pass);
+    const finalmask_value = try allocHy2FinalmaskJson(allocator, up, dl, cg, hy2_port_value, interval, has_port_range, obfs, obfs_pass, hy2_fm);
     defer allocator.free(finalmask_value);
     const out_json = try std.fmt.allocPrint(
         allocator,
@@ -7872,4 +7970,82 @@ test "TUIC shunt runtime JSON normalizes legacy relay and 2.x configs with lazy 
     try std.testing.expect(p2.value.object.get("ip") == null);
     try std.testing.expectEqualStrings("127.0.0.1:24568", p2.value.object.get("local").?.object.get("server").?.string);
     try std.testing.expect(p2.value.object.get("lazy").?.bool);
+}
+
+test "Hysteria2 finalmask emits modern udphop and merges optional hy2_fm overlay" {
+    const a = std.testing.allocator;
+    // 1. Base form with port range + salamander + brutal up/down
+    const base_raw = try allocHy2FinalmaskJson(a, "50", "200", "brutal", "20000-30000", 25, true, "1", "obfspw", null);
+    defer a.free(base_raw);
+    const base_doc = try std.fmt.allocPrint(a, "{{{s}}}", .{base_raw[1..]});
+    defer a.free(base_doc);
+    const p1 = try std.json.parseFromSlice(std.json.Value, a, base_doc, .{});
+    defer p1.deinit();
+    const fm1 = p1.value.object.get("finalmask").?.object;
+    const udp1 = fm1.get("udp").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), udp1.len);
+    try std.testing.expectEqualStrings("udphop", udp1[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("20000-30000", udp1[0].object.get("settings").?.object.get("remotePorts").?.string);
+    try std.testing.expectEqual(@as(i64, 25), udp1[0].object.get("settings").?.object.get("interval").?.integer);
+    try std.testing.expectEqualStrings("salamander", udp1[1].object.get("type").?.string);
+    const qp1 = fm1.get("quicParams").?.object;
+    try std.testing.expectEqualStrings("brutal", qp1.get("congestion").?.string);
+    try std.testing.expectEqualStrings("50mbps", qp1.get("brutalUp").?.string);
+    try std.testing.expect(qp1.get("udpHop") == null);
+
+    // 2. Overlay adds bbrProfile + keepAlivePeriod and replaces udphop in-place
+    const over_raw = try allocHy2FinalmaskJson(
+        a,
+        "50",
+        "200",
+        "brutal",
+        "20000-30000",
+        25,
+        true,
+        "1",
+        "obfspw",
+        \\{"quicParams":{"bbrProfile":"aggressive","keepAlivePeriod":15},"udp":[{"type":"udphop","settings":{"mode":"perConnRemote","remotePorts":"20000-30000","interval":"10-30"}}]}
+    );
+    defer a.free(over_raw);
+    const over_doc = try std.fmt.allocPrint(a, "{{{s}}}", .{over_raw[1..]});
+    defer a.free(over_doc);
+    const p2 = try std.json.parseFromSlice(std.json.Value, a, over_doc, .{});
+    defer p2.deinit();
+    const fm2 = p2.value.object.get("finalmask").?.object;
+    const udp2 = fm2.get("udp").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), udp2.len);
+    try std.testing.expectEqualStrings("udphop", udp2[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("perConnRemote", udp2[0].object.get("settings").?.object.get("mode").?.string);
+    try std.testing.expectEqualStrings("salamander", udp2[1].object.get("type").?.string);
+    const qp2 = fm2.get("quicParams").?.object;
+    try std.testing.expectEqualStrings("50mbps", qp2.get("brutalUp").?.string);
+    try std.testing.expectEqualStrings("aggressive", qp2.get("bbrProfile").?.string);
+    try std.testing.expectEqual(@as(i64, 15), qp2.get("keepAlivePeriod").?.integer);
+
+    // 3. Overlay appends noise mask and deletes brutalDown via null
+    const extra_raw = try allocHy2FinalmaskJson(
+        a,
+        "50",
+        "200",
+        "brutal",
+        "20000-30000",
+        25,
+        true,
+        "1",
+        "obfspw",
+        \\{"quicParams":{"brutalDown":null},"udp":[{"type":"noise","settings":{"reset":0}}]}
+    );
+    defer a.free(extra_raw);
+    const extra_doc = try std.fmt.allocPrint(a, "{{{s}}}", .{extra_raw[1..]});
+    defer a.free(extra_doc);
+    const p3 = try std.json.parseFromSlice(std.json.Value, a, extra_doc, .{});
+    defer p3.deinit();
+    const fm3 = p3.value.object.get("finalmask").?.object;
+    const udp3 = fm3.get("udp").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), udp3.len);
+    try std.testing.expectEqualStrings("noise", udp3[2].object.get("type").?.string);
+    try std.testing.expect(fm3.get("quicParams").?.object.get("brutalDown") == null);
+
+    try std.testing.expectEqualStrings("20000", hy2FirstPortSlice("20000-30000"));
+    try std.testing.expectEqualStrings("443", hy2FirstPortSlice("443,20000-30000"));
 }
