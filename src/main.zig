@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.29";
+const app_version = "0.1.30";
 const webtest_cache_gen_rev = "20261210_chain_v1";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -6749,10 +6749,22 @@ fn buildWebtestChainNative(
         return false;
     }
 
-    // Ensure relay outbound artifact exists in node_dir
+    // Ensure relay outbound artifact exists and matches current relay rev in node_dir
     const relay_out_path = try std.fmt.allocPrint(allocator, "{s}/{s}_outbounds.json", .{ node_dir, pair.relay.id });
     defer allocator.free(relay_out_path);
-    if (!fileExists(relay_out_path)) {
+    const relay_meta_path = try std.fmt.allocPrint(allocator, "{s}/{s}.meta", .{ meta_dir, pair.relay.id });
+    defer allocator.free(relay_meta_path);
+    var relay_needs_build = !fileExists(relay_out_path) or !fileExists(relay_meta_path);
+    if (!relay_needs_build) {
+        const cached_relay_rev = try readMetaValueAlloc(allocator, relay_meta_path, "node_rev");
+        defer allocator.free(cached_relay_rev);
+        const cur_relay_rev = try std.fmt.allocPrint(allocator, "{d}", .{pair.relay.rev});
+        defer allocator.free(cur_relay_rev);
+        if (!std.mem.eql(u8, cached_relay_rev, cur_relay_rev)) {
+            relay_needs_build = true;
+        }
+    }
+    if (relay_needs_build) {
         const relay_ok = try buildWebtestLeafNodeArtifactNative(allocator, pair.relay, node_dir, meta_dir, runtime_cfg, obfs_start_ports);
         if (!relay_ok) return false;
     }
