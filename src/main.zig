@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.33";
+const app_version = "0.1.34";
 const webtest_cache_gen_rev = "20261211_hy2_udphop_last";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -5131,7 +5131,7 @@ fn webtestNativeFallbackReason(allocator: std.mem.Allocator, node: NodeRecord, a
         const network = try extractStringFieldAlloc(allocator, node.raw_json, "v2ray_network");
         defer if (network) |value| allocator.free(value);
         const net = if (network) |value| value else "tcp";
-        if (!std.mem.eql(u8, net, "tcp") and !std.mem.eql(u8, net, "ws") and !std.mem.eql(u8, net, "grpc") and !std.mem.eql(u8, net, "h2") and !std.mem.eql(u8, net, "quic") and !std.mem.eql(u8, net, "kcp")) return "vmess_network_unsupported";
+        if (!std.mem.eql(u8, net, "tcp") and !std.mem.eql(u8, net, "raw") and !std.mem.eql(u8, net, "ws") and !std.mem.eql(u8, net, "grpc") and !std.mem.eql(u8, net, "h2") and !std.mem.eql(u8, net, "quic") and !std.mem.eql(u8, net, "kcp")) return "vmess_network_unsupported";
         const security = try extractStringFieldAlloc(allocator, node.raw_json, "v2ray_network_security");
         defer if (security) |value| allocator.free(value);
         const sec = if (security) |value| value else "none";
@@ -5163,10 +5163,10 @@ fn webtestNativeFallbackReason(allocator: std.mem.Allocator, node: NodeRecord, a
         const network = try extractStringFieldAlloc(allocator, node.raw_json, "xray_network");
         defer if (network) |value| allocator.free(value);
         const net = if (network) |value| value else "tcp";
-        if (!std.mem.eql(u8, net, "tcp") and !std.mem.eql(u8, net, "ws") and !std.mem.eql(u8, net, "grpc") and !std.mem.eql(u8, net, "xhttp") and !std.mem.eql(u8, net, "httpupgrade")) return "xray_network_unsupported";
+        if (!std.mem.eql(u8, net, "tcp") and !std.mem.eql(u8, net, "raw") and !std.mem.eql(u8, net, "ws") and !std.mem.eql(u8, net, "grpc") and !std.mem.eql(u8, net, "xhttp") and !std.mem.eql(u8, net, "httpupgrade")) return "xray_network_unsupported";
         const headtype_tcp = try extractStringFieldAlloc(allocator, node.raw_json, "xray_headtype_tcp");
         defer if (headtype_tcp) |value| allocator.free(value);
-        if (std.mem.eql(u8, net, "tcp") and headtype_tcp != null and std.mem.eql(u8, headtype_tcp.?, "http")) return "xray_tcp_http_header_unsupported";
+        if ((std.mem.eql(u8, net, "tcp") or std.mem.eql(u8, net, "raw")) and headtype_tcp != null and std.mem.eql(u8, headtype_tcp.?, "http")) return "xray_tcp_http_header_unsupported";
         const security = try extractStringFieldAlloc(allocator, node.raw_json, "xray_network_security");
         defer if (security) |value| allocator.free(value);
         const sec = if (security) |value| value else "none";
@@ -5266,14 +5266,14 @@ fn buildWebtestSsNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir
     else
         try allocator.dupe(u8, node.port);
     defer allocator.free(target_port);
-    const network = if (obfs_is_http) "tcp" else "raw";
+    const network = "raw";
     const tcp_settings = if (obfs_is_http)
         try allocSsHttpObfsTcpSettingsJson(allocator, ss_obfs_host)
     else
         try allocator.dupe(u8, "null");
     defer allocator.free(tcp_settings);
     const tcp_settings_line = if (obfs_is_http)
-        try std.fmt.allocPrint(allocator, ",\n    \"tcpSettings\": {s}\n", .{tcp_settings})
+        try std.fmt.allocPrint(allocator, ",\n    \"rawSettings\": {s}\n", .{tcp_settings})
     else
         try allocator.dupe(u8, "\n");
     defer allocator.free(tcp_settings_line);
@@ -5430,7 +5430,7 @@ fn buildWebtestVmessNative(allocator: std.mem.Allocator, node: NodeRecord, node_
     const network = try extractStringFieldAlloc(allocator, node.raw_json, "v2ray_network");
     defer if (network) |value| allocator.free(value);
     const net = if (network) |value| value else "tcp";
-    if (!std.mem.eql(u8, net, "tcp") and !std.mem.eql(u8, net, "ws") and !std.mem.eql(u8, net, "grpc") and !std.mem.eql(u8, net, "h2") and !std.mem.eql(u8, net, "quic") and !std.mem.eql(u8, net, "kcp")) return false;
+    if (!std.mem.eql(u8, net, "tcp") and !std.mem.eql(u8, net, "raw") and !std.mem.eql(u8, net, "ws") and !std.mem.eql(u8, net, "grpc") and !std.mem.eql(u8, net, "h2") and !std.mem.eql(u8, net, "quic") and !std.mem.eql(u8, net, "kcp")) return false;
 
     const security = try extractStringFieldAlloc(allocator, node.raw_json, "v2ray_network_security");
     defer if (security) |value| allocator.free(value);
@@ -5473,7 +5473,7 @@ fn buildWebtestVmessNative(allocator: std.mem.Allocator, node: NodeRecord, node_
     const headtype_quic = try extractStringFieldAlloc(allocator, node.raw_json, "v2ray_headtype_quic");
     defer if (headtype_quic) |value| allocator.free(value);
 
-    if (std.mem.eql(u8, net, "tcp") and headtype_tcp != null and std.mem.eql(u8, headtype_tcp.?, "http")) return false;
+    if ((std.mem.eql(u8, net, "tcp") or std.mem.eql(u8, net, "raw")) and headtype_tcp != null and std.mem.eql(u8, headtype_tcp.?, "http")) return false;
 
     const out_path = try std.fmt.allocPrint(allocator, "{s}/{s}_outbounds.json", .{ node_dir, node.id });
     defer allocator.free(out_path);
@@ -5587,13 +5587,14 @@ fn buildWebtestVmessNative(allocator: std.mem.Allocator, node: NodeRecord, node_
     const mux_enabled = mux_enable != null and std.mem.eql(u8, mux_enable.?, "1");
     const mux_value = if (mux_enabled and mux_concurrency != null and mux_concurrency.?.len > 0) mux_concurrency.? else if (mux_enabled) "8" else "-1";
 
+    const out_net = if (std.mem.eql(u8, net, "tcp")) "raw" else net;
     const out_json = try std.fmt.allocPrint(
         allocator,
         "{{\n" ++
             "  \"tag\": \"proxy{s}\",\n" ++
             "  \"protocol\": \"vmess\",\n" ++
             "  \"settings\": {{\"vnext\": [{{\"address\": \"{s}\", \"port\": {s}, \"users\": [{{\"id\": \"{s}\", \"alterId\": {s}, \"security\": \"{s}\"}}]}}]}},\n" ++
-            "  \"streamSettings\": {{\"network\": \"{s}\", \"security\": \"{s}\", \"tlsSettings\": {s}, \"tcpSettings\": {s}, \"kcpSettings\": {s}, \"wsSettings\": {s}, \"httpSettings\": {s}, \"quicSettings\": {s}, \"grpcSettings\": {s}, \"sockopt\": {{\"tcpFastOpen\": {s}}}}},\n" ++
+            "  \"streamSettings\": {{\"network\": \"{s}\", \"security\": \"{s}\", \"tlsSettings\": {s}, \"rawSettings\": {s}, \"kcpSettings\": {s}, \"wsSettings\": {s}, \"httpSettings\": {s}, \"quicSettings\": {s}, \"grpcSettings\": {s}, \"sockopt\": {{\"tcpFastOpen\": {s}}}}},\n" ++
             "  \"mux\": {{\"enabled\": {s}, \"concurrency\": {s}}}\n" ++
             "}}\n",
         .{
@@ -5603,7 +5604,7 @@ fn buildWebtestVmessNative(allocator: std.mem.Allocator, node: NodeRecord, node_
             uuid.?,
             alterid_value,
             user_security,
-            net,
+            out_net,
             sec,
             tls_json,
             tcp_json,
@@ -5668,10 +5669,10 @@ fn buildWebtestXrayNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
     const network = try extractStringFieldAlloc(allocator, node.raw_json, "xray_network");
     defer if (network) |value| allocator.free(value);
     const net = if (network) |value| value else "tcp";
-    if (!std.mem.eql(u8, net, "tcp") and !std.mem.eql(u8, net, "ws") and !std.mem.eql(u8, net, "grpc") and !std.mem.eql(u8, net, "xhttp") and !std.mem.eql(u8, net, "httpupgrade")) return false;
+    if (!std.mem.eql(u8, net, "tcp") and !std.mem.eql(u8, net, "raw") and !std.mem.eql(u8, net, "ws") and !std.mem.eql(u8, net, "grpc") and !std.mem.eql(u8, net, "xhttp") and !std.mem.eql(u8, net, "httpupgrade")) return false;
     const headtype_tcp = try extractStringFieldAlloc(allocator, node.raw_json, "xray_headtype_tcp");
     defer if (headtype_tcp) |value| allocator.free(value);
-    if (std.mem.eql(u8, net, "tcp") and headtype_tcp != null and std.mem.eql(u8, headtype_tcp.?, "http")) return false;
+    if ((std.mem.eql(u8, net, "tcp") or std.mem.eql(u8, net, "raw")) and headtype_tcp != null and std.mem.eql(u8, headtype_tcp.?, "http")) return false;
 
     const security = try extractStringFieldAlloc(allocator, node.raw_json, "xray_network_security");
     defer if (security) |value| allocator.free(value);
@@ -5850,13 +5851,14 @@ fn buildWebtestXrayNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
     const tcp_json = try allocator.dupe(u8, "null");
     defer allocator.free(tcp_json);
 
+    const out_net = if (std.mem.eql(u8, net, "tcp")) "raw" else net;
     const out_json = try std.fmt.allocPrint(
         allocator,
         "{{\n" ++
             "  \"tag\": \"proxy{s}\",\n" ++
             "  \"protocol\": \"{s}\",\n" ++
             "  \"settings\": {{\"vnext\": [{{\"address\": \"{s}\", \"port\": {s}, \"users\": [{s}]}}]}},\n" ++
-            "  \"streamSettings\": {{\"network\": \"{s}\", \"security\": \"{s}\", \"tlsSettings\": {s}, \"xtlsSettings\": null, \"realitySettings\": {s}, \"tcpSettings\": {s}, \"kcpSettings\": null, \"wsSettings\": {s}, \"httpSettings\": null, \"quicSettings\": null, \"grpcSettings\": {s}, \"httpupgradeSettings\": {s}, \"xhttpSettings\": {s}, \"sockopt\": {{\"tcpFastOpen\": {s}}}}},\n" ++
+            "  \"streamSettings\": {{\"network\": \"{s}\", \"security\": \"{s}\", \"tlsSettings\": {s}, \"xtlsSettings\": null, \"realitySettings\": {s}, \"rawSettings\": {s}, \"kcpSettings\": null, \"wsSettings\": {s}, \"httpSettings\": null, \"quicSettings\": null, \"grpcSettings\": {s}, \"httpupgradeSettings\": {s}, \"xhttpSettings\": {s}, \"sockopt\": {{\"tcpFastOpen\": {s}}}}},\n" ++
             "  \"mux\": {{\"enabled\": false}}\n" ++
             "}}\n",
         .{
@@ -5865,7 +5867,7 @@ fn buildWebtestXrayNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
             node.server,
             node.port,
             user_json,
-            net,
+            out_net,
             sec,
             tls_json,
             reality_json,
@@ -5974,7 +5976,7 @@ fn buildWebtestTrojanNative(allocator: std.mem.Allocator, node: NodeRecord, node
             node.server,
             node.port,
             password.?,
-            if (is_ws) "ws" else "tcp",
+            if (is_ws) "ws" else "raw",
             alpn_json,
             if (sni) |value| value else "",
             if (pcs) |value| value else "",
@@ -6204,7 +6206,7 @@ fn buildWebtestAnyTlsNative(allocator: std.mem.Allocator, node: NodeRecord, node
             "  \"tag\": \"proxy{s}\",\n" ++
             "  \"protocol\": \"socks\",\n" ++
             "  \"settings\": {{\"servers\": [{{\"address\": \"127.0.0.1\", \"port\": {s}}}]}},\n" ++
-            "  \"streamSettings\": {{\"network\": \"tcp\"}}\n" ++
+            "  \"streamSettings\": {{\"network\": \"raw\"}}\n" ++
             "}}\n",
         .{ node.id, port_text },
     );
