@@ -1,7 +1,7 @@
 const std = @import("std");
 
-const app_version = "0.1.31";
-const webtest_cache_gen_rev = "20261210_chain_v1";
+const app_version = "0.1.32";
+const webtest_cache_gen_rev = "20261211_hy2_udphop_last";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
 const skipd_header_prefix = 16;
@@ -3052,6 +3052,14 @@ fn allocHy2FinalmaskJson(
     if (has_dl) try qp.put("brutalDown", .{ .string = try std.fmt.allocPrint(a, "{s}mbps", .{dl.?}) });
 
     var base_udp = std.json.Array.init(a);
+    if (has_obfs) {
+        var sal_settings = std.json.ObjectMap.init(a);
+        try sal_settings.put("password", .{ .string = obfs_pass.? });
+        var sal_obj = std.json.ObjectMap.init(a);
+        try sal_obj.put("type", .{ .string = "salamander" });
+        try sal_obj.put("settings", .{ .object = sal_settings });
+        try base_udp.append(.{ .object = sal_obj });
+    }
     if (has_port_range) {
         var hop_settings = std.json.ObjectMap.init(a);
         try hop_settings.put("mode", .{ .string = "intervalLocal,intervalRemote" });
@@ -3061,14 +3069,6 @@ fn allocHy2FinalmaskJson(
         try hop_obj.put("type", .{ .string = "udphop" });
         try hop_obj.put("settings", .{ .object = hop_settings });
         try base_udp.append(.{ .object = hop_obj });
-    }
-    if (has_obfs) {
-        var sal_settings = std.json.ObjectMap.init(a);
-        try sal_settings.put("password", .{ .string = obfs_pass.? });
-        var sal_obj = std.json.ObjectMap.init(a);
-        try sal_obj.put("type", .{ .string = "salamander" });
-        try sal_obj.put("settings", .{ .object = sal_settings });
-        try base_udp.append(.{ .object = sal_obj });
     }
 
     var final_udp = base_udp;
@@ -3152,7 +3152,20 @@ fn allocHy2FinalmaskJson(
         try fm_obj.put(entry.key_ptr.*, entry.value_ptr.*);
     }
     if (final_udp.items.len > 0) {
-        try fm_obj.put("udp", .{ .array = final_udp });
+        var ordered_udp = std.json.Array.init(a);
+        for (final_udp.items) |u_item| {
+            const mt = jsonMaskType(u_item);
+            if (mt == null or !std.mem.eql(u8, mt.?, "udphop")) {
+                try ordered_udp.append(u_item);
+            }
+        }
+        for (final_udp.items) |u_item| {
+            const mt = jsonMaskType(u_item);
+            if (mt != null and std.mem.eql(u8, mt.?, "udphop")) {
+                try ordered_udp.append(u_item);
+            }
+        }
+        try fm_obj.put("udp", .{ .array = ordered_udp });
     }
     if (qp.count() > 0) {
         try fm_obj.put("quicParams", .{ .object = qp });
@@ -8839,16 +8852,16 @@ test "Hysteria2 finalmask emits modern udphop and merges optional hy2_fm overlay
     const fm1 = p1.value.object.get("finalmask").?.object;
     const udp1 = fm1.get("udp").?.array.items;
     try std.testing.expectEqual(@as(usize, 2), udp1.len);
-    try std.testing.expectEqualStrings("udphop", udp1[0].object.get("type").?.string);
-    try std.testing.expectEqualStrings("20000-30000", udp1[0].object.get("settings").?.object.get("remotePorts").?.string);
-    try std.testing.expectEqual(@as(i64, 25), udp1[0].object.get("settings").?.object.get("interval").?.integer);
-    try std.testing.expectEqualStrings("salamander", udp1[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("salamander", udp1[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("udphop", udp1[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("20000-30000", udp1[1].object.get("settings").?.object.get("remotePorts").?.string);
+    try std.testing.expectEqual(@as(i64, 25), udp1[1].object.get("settings").?.object.get("interval").?.integer);
     const qp1 = fm1.get("quicParams").?.object;
     try std.testing.expectEqualStrings("brutal", qp1.get("congestion").?.string);
     try std.testing.expectEqualStrings("50mbps", qp1.get("brutalUp").?.string);
     try std.testing.expect(qp1.get("udpHop") == null);
 
-    // 2. Overlay adds bbrProfile + keepAlivePeriod and replaces udphop in-place
+    // 2. Overlay adds bbrProfile + keepAlivePeriod and replaces udphop while keeping udphop last
     const over_raw = try allocHy2FinalmaskJson(
         a,
         "50",
@@ -8869,15 +8882,15 @@ test "Hysteria2 finalmask emits modern udphop and merges optional hy2_fm overlay
     const fm2 = p2.value.object.get("finalmask").?.object;
     const udp2 = fm2.get("udp").?.array.items;
     try std.testing.expectEqual(@as(usize, 2), udp2.len);
-    try std.testing.expectEqualStrings("udphop", udp2[0].object.get("type").?.string);
-    try std.testing.expectEqualStrings("perConnRemote", udp2[0].object.get("settings").?.object.get("mode").?.string);
-    try std.testing.expectEqualStrings("salamander", udp2[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("salamander", udp2[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("udphop", udp2[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("perConnRemote", udp2[1].object.get("settings").?.object.get("mode").?.string);
     const qp2 = fm2.get("quicParams").?.object;
     try std.testing.expectEqualStrings("50mbps", qp2.get("brutalUp").?.string);
     try std.testing.expectEqualStrings("aggressive", qp2.get("bbrProfile").?.string);
     try std.testing.expectEqual(@as(i64, 15), qp2.get("keepAlivePeriod").?.integer);
 
-    // 3. Overlay appends noise mask and deletes brutalDown via null
+    // 3. Overlay appends noise mask (placed before udphop) and deletes brutalDown via null
     const extra_raw = try allocHy2FinalmaskJson(
         a,
         "50",
@@ -8898,7 +8911,9 @@ test "Hysteria2 finalmask emits modern udphop and merges optional hy2_fm overlay
     const fm3 = p3.value.object.get("finalmask").?.object;
     const udp3 = fm3.get("udp").?.array.items;
     try std.testing.expectEqual(@as(usize, 3), udp3.len);
-    try std.testing.expectEqualStrings("noise", udp3[2].object.get("type").?.string);
+    try std.testing.expectEqualStrings("salamander", udp3[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("noise", udp3[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("udphop", udp3[2].object.get("type").?.string);
     try std.testing.expect(fm3.get("quicParams").?.object.get("brutalDown") == null);
 
     try std.testing.expectEqualStrings("20000", hy2FirstPortSlice("20000-30000"));
