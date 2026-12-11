@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.32";
+const app_version = "0.1.33";
 const webtest_cache_gen_rev = "20261211_hy2_udphop_last";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -262,6 +262,8 @@ const NodeJson = struct {
     xray_network: ?std.json.Value = null,
     v2ray_use_json: ?std.json.Value = null,
     xray_use_json: ?std.json.Value = null,
+    v2ray_json: ?std.json.Value = null,
+    xray_json: ?std.json.Value = null,
     v2ray_kcp_seed: ?std.json.Value = null,
     xray_kcp_seed: ?std.json.Value = null,
     v2ray_headtype_kcp: ?std.json.Value = null,
@@ -1044,17 +1046,25 @@ fn runAirportDomains(allocator: std.mem.Allocator, nodes: []NodeRecord, query: Q
         items.deinit(allocator);
     }
 
+    var domain_arena = std.heap.ArenaAllocator.init(allocator);
+    defer domain_arena.deinit();
+    const arena = domain_arena.allocator();
+
     for (nodes) |node| {
-        if (node.server.len == 0) continue;
-        if (!looksLikeDomain(node.server)) continue;
+        var node_domains = std.ArrayList([]const u8){};
+        defer node_domains.deinit(arena);
+        try collectNodeDirectDomains(arena, node, &node_domains);
+        if (node_domains.items.len == 0) continue;
         const airport = try effectiveAirportIdentityAlloc(allocator, node);
         defer allocator.free(airport);
-        const line = try std.fmt.allocPrint(allocator, "{s}\t{s}", .{ airport, node.server });
-        if (containsSlice(items.items, line)) {
-            allocator.free(line);
-            continue;
+        for (node_domains.items) |domain| {
+            const line = try std.fmt.allocPrint(allocator, "{s}\t{s}", .{ airport, domain });
+            if (containsSlice(items.items, line)) {
+                allocator.free(line);
+                continue;
+            }
+            try items.append(allocator, line);
         }
-        try items.append(allocator, line);
     }
 
     std.mem.sort([]u8, items.items, {}, lessThanString);
@@ -4027,14 +4037,15 @@ fn warmEnvCache(allocator: std.mem.Allocator, nodes: []const NodeRecord) !usize 
 fn warmDirectDomainsCache(allocator: std.mem.Allocator, nodes: []const NodeRecord) !usize {
     const cache_file = "/koolshare/configs/fancyss/node_direct_domains.txt";
     const meta_file = "/koolshare/configs/fancyss/node_direct_domains.meta";
+    var domain_arena = std.heap.ArenaAllocator.init(allocator);
+    defer domain_arena.deinit();
+    const arena = domain_arena.allocator();
+
     var domains = std.ArrayList([]const u8){};
-    defer domains.deinit(allocator);
+    defer domains.deinit(arena);
 
     for (nodes) |node| {
-        if (node.server.len == 0) continue;
-        if (!looksLikeDomain(node.server)) continue;
-        if (containsSlice(domains.items, node.server)) continue;
-        try domains.append(allocator, node.server);
+        try collectNodeDirectDomains(arena, node, &domains);
     }
 
     std.mem.sort([]const u8, domains.items, {}, lessThanString);
@@ -4380,13 +4391,17 @@ fn shuntSupportsSsObfs(raw_json: []const u8) bool {
 
 fn looksLikeDomain(host: []const u8) bool {
     if (host.len == 0) return false;
+    if (host[0] == '.' or host[host.len - 1] == '.' or host[0] == '-' or host[host.len - 1] == '-') return false;
     if (std.mem.indexOfScalar(u8, host, ':') != null) return false;
     if (std.mem.indexOfScalar(u8, host, '.') == null) return false;
     var all_numeric_or_dot = true;
     for (host) |ch| {
-        if ((ch >= '0' and ch <= '9') or ch == '.') continue;
-        all_numeric_or_dot = false;
-        break;
+        const is_digit = ch >= '0' and ch <= '9';
+        const is_alpha = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z');
+        if (!is_digit and !is_alpha and ch != '.' and ch != '-') return false;
+        if (!is_digit and ch != '.') {
+            all_numeric_or_dot = false;
+        }
     }
     return !all_numeric_or_dot;
 }
@@ -8013,8 +8028,272 @@ fn tuicEndpoint(arena: std.mem.Allocator, field: std.json.Value) ?NodeEndpoint {
     return .{ .server = if (ip.len > 0) ip else host, .port = addr[colon + 1 ..] };
 }
 
+fn jsonFlagEnabled(value: ?std.json.Value) bool {
+    const v = value orelse return false;
+    return (v == .bool and v.bool) or (v == .integer and v.integer == 1) or std.mem.eql(u8, xrayFieldText(v), "1");
+}
+
+fn isLoopbackHost(host: []const u8) bool {
+    return host.len == 0 or std.mem.eql(u8, host, "127.0.0.1") or std.mem.eql(u8, host, "::1") or std.ascii.eqlIgnoreCase(host, "localhost");
+}
+
+fn splitHostPortSlice(raw: []const u8) NodeEndpoint {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len == 0) return .{ .server = "", .port = "" };
+    if (s[0] == '[') {
+        const end_bracket = std.mem.indexOfScalar(u8, s, ']') orelse return .{ .server = "", .port = "" };
+        const host = s[1..end_bracket];
+        if (end_bracket + 1 < s.len and s[end_bracket + 1] == ':') {
+            return .{ .server = host, .port = s[end_bracket + 2 ..] };
+        }
+        return .{ .server = host, .port = "" };
+    }
+    if (std.mem.lastIndexOfScalar(u8, s, ':')) |colon| {
+        if (std.mem.indexOfScalar(u8, s, ':') == colon) {
+            return .{ .server = s[0..colon], .port = s[colon + 1 ..] };
+        }
+        // Multiple colons without brackets => raw IPv6 literal without port.
+        return .{ .server = s, .port = "" };
+    }
+    return .{ .server = s, .port = "" };
+}
+
+fn extractUrlHostPort(raw: []const u8) NodeEndpoint {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    var rest: []const u8 = "";
+    if (s.len > 8 and std.ascii.eqlIgnoreCase(s[0..8], "https://")) {
+        rest = s[8..];
+    } else if (s.len > 7 and std.ascii.eqlIgnoreCase(s[0..7], "http://")) {
+        rest = s[7..];
+    } else {
+        return .{ .server = "", .port = "" };
+    }
+    const auth_end = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
+    var auth = rest[0..auth_end];
+    if (std.mem.lastIndexOfScalar(u8, auth, '@')) |at_pos| {
+        auth = auth[at_pos + 1 ..];
+    }
+    return splitHostPortSlice(auth);
+}
+
+fn jsonScalarToText(arena: std.mem.Allocator, value: ?std.json.Value) []const u8 {
+    const v = value orelse return "";
+    return switch (v) {
+        .string => |s| s,
+        .integer => |i| std.fmt.allocPrint(arena, "{d}", .{i}) catch "",
+        else => "",
+    };
+}
+
+fn decodeEmbeddedJsonObject(arena: std.mem.Allocator, field: std.json.Value) ?std.json.ObjectMap {
+    if (field == .object) return field.object;
+    if (field != .string) return null;
+    const text = std.mem.trim(u8, field.string, " \r\t\n");
+    if (text.len == 0) return null;
+    const raw = if (text[0] == '{') text else decodeBase64SmartAlloc(arena, text) catch return null;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch return null;
+    if (parsed != .object) return null;
+    return parsed.object;
+}
+
+fn primaryOutboundFromXrayDoc(root: std.json.ObjectMap) ?std.json.ObjectMap {
+    if (root.get("outbound")) |ob| {
+        if (ob == .object) return ob.object;
+    }
+    if (root.get("outbounds")) |obs| {
+        if (obs == .array and obs.array.items.len > 0 and obs.array.items[0] == .object) {
+            return obs.array.items[0].object;
+        }
+    }
+    return null;
+}
+
+fn appendXdriveUrlEndpoints(arena: std.mem.Allocator, ob: std.json.ObjectMap, out: *std.ArrayList(NodeEndpoint)) !void {
+    const stream = ob.get("streamSettings") orelse return;
+    if (stream != .object) return;
+    const xd_val = stream.object.get("xdriveSettings") orelse return;
+    if (xd_val != .object) return;
+    const xd = xd_val.object;
+
+    if (xd.get("s3")) |s3_val| {
+        if (s3_val == .object) {
+            if (s3_val.object.get("endpoint")) |ep| {
+                if (ep == .string) {
+                    const hp = extractUrlHostPort(ep.string);
+                    if (hp.server.len > 0) try out.append(arena, hp);
+                }
+            }
+        }
+    }
+    if (xd.get("template")) |tmpl_val| {
+        if (tmpl_val == .object) {
+            for ([_][]const u8{ "put", "get", "delete", "list" }) |op_name| {
+                if (tmpl_val.object.get(op_name)) |op_val| {
+                    if (op_val == .object) {
+                        if (op_val.object.get("url")) |url_val| {
+                            if (url_val == .string) {
+                                const hp = extractUrlHostPort(url_val.string);
+                                if (hp.server.len > 0) try out.append(arena, hp);
+                            }
+                        }
+                    }
+                }
+            }
+            if (tmpl_val.object.get("auth")) |auth_val| {
+                if (auth_val == .object) {
+                    if (auth_val.object.get("tokenUrl")) |url_val| {
+                        if (url_val == .string) {
+                            const hp = extractUrlHostPort(url_val.string);
+                            if (hp.server.len > 0) try out.append(arena, hp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn xrayJsonEndpoint(arena: std.mem.Allocator, field: std.json.Value) ?NodeEndpoint {
+    const root = decodeEmbeddedJsonObject(arena, field) orelse return null;
+    const ob = primaryOutboundFromXrayDoc(root) orelse return null;
+    const protocol = xrayFieldText(ob.get("protocol"));
+    const settings_val = ob.get("settings") orelse return null;
+    if (settings_val != .object) return null;
+    const settings = settings_val.object;
+
+    if (std.mem.eql(u8, protocol, "vmess") or std.mem.eql(u8, protocol, "vless")) {
+        var host: []const u8 = "";
+        var port: []const u8 = "";
+        if (settings.get("vnext")) |vnext| {
+            if (vnext == .array and vnext.array.items.len > 0 and vnext.array.items[0] == .object) {
+                host = jsonScalarToText(arena, vnext.array.items[0].object.get("address"));
+                port = jsonScalarToText(arena, vnext.array.items[0].object.get("port"));
+            }
+        }
+        if (isLoopbackHost(host)) {
+            var xd_eps = std.ArrayList(NodeEndpoint){};
+            appendXdriveUrlEndpoints(arena, ob, &xd_eps) catch {};
+            for (xd_eps.items) |ep| {
+                if (ep.server.len > 0 and std.mem.indexOfScalar(u8, ep.server, '{') == null) {
+                    return .{
+                        .server = ep.server,
+                        .port = if (ep.port.len > 0) ep.port else port,
+                    };
+                }
+            }
+        }
+        if (host.len > 0 or port.len > 0) return .{ .server = host, .port = port };
+        return null;
+    }
+    if (std.mem.eql(u8, protocol, "socks") or std.mem.eql(u8, protocol, "shadowsocks") or std.mem.eql(u8, protocol, "trojan")) {
+        if (settings.get("servers")) |servers| {
+            if (servers == .array and servers.array.items.len > 0 and servers.array.items[0] == .object) {
+                const host = jsonScalarToText(arena, servers.array.items[0].object.get("address"));
+                const port = jsonScalarToText(arena, servers.array.items[0].object.get("port"));
+                if (host.len > 0 or port.len > 0) return .{ .server = host, .port = port };
+            }
+        }
+        return null;
+    }
+    if (std.mem.eql(u8, protocol, "hysteria")) {
+        const host = jsonScalarToText(arena, settings.get("address"));
+        const port = jsonScalarToText(arena, settings.get("port"));
+        if (host.len > 0 or port.len > 0) return .{ .server = host, .port = port };
+        return null;
+    }
+    if (std.mem.eql(u8, protocol, "wireguard")) {
+        if (settings.get("peers")) |peers| {
+            if (peers == .array and peers.array.items.len > 0 and peers.array.items[0] == .object) {
+                const ep_str = jsonScalarToText(arena, peers.array.items[0].object.get("endpoint"));
+                const hp = splitHostPortSlice(ep_str);
+                if (hp.server.len > 0 or hp.port.len > 0) return hp;
+            }
+        }
+        return null;
+    }
+    return null;
+}
+
+fn appendUniqueDomain(arena: std.mem.Allocator, out: *std.ArrayList([]const u8), host: []const u8) !void {
+    if (!looksLikeDomain(host)) return;
+    if (containsSlice(out.items, host)) return;
+    try out.append(arena, try arena.dupe(u8, host));
+}
+
+fn collectXrayJsonDomains(arena: std.mem.Allocator, field: std.json.Value, out: *std.ArrayList([]const u8)) !void {
+    const root = decodeEmbeddedJsonObject(arena, field) orelse return;
+    const ob = primaryOutboundFromXrayDoc(root) orelse return;
+    const protocol = xrayFieldText(ob.get("protocol"));
+    if (ob.get("settings")) |settings_val| {
+        if (settings_val == .object) {
+            const settings = settings_val.object;
+            if (std.mem.eql(u8, protocol, "vmess") or std.mem.eql(u8, protocol, "vless")) {
+                if (settings.get("vnext")) |vnext| {
+                    if (vnext == .array and vnext.array.items.len > 0 and vnext.array.items[0] == .object) {
+                        try appendUniqueDomain(arena, out, jsonScalarToText(arena, vnext.array.items[0].object.get("address")));
+                    }
+                }
+            } else if (std.mem.eql(u8, protocol, "socks") or std.mem.eql(u8, protocol, "shadowsocks") or std.mem.eql(u8, protocol, "trojan")) {
+                if (settings.get("servers")) |servers| {
+                    if (servers == .array and servers.array.items.len > 0 and servers.array.items[0] == .object) {
+                        try appendUniqueDomain(arena, out, jsonScalarToText(arena, servers.array.items[0].object.get("address")));
+                    }
+                }
+            } else if (std.mem.eql(u8, protocol, "hysteria")) {
+                try appendUniqueDomain(arena, out, jsonScalarToText(arena, settings.get("address")));
+            } else if (std.mem.eql(u8, protocol, "wireguard")) {
+                if (settings.get("peers")) |peers| {
+                    if (peers == .array) {
+                        for (peers.array.items) |peer| {
+                            if (peer != .object) continue;
+                            const hp = splitHostPortSlice(jsonScalarToText(arena, peer.object.get("endpoint")));
+                            try appendUniqueDomain(arena, out, hp.server);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    var xd_eps = std.ArrayList(NodeEndpoint){};
+    try appendXdriveUrlEndpoints(arena, ob, &xd_eps);
+    for (xd_eps.items) |ep| {
+        try appendUniqueDomain(arena, out, ep.server);
+    }
+}
+
+fn collectNodeDirectDomains(arena: std.mem.Allocator, node: NodeRecord, out: *std.ArrayList([]const u8)) !void {
+    if (node.server.len > 0) {
+        try appendUniqueDomain(arena, out, node.server);
+    }
+    const is_v2 = std.mem.eql(u8, node.type_id, "3");
+    const is_xray = std.mem.eql(u8, node.type_id, "4");
+    if (!is_v2 and !is_xray) return;
+    if (node.raw_json.len == 0) return;
+
+    const parsed = std.json.parseFromSliceLeaky(NodeJson, arena, node.raw_json, .{ .ignore_unknown_fields = true }) catch return;
+    if (is_v2 and jsonFlagEnabled(parsed.v2ray_use_json)) {
+        if (parsed.v2ray_json) |field| {
+            try collectXrayJsonDomains(arena, field, out);
+        }
+    } else if (is_xray and jsonFlagEnabled(parsed.xray_use_json)) {
+        if (parsed.xray_json) |field| {
+            try collectXrayJsonDomains(arena, field, out);
+        }
+    }
+}
+
 fn effectiveEndpoint(arena: std.mem.Allocator, value: NodeJson) NodeEndpoint {
     if (value.type) |type_id| {
+        if (std.mem.eql(u8, type_id, "3") and jsonFlagEnabled(value.v2ray_use_json)) {
+            if (value.v2ray_json) |field| {
+                if (xrayJsonEndpoint(arena, field)) |endpoint| return endpoint;
+            }
+        }
+        if (std.mem.eql(u8, type_id, "4") and jsonFlagEnabled(value.xray_use_json)) {
+            if (value.xray_json) |field| {
+                if (xrayJsonEndpoint(arena, field)) |endpoint| return endpoint;
+            }
+        }
         if (std.mem.eql(u8, type_id, "6")) {
             return .{ .server = value.naive_server orelse "", .port = value.naive_port orelse "" };
         }
@@ -9196,4 +9475,61 @@ test "computeFrontendDisplayOrderIndicesAlloc matches local-first sections and c
     try std.testing.expectEqualStrings("538", nodes[ord_custom[3]].id);
     try std.testing.expectEqualStrings("586", nodes[ord_custom[4]].id);
     try std.testing.expectEqualStrings("201", nodes[ord_custom[5]].id);
+}
+
+test "xray json direct domain extraction covers xdrive, hysteria, and wireguard" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. XDRIVE S3 with loopback vnext + external S3 domain endpoint
+    var xdrive_s3 = try parseNodeRecordFromRawJson(a,
+        \\{"_id":"101","type":"4","xray_use_json":"1","server":"","xray_json":"{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"vnext\":[{\"address\":\"127.0.0.1\",\"port\":443,\"users\":[{\"id\":\"u\"}]}]},\"streamSettings\":{\"network\":\"xdrive\",\"xdriveSettings\":{\"service\":\"s3\",\"s3\":{\"endpoint\":\"https://s3.us-west-004.backblazeb2.com:8443/path\"}}}}]}"}
+    );
+    defer xdrive_s3.deinit(a);
+    try std.testing.expectEqualStrings("s3.us-west-004.backblazeb2.com", xdrive_s3.server);
+    try std.testing.expectEqualStrings("8443", xdrive_s3.port);
+    var d1 = std.ArrayList([]const u8){};
+    try collectNodeDirectDomains(arena, xdrive_s3, &d1);
+    try std.testing.expectEqual(@as(usize, 1), d1.items.len);
+    try std.testing.expectEqualStrings("s3.us-west-004.backblazeb2.com", d1.items[0]);
+
+    // 2. XDRIVE template with distinct vnext domain + template URL + unresolved placeholder URL
+    var xdrive_tmpl = try parseNodeRecordFromRawJson(a,
+        \\{"_id":"102","type":"4","xray_use_json":"1","xray_json":"{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"vnext\":[{\"address\":\"vnext.example.com\",\"port\":443}]},\"streamSettings\":{\"network\":\"xdrive\",\"xdriveSettings\":{\"service\":\"template\",\"template\":{\"put\":{\"url\":\"https://dav.example.net/put/{name}\"},\"get\":{\"url\":\"https://{secret0}.bad.example/get/{name}\"},\"auth\":{\"tokenUrl\":\"https://auth.example.org/token\"}}}}}]}"}
+    );
+    defer xdrive_tmpl.deinit(a);
+    try std.testing.expectEqualStrings("vnext.example.com", xdrive_tmpl.server);
+    var d2 = std.ArrayList([]const u8){};
+    try collectNodeDirectDomains(arena, xdrive_tmpl, &d2);
+    try std.testing.expectEqual(@as(usize, 3), d2.items.len);
+    try std.testing.expect(containsSlice(d2.items, "vnext.example.com"));
+    try std.testing.expect(containsSlice(d2.items, "dav.example.net"));
+    try std.testing.expect(containsSlice(d2.items, "auth.example.org"));
+
+    // 3. Xray JSON hysteria
+    var hy_json = try parseNodeRecordFromRawJson(a,
+        \\{"_id":"103","type":"4","xray_use_json":"1","xray_json":"{\"outbounds\":[{\"protocol\":\"hysteria\",\"settings\":{\"version\":2,\"address\":\"hy2.example.io\",\"port\":443}}]}"}
+    );
+    defer hy_json.deinit(a);
+    try std.testing.expectEqualStrings("hy2.example.io", hy_json.server);
+    try std.testing.expectEqualStrings("443", hy_json.port);
+    var d3 = std.ArrayList([]const u8){};
+    try collectNodeDirectDomains(arena, hy_json, &d3);
+    try std.testing.expectEqual(@as(usize, 1), d3.items.len);
+    try std.testing.expectEqualStrings("hy2.example.io", d3.items[0]);
+
+    // 4. Xray JSON wireguard with multiple peers
+    var wg_json = try parseNodeRecordFromRawJson(a,
+        \\{"_id":"104","type":"4","xray_use_json":"1","xray_json":"{\"outbounds\":[{\"protocol\":\"wireguard\",\"settings\":{\"peers\":[{\"endpoint\":\"wg1.example.com:51820\"},{\"endpoint\":\"wg2.example.com:51821\"}]}}]}"}
+    );
+    defer wg_json.deinit(a);
+    try std.testing.expectEqualStrings("wg1.example.com", wg_json.server);
+    try std.testing.expectEqualStrings("51820", wg_json.port);
+    var d4 = std.ArrayList([]const u8){};
+    try collectNodeDirectDomains(arena, wg_json, &d4);
+    try std.testing.expectEqual(@as(usize, 2), d4.items.len);
+    try std.testing.expect(containsSlice(d4.items, "wg1.example.com"));
+    try std.testing.expect(containsSlice(d4.items, "wg2.example.com"));
 }
