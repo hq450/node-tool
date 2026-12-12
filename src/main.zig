@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.34";
+const app_version = "0.1.35";
 const webtest_cache_gen_rev = "20261211_hy2_udphop_last";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -4499,8 +4499,8 @@ fn buildWebtestObfsStartPortMap(allocator: std.mem.Allocator, ids_file: []const 
     try reservePortsFromMaterializeIndex(allocator, &used, index_file);
     try reservePortsFromNetstat(allocator, &used);
 
-    const min_port: u32 = 2000;
-    const max_port: u32 = 65000;
+    const min_port: u32 = 12000;
+    const max_port: u32 = 31999;
     const range: u32 = max_port - min_port + 1;
     var prng = std.Random.DefaultPrng.init(@as(u64, @intCast(std.time.microTimestamp())));
     const random = prng.random();
