@@ -1,7 +1,7 @@
 const std = @import("std");
 
-const app_version = "0.1.35";
-const webtest_cache_gen_rev = "20261211_hy2_udphop_last";
+const app_version = "0.1.36";
+const webtest_cache_gen_rev = "20261212_ss_no_uot";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
 const skipd_header_prefix = 16;
@@ -1763,11 +1763,12 @@ fn runWarmCache(allocator: std.mem.Allocator, state: *SchemaState, query: QueryO
     var direct_count: usize = 0;
     var webtest_count: usize = 0;
 
-    if (do_json) json_count = try warmJsonCache(allocator, targets);
-    if (do_env) env_count = try warmEnvCache(allocator, targets);
-    if (do_direct) direct_count = try warmDirectDomainsCache(allocator, state.nodes);
+    const allow_json_skip = targets.len == state.nodes.len;
+    if (do_json) json_count = try warmJsonCache(allocator, query.socket_path, targets, allow_json_skip);
+    if (do_env) env_count = try warmEnvCache(allocator, query.socket_path, targets);
+    if (do_direct) direct_count = try warmDirectDomainsCache(allocator, query.socket_path, state.nodes);
     if (do_webtest) {
-        if (!do_json) json_count = try warmJsonCache(allocator, targets);
+        if (!do_json) json_count = try warmJsonCache(allocator, query.socket_path, targets, allow_json_skip);
         webtest_count = try warmWebtestArtifacts(allocator, query.socket_path, targets);
     }
 
@@ -3979,13 +3980,49 @@ fn deleteByExactId(allocator: std.mem.Allocator, state: *SchemaState, id: []cons
     return 0;
 }
 
-fn warmJsonCache(allocator: std.mem.Allocator, nodes: []const NodeRecord) !usize {
+fn readSkipdTimestampOrNow(allocator: std.mem.Allocator, socket_path: []const u8, key: []const u8) u64 {
+    var client = SkipdClient.connect(socket_path) catch return nowMs();
+    defer client.deinit();
+    const raw = client.getAlloc(allocator, key) catch return nowMs();
+    if (raw) |val| {
+        defer allocator.free(val);
+        const trimmed = std.mem.trim(u8, val, " \t\r\n");
+        if (trimmed.len > 0) {
+            const parsed = std.fmt.parseInt(u64, trimmed, 10) catch 0;
+            if (parsed > 0) return parsed;
+        }
+    }
+    return nowMs();
+}
+
+fn isJsonCacheFresh(allocator: std.mem.Allocator, index_file: []const u8, meta_file: []const u8, expected_ts: u64, expected_count: usize) bool {
+    if (expected_ts == 0) return false;
+    const cached_ts = readMetaValueAlloc(allocator, meta_file, "config_ts") catch return false;
+    defer allocator.free(cached_ts);
+    const expected_str = std.fmt.allocPrint(allocator, "{d}", .{expected_ts}) catch return false;
+    defer allocator.free(expected_str);
+    if (!std.mem.eql(u8, cached_ts, expected_str)) return false;
+    const idx_content = std.fs.cwd().readFileAlloc(allocator, index_file, 4 * 1024 * 1024) catch return false;
+    defer allocator.free(idx_content);
+    var count: usize = 0;
+    var lines = std.mem.splitScalar(u8, idx_content, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.trim(u8, line, " \t\r").len > 0) count += 1;
+    }
+    return count == expected_count;
+}
+
+fn warmJsonCache(allocator: std.mem.Allocator, socket_path: []const u8, nodes: []const NodeRecord, skip_if_fresh: bool) !usize {
     const cache_dir = "/koolshare/configs/fancyss/node_json_cache";
     const tmp_dir = "/koolshare/configs/fancyss/node_json_cache.tmp.node_tool";
     const old_dir = "/koolshare/configs/fancyss/node_json_cache.old.node_tool";
     const meta_file = "/koolshare/configs/fancyss/node_json_cache.meta";
     const index_file = "/koolshare/configs/fancyss/node_json_cache/nodes_index.txt";
-    _ = index_file;
+    const config_ts = readSkipdTimestampOrNow(allocator, socket_path, "fss_node_config_ts");
+
+    if (skip_if_fresh and isJsonCacheFresh(allocator, index_file, meta_file, config_ts, nodes.len)) {
+        return nodes.len;
+    }
 
     try ensureCleanDir(tmp_dir);
     for (nodes) |node| {
@@ -3995,16 +4032,17 @@ fn warmJsonCache(allocator: std.mem.Allocator, nodes: []const NodeRecord) !usize
     }
     try writeJsonIndexFile(allocator, tmp_dir, nodes);
     try replaceDirAtomic(cache_dir, tmp_dir, old_dir);
-    try writeSimpleMeta(meta_file, "config_ts", nowMs());
+    try writeSimpleMeta(meta_file, "config_ts", config_ts);
     return nodes.len;
 }
 
-fn warmEnvCache(allocator: std.mem.Allocator, nodes: []const NodeRecord) !usize {
+fn warmEnvCache(allocator: std.mem.Allocator, socket_path: []const u8, nodes: []const NodeRecord) !usize {
     const cache_dir = "/koolshare/configs/fancyss/node_env_cache";
     const tmp_dir = "/koolshare/configs/fancyss/node_env_cache.tmp.node_tool";
     const old_dir = "/koolshare/configs/fancyss/node_env_cache.old.node_tool";
     const meta_file = "/koolshare/configs/fancyss/node_env_cache.meta";
     const obfs_file = "/koolshare/configs/fancyss/node_env_cache/ss_obfs_ids.txt";
+    const config_ts = readSkipdTimestampOrNow(allocator, socket_path, "fss_node_config_ts");
 
     try ensureCleanDir(tmp_dir);
     var obfs_ids = std.ArrayList(u8){};
@@ -4029,14 +4067,15 @@ fn warmEnvCache(allocator: std.mem.Allocator, nodes: []const NodeRecord) !usize 
     defer allocator.free(obfs_path);
     try writeFileAtomic(obfs_path, obfs_ids.items);
     try replaceDirAtomic(cache_dir, tmp_dir, old_dir);
-    try writeSimpleMeta(meta_file, "config_ts", nowMs());
+    try writeSimpleMeta(meta_file, "config_ts", config_ts);
     _ = obfs_file;
     return nodes.len;
 }
 
-fn warmDirectDomainsCache(allocator: std.mem.Allocator, nodes: []const NodeRecord) !usize {
+fn warmDirectDomainsCache(allocator: std.mem.Allocator, socket_path: []const u8, nodes: []const NodeRecord) !usize {
     const cache_file = "/koolshare/configs/fancyss/node_direct_domains.txt";
     const meta_file = "/koolshare/configs/fancyss/node_direct_domains.meta";
+    const catalog_ts = readSkipdTimestampOrNow(allocator, socket_path, "fss_node_catalog_ts");
     var domain_arena = std.heap.ArenaAllocator.init(allocator);
     defer domain_arena.deinit();
     const arena = domain_arena.allocator();
@@ -4058,7 +4097,7 @@ fn warmDirectDomainsCache(allocator: std.mem.Allocator, nodes: []const NodeRecor
     }
     if (out.items.len > 0) try writer.writeByte('\n');
     try writeFileAtomic(cache_file, out.items);
-    try writeSimpleMeta(meta_file, "catalog_ts", nowMs());
+    try writeSimpleMeta(meta_file, "catalog_ts", catalog_ts);
     return domains.items.len;
 }
 
@@ -4676,7 +4715,7 @@ fn materializeRuntimeArtifactsFresh(allocator: std.mem.Allocator, socket_path: [
     defer paths.deinit(allocator);
 
     try resetRuntimeArtifactOutput(paths);
-    _ = try warmJsonCache(allocator, all_nodes);
+    _ = try warmJsonCache(allocator, socket_path, all_nodes, true);
 
     var ids = std.ArrayList([]const u8){};
     defer ids.deinit(allocator);
@@ -5286,8 +5325,7 @@ fn buildWebtestSsNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir
         "      \"address\": \"{s}\",\n" ++
         "      \"port\": {s},\n" ++
         "      \"password\": \"{s}\",\n" ++
-        "      \"method\": \"{s}\",\n" ++
-        "      \"uot\": {s}\n" ++
+        "      \"method\": \"{s}\"\n" ++
         "    }}]\n" ++
         "  }},\n" ++
         "  \"streamSettings\": {{\n" ++
@@ -5304,7 +5342,6 @@ fn buildWebtestSsNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir
         target_port,
         password.?,
         method.?,
-        if (obfs_mode != null) "true" else "false",
         network,
         tcp_settings_line,
         if (tcp_fast_open) "true" else "false",
