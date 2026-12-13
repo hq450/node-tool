@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.36";
+const app_version = "0.1.37";
 const webtest_cache_gen_rev = "20261212_ss_no_uot";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -4002,7 +4002,7 @@ fn isJsonCacheFresh(allocator: std.mem.Allocator, index_file: []const u8, meta_f
     const expected_str = std.fmt.allocPrint(allocator, "{d}", .{expected_ts}) catch return false;
     defer allocator.free(expected_str);
     if (!std.mem.eql(u8, cached_ts, expected_str)) return false;
-    const idx_content = std.fs.cwd().readFileAlloc(allocator, index_file, 4 * 1024 * 1024) catch return false;
+    const idx_content = readFileAllocCompat(allocator, index_file, 4 * 1024 * 1024) catch return false;
     defer allocator.free(idx_content);
     var count: usize = 0;
     var lines = std.mem.splitScalar(u8, idx_content, '\n');
@@ -7707,9 +7707,7 @@ fn loadProfileStatesAlloc(allocator: std.mem.Allocator, socket_path: []const u8)
     allocator.free(from_skipd);
 
     const runtime_path = "/tmp/upload/ss_subscribe_profiles.json";
-    const file = std.fs.openFileAbsolute(runtime_path, .{}) catch return try allocator.alloc(ProfileState, 0);
-    defer file.close();
-    const contents = try file.readToEndAlloc(allocator, max_skipd_frame);
+    const contents = readFileAllocCompat(allocator, runtime_path, max_skipd_frame) catch return try allocator.alloc(ProfileState, 0);
     defer allocator.free(contents);
     if (contents.len == 0) return try allocator.alloc(ProfileState, 0);
 
