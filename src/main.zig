@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.40";
+const app_version = "0.1.41";
 const webtest_cache_gen_rev = "20261212_ss_no_uot";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -9705,14 +9705,70 @@ const AccountEntry = struct {
     hash: []u8,
     domain: []u8,
     legacy: []u8,
+    name: []u8,
+    url_host: []u8,
 
     fn deinit(self: *AccountEntry, allocator: std.mem.Allocator) void {
         allocator.free(self.id);
         allocator.free(self.hash);
         allocator.free(self.domain);
         allocator.free(self.legacy);
+        allocator.free(self.name);
+        allocator.free(self.url_host);
     }
 };
+
+fn sanitizeDisplayLabelAlloc(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return try allocator.dupe(u8, "");
+    var out = try allocator.alloc(u8, trimmed.len);
+    for (trimmed, 0..) |ch, i| {
+        out[i] = if (ch < 0x20 or ch == 0x7f) ' ' else ch;
+    }
+    return out;
+}
+
+fn resolveBucketDisplayLabelAlloc(
+    allocator: std.mem.Allocator,
+    bucket_key: []const u8,
+    node: NodeRecord,
+    group_label: []const u8,
+    accounts: []const AccountEntry,
+) ![]u8 {
+    if (std.mem.eql(u8, bucket_key, "user")) return try allocator.dupe(u8, "");
+
+    var matched_acc: ?*const AccountEntry = null;
+    if (std.mem.startsWith(u8, bucket_key, "acct-")) {
+        const h = bucket_key[5..];
+        for (accounts) |*acc| {
+            if (std.mem.eql(u8, acc.hash, h)) {
+                if (matched_acc == null or (matched_acc.?.name.len == 0 and acc.name.len > 0)) {
+                    matched_acc = acc;
+                }
+            }
+        }
+    }
+    if (matched_acc == null and node.profile_id.len > 0) {
+        for (accounts) |*acc| {
+            if (acc.id.len > 0 and std.mem.eql(u8, acc.id, node.profile_id)) {
+                matched_acc = acc;
+                break;
+            }
+        }
+    }
+
+    // Priority 1: subscription profile alias (name)
+    if (matched_acc) |acc| {
+        if (acc.name.len > 0) return try sanitizeDisplayLabelAlloc(allocator, acc.name);
+    }
+    // Priority 2: node group label (without _xxxx suffix)
+    if (group_label.len > 0) return try allocator.dupe(u8, group_label);
+    // Priority 3: profile URL host / URL fallback
+    if (matched_acc) |acc| {
+        if (acc.url_host.len > 0) return try sanitizeDisplayLabelAlloc(allocator, acc.url_host);
+    }
+    return try allocator.dupe(u8, "");
+}
 
 fn parseAccountsJsonAlloc(allocator: std.mem.Allocator, content: []const u8) ![]AccountEntry {
     var list = std.ArrayList(AccountEntry){};
@@ -9734,11 +9790,19 @@ fn parseAccountsJsonAlloc(allocator: std.mem.Allocator, content: []const u8) ![]
         const hash_s = if (obj.get("hash")) |v| (if (v == .string) v.string else "") else "";
         const dom_s = if (obj.get("domain")) |v| (if (v == .string) v.string else "") else "";
         const leg_s = if (obj.get("legacy")) |v| (if (v == .string) v.string else "") else "";
+        const name_s = if (obj.get("name")) |v| (if (v == .string) v.string else "") else "";
+        const url_s = if (obj.get("url")) |v| (if (v == .string) v.string else "") else "";
+        const url_host_s = if (url_s.len > 0) blk: {
+            const d = extractDomainFromUrl(url_s);
+            break :blk if (d.len > 0) d else url_s;
+        } else "";
         try list.append(allocator, .{
             .id = try allocator.dupe(u8, id_s),
             .hash = try allocator.dupe(u8, hash_s),
             .domain = try allocator.dupe(u8, dom_s),
             .legacy = try allocator.dupe(u8, leg_s),
+            .name = try sanitizeDisplayLabelAlloc(allocator, name_s),
+            .url_host = try sanitizeDisplayLabelAlloc(allocator, url_host_s),
         });
     }
     return try list.toOwnedSlice(allocator);
@@ -9905,12 +9969,13 @@ fn loadAccountsFromProfilesAlloc(
         list.deinit(allocator);
     }
 
-    const RawRow = struct { id: []u8, url: []u8 };
+    const RawRow = struct { id: []u8, url: []u8, name: []u8 };
     var raw_rows = std.ArrayList(RawRow){};
     defer {
         for (raw_rows.items) |r| {
             allocator.free(r.id);
             allocator.free(r.url);
+            allocator.free(r.name);
         }
         raw_rows.deinit(allocator);
     }
@@ -9942,9 +10007,15 @@ fn loadAccountsFromProfilesAlloc(
                 const s = jsonObjStrField(obj, "id");
                 break :blk if (s.len > 0) s else pid;
             };
+            const name_str = blk: {
+                const n1 = std.mem.trim(u8, jsonObjStrField(obj, "name"), " \t\r\n");
+                if (n1.len > 0) break :blk n1;
+                break :blk std.mem.trim(u8, jsonObjStrField(obj, "alias"), " \t\r\n");
+            };
             try raw_rows.append(allocator, .{
                 .id = try allocator.dupe(u8, id_str),
                 .url = try allocator.dupe(u8, url_str),
+                .name = try sanitizeDisplayLabelAlloc(allocator, name_str),
             });
         }
     } else {
@@ -9961,6 +10032,7 @@ fn loadAccountsFromProfilesAlloc(
                 try raw_rows.append(allocator, .{
                     .id = try allocator.dupe(u8, ""),
                     .url = try allocator.dupe(u8, line),
+                    .name = try allocator.dupe(u8, ""),
                 });
             }
         }
@@ -10029,11 +10101,14 @@ fn loadAccountsFromProfilesAlloc(
         const dedup_key = try std.fmt.allocPrint(allocator, "{s}\x1f{s}", .{ row.id, full_hash });
         if (!seen_id_hash.contains(dedup_key)) {
             try seen_id_hash.put(dedup_key, {});
+            const url_host_raw = if (domain_name.len > 0) domain_name else url_clean;
             try list.append(allocator, .{
                 .id = try allocator.dupe(u8, row.id),
                 .hash = try allocator.dupe(u8, &full_hash),
                 .domain = try allocator.dupe(u8, domain_tag_owned),
                 .legacy = try allocator.dupe(u8, legacy_tag),
+                .name = try allocator.dupe(u8, row.name),
+                .url_host = try sanitizeDisplayLabelAlloc(allocator, url_host_raw),
             });
         } else {
             allocator.free(dedup_key);
@@ -10187,10 +10262,12 @@ fn runExportSourcesWithAccountList(
                 break :blk try std.fmt.allocPrint(allocator, "{s}/local_{d}_{s}.txt", .{ output_dir, next_sub_idx, bucket_key });
             };
             errdefer allocator.free(path);
+            const display_label = try resolveBucketDisplayLabelAlloc(allocator, bucket_key, node, group_label, accounts);
+            errdefer allocator.free(display_label);
             try buckets.append(allocator, .{
                 .source = try allocator.dupe(u8, if (is_user) "user" else "subscribe"),
                 .key = try allocator.dupe(u8, bucket_key),
-                .label = try allocator.dupe(u8, if (is_user) "" else group_label),
+                .label = display_label,
                 .path = path,
                 .count = 0,
                 .content = std.ArrayList(u8){},
@@ -11239,6 +11316,28 @@ test "export-sources account bucketing matches nodes2files rules" {
     const b_inact = try resolveNodeAccountBucketAlloc(a, n_inact, accs, "gone");
     defer a.free(b_inact);
     try std.testing.expectEqualStrings("inactive", b_inact);
+
+    // Verify display label priority: alias > group > url_host
+    const accs_label_json =
+        \\[{"id":"p1","hash":"aaaa1111222233334444555566667777","domain":"d1","legacy":"l1","name":"精灵","url":"https://api1.0443.org.uk/sub"},
+        \\ {"id":"p2","hash":"bbbb1111222233334444555566667777","domain":"d2","legacy":"l2","name":"","url":"https://sub.example.com/link"}]
+    ;
+    const accs_label = try parseAccountsJsonAlloc(a, accs_label_json);
+    defer {
+        for (accs_label) |*acc| acc.deinit(a);
+        a.free(accs_label);
+    }
+    const l1 = try resolveBucketDisplayLabelAlloc(a, "acct-aaaa1111222233334444555566667777", n_prof, "api1.0443.org.uk", accs_label);
+    defer a.free(l1);
+    try std.testing.expectEqualStrings("精灵", l1);
+
+    const l2 = try resolveBucketDisplayLabelAlloc(a, "acct-bbbb1111222233334444555566667777", n_url, "MyGroup", accs_label);
+    defer a.free(l2);
+    try std.testing.expectEqualStrings("MyGroup", l2);
+
+    const l3 = try resolveBucketDisplayLabelAlloc(a, "acct-bbbb1111222233334444555566667777", n_url, "", accs_label);
+    defer a.free(l3);
+    try std.testing.expectEqualStrings("sub.example.com", l3);
 }
 
 test "sync-refs rewrites shunt rules and collects notices" {
