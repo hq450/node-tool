@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.38";
+const app_version = "0.1.39";
 const webtest_cache_gen_rev = "20261212_ss_no_uot";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -18,6 +18,9 @@ const Command = enum {
     export_sources,
     prune_export_sources,
     sync_refs,
+    dedup_offline,
+    bind_ids,
+    validate_jsonl,
     webtest_groups,
     node2json,
     sync_source,
@@ -86,6 +89,12 @@ const QueryOptions = struct {
     old_current_name: ?[]const u8 = null,
     old_failover_id: ?[]const u8 = null,
     old_failover_name: ?[]const u8 = null,
+    output_path: ?[]const u8 = null,
+    from_path: ?[]const u8 = null,
+    renamed_output: ?[]const u8 = null,
+    refs_output: ?[]const u8 = null,
+    sync_refs: bool = false,
+    check_fast_append: bool = false,
     normalized_output: ?[]const u8 = null,
     plan_output: ?[]const u8 = null,
     plan_format: ?[]const u8 = null,
@@ -725,6 +734,17 @@ fn run() !void {
             defer state.deinit(allocator);
             try runSyncRefs(allocator, &state, options.query);
         },
+        .dedup_offline => {
+            var state = try loadSchema2State(allocator, options.query.socket_path);
+            defer state.deinit(allocator);
+            try runDedupOffline(allocator, &state, options.query);
+        },
+        .bind_ids => {
+            try runBindIds(allocator, options.query);
+        },
+        .validate_jsonl => {
+            try runValidateJsonl(allocator, options.query);
+        },
         .list, .stat, .find, .airport_domains, .export_sources, .webtest_groups, .node2json => {
             var nodes = try loadSchema2Nodes(allocator, options.query.socket_path);
             defer freeNodeSlice(allocator, nodes);
@@ -814,6 +834,9 @@ fn parseArgs(args: []const []const u8) !Options {
         if (std.mem.eql(u8, args[1], "export-sources")) break :blk Command.export_sources;
         if (std.mem.eql(u8, args[1], "prune-export-sources")) break :blk Command.prune_export_sources;
         if (std.mem.eql(u8, args[1], "sync-refs")) break :blk Command.sync_refs;
+        if (std.mem.eql(u8, args[1], "dedup-offline")) break :blk Command.dedup_offline;
+        if (std.mem.eql(u8, args[1], "bind-ids")) break :blk Command.bind_ids;
+        if (std.mem.eql(u8, args[1], "validate-jsonl")) break :blk Command.validate_jsonl;
         if (std.mem.eql(u8, args[1], "webtest-groups")) break :blk Command.webtest_groups;
         if (std.mem.eql(u8, args[1], "node2json")) break :blk Command.node2json;
         if (std.mem.eql(u8, args[1], "sync-source")) break :blk Command.sync_source;
@@ -930,6 +953,26 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             query.old_failover_name = args[i];
+        } else if (std.mem.eql(u8, arg, "--output")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            query.output_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--from")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            query.from_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--renamed-output")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            query.renamed_output = args[i];
+        } else if (std.mem.eql(u8, arg, "--refs-output")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            query.refs_output = args[i];
+        } else if (std.mem.eql(u8, arg, "--sync-refs")) {
+            query.sync_refs = true;
+        } else if (std.mem.eql(u8, arg, "--check-fast-append")) {
+            query.check_fast_append = true;
         } else if (std.mem.eql(u8, arg, "--all-jsonl")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -1498,6 +1541,9 @@ fn runJson2Node(allocator: std.mem.Allocator, state: *SchemaState, query: QueryO
 
     if (!query.dry_run) {
         try writeSchema2State(allocator, query.socket_path, old_nodes, state);
+        if (query.sync_refs) {
+            try runInlineSyncRefsAfterWrite(allocator, state, &plan, query);
+        }
     }
     try printMutationSummary("json2node", plan.added.items.len, plan.updated.items.len, plan.removed.items.len, skipped, state.nodes.len, query.dry_run);
 }
@@ -1611,6 +1657,9 @@ fn runSyncSource(allocator: std.mem.Allocator, state: *SchemaState, query: Query
     }
     if (!query.dry_run) {
         try writeSchema2State(allocator, query.socket_path, old_nodes, state);
+        if (query.sync_refs) {
+            try runInlineSyncRefsAfterWrite(allocator, state, &plan, query);
+        }
     }
     try printMutationSummary("sync-source", plan.added.items.len, plan.updated.items.len, plan.removed.items.len, skipped, state.nodes.len, query.dry_run);
 }
@@ -8870,6 +8919,9 @@ fn printUsage(writer: anytype) !void {
             "  node-tool export-sources [options]\n" ++
             "  node-tool prune-export-sources [options]\n" ++
             "  node-tool sync-refs [options]\n" ++
+            "  node-tool dedup-offline [options]\n" ++
+            "  node-tool bind-ids [options]\n" ++
+            "  node-tool validate-jsonl [options]\n" ++
             "  node-tool webtest-groups [options]\n" ++
             "  node-tool node2json [options]\n" ++
             "  node-tool sync-source [options]\n" ++
@@ -8900,6 +8952,9 @@ fn printCommandUsage(command: Command, writer: anytype) !void {
         .export_sources => try writer.writeAll("Usage: node-tool export-sources --output-dir /tmp/fancyss_subs --meta /tmp/fancyss_subs/local_split_meta.tsv [--accounts /tmp/fancyss_subs/accounts.json] [--all-jsonl /tmp/fancyss_subs/ss_nodes_spl.txt] [--source user|subscribe] [--source-tag tag] [--profile-id value] [--airport-identity value] [--group name] [--protocol type] [--name keyword] [--identity value] [--format text|json|shell] [--socket path]\n"),
         .prune_export_sources => try writer.writeAll("Usage: node-tool prune-export-sources --meta /tmp/fancyss_subs/local_split_meta.tsv --active-source-tags /tmp/fancyss_subs/active_source_tags.txt [--format text|json|shell]\n"),
         .sync_refs => try writer.writeAll("Usage: node-tool sync-refs [--plan /tmp/plan.tsv] [--old-current-id id] [--old-current-name name] [--old-failover-id id] [--old-failover-name name] [--format shell|text] [--socket path]\n"),
+        .dedup_offline => try writer.writeAll("Usage: node-tool dedup-offline --input in.jsonl --output out.jsonl [--renamed-output renamed.txt] [--socket path]\n"),
+        .bind_ids => try writer.writeAll("Usage: node-tool bind-ids --input in.jsonl --output out.jsonl --from source.jsonl [--profile-id id]\n"),
+        .validate_jsonl => try writer.writeAll("Usage: node-tool validate-jsonl --input in.jsonl [--check-fast-append] [--meta local_split_meta.tsv] [--socket path]\n"),
         .webtest_groups => try writer.writeAll("Usage: node-tool webtest-groups --output-dir /tmp/fancyss_webtest [--ids 1,2,3 | --ids-file /tmp/ids.txt | --source user|subscribe | --source-tag tag | --profile-id value | --effective | --airport-identity value | --group name | --protocol type | --name keyword | --identity value] [--socket path]\n"),
         .node2json => try writer.writeAll("Usage: node-tool node2json [--schema2] [--ids 1,2,3] [--source user|subscribe] [--source-tag tag] [--profile-id value] [--airport-identity value] [--name keyword] [--identity value] [--format json|jsonl] [--canonical] [--socket path]\n"),
         .sync_source => try writer.writeAll("Usage: node-tool sync-source --source-tag tag [--input nodes.jsonl | --stdin] [--reuse-ids] [--normalized-output file] [--plan-output file] [--plan-format shell|json|text] [--dry-run] [--socket path]\n"),
@@ -10245,6 +10300,18 @@ fn runSyncRefs(allocator: std.mem.Allocator, state: *SchemaState, query: QueryOp
     var client = try SkipdClient.connect(query.socket_path);
     defer client.deinit();
 
+    try runSyncRefsCore(allocator, &client, state, &plan, query, std.fs.File.stdout().deprecatedWriter());
+}
+
+fn runSyncRefsCore(
+    allocator: std.mem.Allocator,
+    client: *SkipdClient,
+    state: *const SchemaState,
+    plan: *const ParsedPlanRefs,
+    query: QueryOptions,
+    out_writer: anytype,
+) !void {
+
     var notices = std.ArrayList(RefNoticeItem){};
     defer {
         for (notices.items) |*item| item.deinit(allocator);
@@ -10273,7 +10340,7 @@ fn runSyncRefs(allocator: std.mem.Allocator, state: *SchemaState, query: QueryOp
             changed_default += 1;
         }
     } else if (default_target.len > 0) {
-        if (resolveReferenceTarget(state.nodes, &plan, default_target, default_identity)) |resolved| {
+        if (resolveReferenceTarget(state.nodes, plan, default_target, default_identity)) |resolved| {
             if (!std.mem.eql(u8, resolved.id, default_target)) {
                 try client.setValue(allocator, "ss_basic_shunt_default_node", resolved.id);
                 changed_default += 1;
@@ -10307,7 +10374,7 @@ fn runSyncRefs(allocator: std.mem.Allocator, state: *SchemaState, query: QueryOp
             allocator,
             rules_json,
             state.nodes,
-            &plan,
+            plan,
             &notices,
             &unresolved_labels,
             &changed_rules,
@@ -10379,16 +10446,531 @@ fn runSyncRefs(allocator: std.mem.Allocator, state: *SchemaState, query: QueryOp
     try client.removeKey(allocator, "fss_reference_notice_ts");
 
     // 5. Emit machine-readable shell output
-    const stdout = std.fs.File.stdout().deprecatedWriter();
     for (unresolved_labels.items) |lbl| {
-        try stdout.print("unresolved_rule\t{s}\n", .{lbl});
+        try out_writer.print("unresolved_rule\t{s}\n", .{lbl});
     }
-    try stdout.print("summary\t{d}\t{d}\t{d}\t{d}\t{d}\n", .{
+    try out_writer.print("summary\t{d}\t{d}\t{d}\t{d}\t{d}\n", .{
         changed_default,
         changed_rules,
         synced_identities,
         unresolved,
         notices.items.len,
+    });
+}
+
+fn isDigitsOnly(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| {
+        if (!std.ascii.isDigit(c)) return false;
+    }
+    return true;
+}
+
+fn writeBytesToPath(path: []const u8, bytes: []const u8) !void {
+    var f = try std.fs.cwd().createFile(path, .{ .truncate = true });
+    defer f.close();
+    try f.writeAll(bytes);
+}
+
+fn parsedPlanRefsFromSummaryAlloc(allocator: std.mem.Allocator, summary: *const PlanSummary) !ParsedPlanRefs {
+    var out = ParsedPlanRefs{};
+    errdefer out.deinit(allocator);
+
+    for (summary.mappings.items) |m| {
+        try out.maps.append(allocator, .{
+            .old_id = try allocator.dupe(u8, m.old_id),
+            .old_identity = try allocator.dupe(u8, m.old_identity),
+            .new_id = try allocator.dupe(u8, m.new_id),
+            .new_identity = try allocator.dupe(u8, m.new_identity),
+        });
+    }
+    out.has_current_row = true;
+    out.restored_current = try allocator.dupe(u8, summary.current_after_id);
+    out.has_failover_row = true;
+    out.restored_failover = try allocator.dupe(u8, summary.failover_after_id);
+    return out;
+}
+
+fn planSummaryAffectsShuntTargets(allocator: std.mem.Allocator, summary: *const PlanSummary, default_target: []const u8, rules_json: []const u8) bool {
+    var used = std.StringHashMap(void).init(allocator);
+    defer {
+        var it = used.keyIterator();
+        while (it.next()) |k| allocator.free(k.*);
+        used.deinit();
+    }
+    if (default_target.len > 0 and isDigitsOnly(default_target)) {
+        const dup = allocator.dupe(u8, default_target) catch return true;
+        used.put(dup, {}) catch allocator.free(dup);
+    }
+    if (rules_json.len > 0) {
+        if (std.json.parseFromSlice(std.json.Value, allocator, rules_json, .{})) |parsed| {
+            defer parsed.deinit();
+            if (parsed.value == .array) {
+                for (parsed.value.array.items) |item| {
+                    if (item != .object) continue;
+                    if (item.object.get("target_node_id")) |v| {
+                        if (v == .string and v.string.len > 0 and isDigitsOnly(v.string)) {
+                            if (!used.contains(v.string)) {
+                                const dup = allocator.dupe(u8, v.string) catch return true;
+                                used.put(dup, {}) catch allocator.free(dup);
+                            }
+                        }
+                    }
+                }
+            }
+        } else |_| {}
+    }
+    if (used.count() == 0) return false;
+    for (summary.updated.items) |item| {
+        if (used.contains(item.id)) return true;
+    }
+    for (summary.removed.items) |item| {
+        if (used.contains(item.id)) return true;
+    }
+    for (summary.mappings.items) |m| {
+        if (used.contains(m.old_id) and (!std.mem.eql(u8, m.old_id, m.new_id) or !std.mem.eql(u8, m.old_identity, m.new_identity))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn runInlineSyncRefsAfterWrite(
+    allocator: std.mem.Allocator,
+    state: *const SchemaState,
+    summary: *const PlanSummary,
+    query: QueryOptions,
+) !void {
+    var client = try SkipdClient.connect(query.socket_path);
+    defer client.deinit();
+
+    var out_buf = std.ArrayList(u8){};
+    defer out_buf.deinit(allocator);
+    const out_w = out_buf.writer(allocator);
+
+    const mode = try dupOrEmpty(allocator, try client.getAlloc(allocator, "ss_basic_mode"));
+    defer allocator.free(mode);
+    const cur_changed = !std.mem.eql(u8, summary.current_before_id, summary.current_after_id) or
+        !std.mem.eql(u8, summary.current_before_identity, summary.current_after_identity);
+    const fo_changed = !std.mem.eql(u8, summary.failover_before_id, summary.failover_after_id) or
+        !std.mem.eql(u8, summary.failover_before_identity, summary.failover_after_identity);
+
+    var need_sync = std.mem.eql(u8, mode, "7") or cur_changed or fo_changed;
+    if (!need_sync) {
+        const def_target = try dupOrEmpty(allocator, try client.getAlloc(allocator, "ss_basic_shunt_default_node"));
+        defer allocator.free(def_target);
+        const rules_b64 = try dupOrEmpty(allocator, try client.getAlloc(allocator, "ss_basic_shunt_rules"));
+        defer allocator.free(rules_b64);
+        const rules_json = if (rules_b64.len > 0) try base64DecodeOrDupAlloc(allocator, rules_b64) else try allocator.dupe(u8, "");
+        defer allocator.free(rules_json);
+        need_sync = planSummaryAffectsShuntTargets(allocator, summary, def_target, rules_json);
+    }
+
+    if (!need_sync) {
+        try out_w.writeAll("skipped\n");
+    } else {
+        var parsed_plan = try parsedPlanRefsFromSummaryAlloc(allocator, summary);
+        defer parsed_plan.deinit(allocator);
+        try runSyncRefsCore(allocator, &client, state, &parsed_plan, query, out_w);
+    }
+
+    if (query.refs_output) |refs_path| {
+        try writeBytesToPath(refs_path, out_buf.items);
+    }
+}
+
+fn jsonObjStrField(obj: std.json.ObjectMap, key: []const u8) []const u8 {
+    if (obj.get(key)) |v| {
+        if (v == .string) return v.string;
+    }
+    return "";
+}
+
+fn jsonObjIdOrNumAlloc(allocator: std.mem.Allocator, obj: std.json.ObjectMap, key: []const u8) ![]u8 {
+    if (obj.get(key)) |v| {
+        return switch (v) {
+            .string => |s| try allocator.dupe(u8, s),
+            .integer => |n| try std.fmt.allocPrint(allocator, "{d}", .{n}),
+            .number_string => |s| try allocator.dupe(u8, s),
+            else => try allocator.dupe(u8, ""),
+        };
+    }
+    return try allocator.dupe(u8, "");
+}
+
+const BindRef = struct {
+    id: []u8,
+    created_at: []u8,
+    ambiguous: bool = false,
+
+    fn deinit(self: *BindRef, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.created_at);
+    }
+};
+
+fn addUniqueBindRef(allocator: std.mem.Allocator, map: *std.StringHashMap(BindRef), key: []const u8, id: []const u8, created: []const u8) !void {
+    if (key.len == 0 or id.len == 0) return;
+    if (map.getPtr(key)) |existing| {
+        existing.ambiguous = true;
+        return;
+    }
+    const owned_key = try allocator.dupe(u8, key);
+    errdefer allocator.free(owned_key);
+    const owned_id = try allocator.dupe(u8, id);
+    errdefer allocator.free(owned_id);
+    const owned_created = try allocator.dupe(u8, created);
+    errdefer allocator.free(owned_created);
+    try map.put(owned_key, .{ .id = owned_id, .created_at = owned_created, .ambiguous = false });
+}
+
+fn lookupUniqueBindRef(map: *const std.StringHashMap(BindRef), key: []const u8) ?BindRef {
+    if (key.len == 0) return null;
+    const found = map.get(key) orelse return null;
+    if (found.ambiguous or found.id.len == 0) return null;
+    return found;
+}
+
+fn freeBindRefMap(allocator: std.mem.Allocator, map: *std.StringHashMap(BindRef)) void {
+    var it = map.iterator();
+    while (it.next()) |entry| {
+        allocator.free(entry.key_ptr.*);
+        entry.value_ptr.deinit(allocator);
+    }
+    map.deinit();
+}
+
+fn bindIdsJsonlAlloc(allocator: std.mem.Allocator, input_raw: []const u8, source_raw: []const u8, profile_override: ?[]const u8) ![]u8 {
+    var identity_map = std.StringHashMap(BindRef).init(allocator);
+    defer freeBindRefMap(allocator, &identity_map);
+    var primary_map = std.StringHashMap(BindRef).init(allocator);
+    defer freeBindRefMap(allocator, &primary_map);
+    var profile_name_map = std.StringHashMap(BindRef).init(allocator);
+    defer freeBindRefMap(allocator, &profile_name_map);
+    var profile_sec_map = std.StringHashMap(BindRef).init(allocator);
+    defer freeBindRefMap(allocator, &profile_sec_map);
+    var scope_sec_map = std.StringHashMap(BindRef).init(allocator);
+    defer freeBindRefMap(allocator, &scope_sec_map);
+
+    var src_lines = std.mem.tokenizeAny(u8, source_raw, "\r\n");
+    while (src_lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t");
+        if (line.len == 0) continue;
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch continue;
+        defer parsed.deinit();
+        if (parsed.value != .object) continue;
+        const obj = parsed.value.object;
+
+        const id = try jsonObjIdOrNumAlloc(allocator, obj, "_id");
+        defer allocator.free(id);
+        if (id.len == 0) continue;
+        const created = try jsonObjIdOrNumAlloc(allocator, obj, "_created_at");
+        defer allocator.free(created);
+
+        const identity = jsonObjStrField(obj, "_identity");
+        const primary = jsonObjStrField(obj, "_identity_primary");
+        const secondary = jsonObjStrField(obj, "_identity_secondary");
+        const name = jsonObjStrField(obj, "name");
+        const scope = jsonObjStrField(obj, "_source_scope");
+        const prof = if (profile_override) |po| (if (po.len > 0) po else jsonObjStrField(obj, "_profile_id")) else jsonObjStrField(obj, "_profile_id");
+
+        try addUniqueBindRef(allocator, &identity_map, identity, id, created);
+        try addUniqueBindRef(allocator, &primary_map, primary, id, created);
+        if (prof.len > 0 and name.len > 0) {
+            const k = try std.fmt.allocPrint(allocator, "{s}\x1f{s}", .{ prof, name });
+            defer allocator.free(k);
+            try addUniqueBindRef(allocator, &profile_name_map, k, id, created);
+        }
+        if (prof.len > 0 and secondary.len > 0) {
+            const k = try std.fmt.allocPrint(allocator, "{s}\x1f{s}", .{ prof, secondary });
+            defer allocator.free(k);
+            try addUniqueBindRef(allocator, &profile_sec_map, k, id, created);
+        }
+        if (scope.len > 0 and secondary.len > 0) {
+            const k = try std.fmt.allocPrint(allocator, "{s}\x1f{s}", .{ scope, secondary });
+            defer allocator.free(k);
+            try addUniqueBindRef(allocator, &scope_sec_map, k, id, created);
+        }
+    }
+
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+    const w = out.writer(allocator);
+
+    var in_lines = std.mem.tokenizeAny(u8, input_raw, "\r\n");
+    while (in_lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t");
+        if (line.len == 0) continue;
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch {
+            try w.writeAll(line);
+            try w.writeAll("\n");
+            continue;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            try w.writeAll(line);
+            try w.writeAll("\n");
+            continue;
+        }
+        var obj = parsed.value.object;
+
+        const identity = jsonObjStrField(obj, "_identity");
+        const primary = jsonObjStrField(obj, "_identity_primary");
+        const secondary = jsonObjStrField(obj, "_identity_secondary");
+        const name = jsonObjStrField(obj, "name");
+        const scope = jsonObjStrField(obj, "_source_scope");
+        const prof = jsonObjStrField(obj, "_profile_id");
+
+        var matched = lookupUniqueBindRef(&identity_map, identity);
+        if (matched == null) matched = lookupUniqueBindRef(&primary_map, primary);
+        if (matched == null and prof.len > 0 and name.len > 0) {
+            const k = try std.fmt.allocPrint(allocator, "{s}\x1f{s}", .{ prof, name });
+            defer allocator.free(k);
+            matched = lookupUniqueBindRef(&profile_name_map, k);
+        }
+        if (matched == null and prof.len > 0 and secondary.len > 0) {
+            const k = try std.fmt.allocPrint(allocator, "{s}\x1f{s}", .{ prof, secondary });
+            defer allocator.free(k);
+            matched = lookupUniqueBindRef(&profile_sec_map, k);
+        }
+        if (matched == null and scope.len > 0 and secondary.len > 0) {
+            const k = try std.fmt.allocPrint(allocator, "{s}\x1f{s}", .{ scope, secondary });
+            defer allocator.free(k);
+            matched = lookupUniqueBindRef(&scope_sec_map, k);
+        }
+
+        if (matched) |m| {
+            try obj.put("_id", .{ .string = m.id });
+            if (m.created_at.len > 0) {
+                if (std.fmt.parseInt(i64, m.created_at, 10)) |ts_num| {
+                    try obj.put("_created_at", .{ .integer = ts_num });
+                } else |_| {}
+            }
+            const rendered = try renderCompactJsonAlloc(allocator, .{ .object = obj });
+            defer allocator.free(rendered);
+            try w.writeAll(rendered);
+            try w.writeAll("\n");
+        } else {
+            try w.writeAll(line);
+            try w.writeAll("\n");
+        }
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+fn runBindIds(allocator: std.mem.Allocator, query: QueryOptions) !void {
+    const in_path = query.input orelse return error.InvalidArguments;
+    const from_path = query.from_path orelse return error.InvalidArguments;
+    const input_raw = try readFileAllocCompat(allocator, in_path, max_skipd_frame);
+    defer allocator.free(input_raw);
+    const source_raw = try readFileAllocCompat(allocator, from_path, max_skipd_frame);
+    defer allocator.free(source_raw);
+
+    const out_bytes = try bindIdsJsonlAlloc(allocator, input_raw, source_raw, query.profile_id);
+    defer allocator.free(out_bytes);
+
+    if (query.output_path) |out_path| {
+        try writeBytesToPath(out_path, out_bytes);
+    } else {
+        try std.fs.File.stdout().writeAll(out_bytes);
+    }
+}
+
+fn dedupOfflineJsonlAlloc(
+    allocator: std.mem.Allocator,
+    existing_nodes: []const NodeRecord,
+    input_raw: []const u8,
+    renamed_list: *std.ArrayList([]u8),
+) ![]u8 {
+    var seen_pairs = std.StringHashMap(void).init(allocator);
+    defer {
+        var it = seen_pairs.keyIterator();
+        while (it.next()) |k| allocator.free(k.*);
+        seen_pairs.deinit();
+    }
+
+    for (existing_nodes) |node| {
+        const pair = try std.fmt.allocPrint(allocator, "{s}\t{s}", .{ node.name, node.identity_secondary });
+        if (!seen_pairs.contains(pair)) {
+            try seen_pairs.put(pair, {});
+        } else {
+            allocator.free(pair);
+        }
+    }
+
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+    const w = out.writer(allocator);
+
+    var salt_idx: usize = 0;
+    const now_ts = nowMs();
+
+    var lines = std.mem.tokenizeAny(u8, input_raw, "\r\n");
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t");
+        if (line.len == 0) continue;
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch {
+            try w.writeAll(line);
+            try w.writeAll("\n");
+            continue;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            try w.writeAll(line);
+            try w.writeAll("\n");
+            continue;
+        }
+        var obj = parsed.value.object;
+        const orig_name = jsonObjStrField(obj, "name");
+        const secondary = jsonObjStrField(obj, "_identity_secondary");
+        const scope = blk: {
+            const s = jsonObjStrField(obj, "_source_scope");
+            break :blk if (s.len > 0) s else "local";
+        };
+        const pair = try std.fmt.allocPrint(allocator, "{s}\t{s}", .{ orig_name, secondary });
+
+        if (!seen_pairs.contains(pair)) {
+            try seen_pairs.put(pair, {});
+            try w.writeAll(line);
+            try w.writeAll("\n");
+            continue;
+        }
+        allocator.free(pair);
+
+        var new_name_owned: []u8 = undefined;
+        var new_pair_owned: []u8 = undefined;
+        while (true) {
+            salt_idx += 1;
+            const seed = try std.fmt.allocPrint(allocator, "{s}_{s}_{d}_{d}", .{ orig_name, secondary, salt_idx, now_ts });
+            defer allocator.free(seed);
+            const hex = try std.fmt.allocPrint(allocator, "{x:0>8}", .{posixCksum(seed)});
+            defer allocator.free(hex);
+            new_name_owned = try std.fmt.allocPrint(allocator, "{s}-{s}", .{ orig_name, hex[0..4] });
+            new_pair_owned = try std.fmt.allocPrint(allocator, "{s}\t{s}", .{ new_name_owned, secondary });
+            if (!seen_pairs.contains(new_pair_owned)) break;
+            allocator.free(new_name_owned);
+            allocator.free(new_pair_owned);
+        }
+        defer allocator.free(new_name_owned);
+        try seen_pairs.put(new_pair_owned, {});
+
+        const primary_input = try std.fmt.allocPrint(allocator, "{s}\x1f{s}", .{ scope, new_name_owned });
+        defer allocator.free(primary_input);
+        const new_primary = try std.fmt.allocPrint(allocator, "{x:0>8}", .{posixCksum(primary_input)});
+        defer allocator.free(new_primary);
+        const new_identity = if (secondary.len > 0)
+            try std.fmt.allocPrint(allocator, "{s}_{s}", .{ new_primary, secondary })
+        else
+            try allocator.dupe(u8, new_primary);
+        defer allocator.free(new_identity);
+
+        try obj.put("name", .{ .string = new_name_owned });
+        try obj.put("_identity_primary", .{ .string = new_primary });
+        try obj.put("_identity", .{ .string = new_identity });
+
+        const rendered = try renderCompactJsonAlloc(allocator, .{ .object = obj });
+        defer allocator.free(rendered);
+        try w.writeAll(rendered);
+        try w.writeAll("\n");
+        try renamed_list.append(allocator, try allocator.dupe(u8, new_name_owned));
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+fn runDedupOffline(allocator: std.mem.Allocator, state: *const SchemaState, query: QueryOptions) !void {
+    const in_path = query.input orelse return error.InvalidArguments;
+    const input_raw = try readFileAllocCompat(allocator, in_path, max_skipd_frame);
+    defer allocator.free(input_raw);
+
+    var renamed = std.ArrayList([]u8){};
+    defer {
+        for (renamed.items) |r| allocator.free(r);
+        renamed.deinit(allocator);
+    }
+
+    const out_bytes = try dedupOfflineJsonlAlloc(allocator, state.nodes, input_raw, &renamed);
+    defer allocator.free(out_bytes);
+
+    if (query.output_path) |out_path| {
+        try writeBytesToPath(out_path, out_bytes);
+    } else {
+        try std.fs.File.stdout().writeAll(out_bytes);
+    }
+    if (query.renamed_output) |ren_path| {
+        var ren_buf = std.ArrayList(u8){};
+        defer ren_buf.deinit(allocator);
+        for (renamed.items) |name| {
+            try ren_buf.appendSlice(allocator, name);
+            try ren_buf.append(allocator, '\n');
+        }
+        try writeBytesToPath(ren_path, ren_buf.items);
+    }
+}
+
+fn validateJsonlCounts(allocator: std.mem.Allocator, raw: []const u8) !struct { total: usize, numeric_ids: usize } {
+    var total: usize = 0;
+    var numeric_ids: usize = 0;
+    var lines = std.mem.tokenizeAny(u8, raw, "\r\n");
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t");
+        if (line.len == 0) continue;
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidJsonDocument;
+        total += 1;
+        if (parsed.value.object.get("_id")) |id_val| {
+            switch (id_val) {
+                .string => |s| if (s.len > 0 and isDigitsOnly(s)) {
+                    numeric_ids += 1;
+                },
+                .integer => |n| if (n >= 0) {
+                    numeric_ids += 1;
+                },
+                else => {},
+            }
+        }
+    }
+    if (total == 0) return error.EmptyJsonl;
+    return .{ .total = total, .numeric_ids = numeric_ids };
+}
+
+fn runValidateJsonl(allocator: std.mem.Allocator, query: QueryOptions) !void {
+    const in_path = query.input orelse return error.InvalidArguments;
+    const raw = try readFileAllocCompat(allocator, in_path, max_skipd_frame);
+    defer allocator.free(raw);
+    const counts = try validateJsonlCounts(allocator, raw);
+
+    var fast_append: u8 = 0;
+    if (query.check_fast_append) {
+        const existing_nodes = try loadSchema2Nodes(allocator, query.socket_path);
+        defer freeNodeSlice(allocator, existing_nodes);
+        const new_count = if (counts.total >= counts.numeric_ids) counts.total - counts.numeric_ids else 0;
+        var non_user_count: usize = 1;
+        if (query.meta_path) |mp| {
+            if (readFileAllocCompat(allocator, mp, max_skipd_frame)) |meta_raw| {
+                defer allocator.free(meta_raw);
+                non_user_count = 0;
+                var ml = std.mem.tokenizeAny(u8, meta_raw, "\r\n");
+                while (ml.next()) |row| {
+                    var cols = std.mem.splitScalar(u8, row, '\t');
+                    _ = cols.next();
+                    _ = cols.next();
+                    const tag = cols.next() orelse "";
+                    if (tag.len > 0 and !std.mem.eql(u8, tag, "null") and !std.mem.eql(u8, tag, "user")) {
+                        non_user_count += 1;
+                    }
+                }
+            } else |_| {}
+        }
+        if (new_count > 0 and counts.numeric_ids == existing_nodes.len and non_user_count == 0) {
+            fast_append = 1;
+        }
+    }
+
+    try std.fs.File.stdout().deprecatedWriter().print("valid=1 total={d} existing={d} fast_append={d}\n", .{
+        counts.total,
+        counts.numeric_ids,
+        fast_append,
     });
 }
 
@@ -10522,4 +11104,62 @@ test "importNodeDocument skips existing node IDs when next_id is stale" {
     try std.testing.expectEqualStrings("564", state.nodes[1].id);
     try std.testing.expectEqualStrings("565", state.nodes[2].id);
     try std.testing.expectEqualStrings("NewNode", state.nodes[2].name);
+}
+
+test "Plan A: bindIdsJsonlAlloc matches 5-tier non-ambiguous maps and skips ambiguous" {
+    const a = std.testing.allocator;
+    const src =
+        \\{"_id":"10","_created_at":1700000001,"name":"HK-1","_profile_id":"p1","_source_scope":"s1","_identity":"id1","type":"0"}
+        \\{"_id":"11","_created_at":1700000002,"name":"JP-1","_profile_id":"p1","_source_scope":"s1","_identity_secondary":"sec_jp","type":"0"}
+        \\{"_id":"12","name":"Dup","_profile_id":"p1","_identity_primary":"dup_p"}
+        \\{"_id":"13","name":"Dup","_profile_id":"p1","_identity_primary":"dup_p"}
+    ;
+    const inp =
+        \\{"name":"HK-1-renamed","_identity":"id1","type":"0"}
+        \\{"name":"JP-renamed","_profile_id":"p1","_identity_secondary":"sec_jp","type":"0"}
+        \\{"name":"Dup","_profile_id":"p1","_identity_primary":"dup_p","type":"0"}
+    ;
+    const out = try bindIdsJsonlAlloc(a, inp, src, null);
+    defer a.free(out);
+
+    var lines = std.mem.tokenizeAny(u8, out, "\r\n");
+    const l1 = lines.next().?;
+    const l2 = lines.next().?;
+    const l3 = lines.next().?;
+    try std.testing.expect(std.mem.indexOf(u8, l1, "\"_id\":\"10\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, l1, "\"_created_at\":1700000001") != null);
+    try std.testing.expect(std.mem.indexOf(u8, l2, "\"_id\":\"11\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, l3, "\"_id\"") == null);
+}
+
+test "Plan A: dedupOfflineJsonlAlloc renames duplicate name+secondary and updates identity" {
+    const a = std.testing.allocator;
+    var existing = try parseNodeRecordFromRawJson(a, "{\"_id\":\"1\",\"name\":\"MySS\",\"type\":\"0\",\"_identity_secondary\":\"deadbeef\"}");
+    defer existing.deinit(a);
+
+    const inp =
+        \\{"name":"MySS","type":"0","_source_scope":"local","_identity_primary":"11111111","_identity_secondary":"deadbeef","_identity":"11111111_deadbeef"}
+        \\{"name":"FreshSS","type":"0","_source_scope":"local","_identity_primary":"22222222","_identity_secondary":"cafebabe","_identity":"22222222_cafebabe"}
+    ;
+    var renamed = std.ArrayList([]u8){};
+    defer {
+        for (renamed.items) |r| a.free(r);
+        renamed.deinit(a);
+    }
+    const out = try dedupOfflineJsonlAlloc(a, &.{existing}, inp, &renamed);
+    defer a.free(out);
+
+    try std.testing.expectEqual(@as(usize, 1), renamed.items.len);
+    try std.testing.expect(std.mem.startsWith(u8, renamed.items[0], "MySS-"));
+    try std.testing.expect(std.mem.indexOf(u8, out, renamed.items[0]) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"name\":\"FreshSS\"") != null);
+}
+
+test "Plan A: validateJsonlCounts validates JSON objects and counts numeric IDs" {
+    const a = std.testing.allocator;
+    const c = try validateJsonlCounts(a, "{\"_id\":\"1\",\"name\":\"a\"}\n{\"name\":\"b\"}\n");
+    try std.testing.expectEqual(@as(usize, 2), c.total);
+    try std.testing.expectEqual(@as(usize, 1), c.numeric_ids);
+    try std.testing.expectError(error.InvalidJsonDocument, validateJsonlCounts(a, "[1,2,3]\n"));
+    try std.testing.expectError(error.EmptyJsonl, validateJsonlCounts(a, "   \n"));
 }
