@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.37";
+const app_version = "0.1.38";
 const webtest_cache_gen_rev = "20261212_ss_no_uot";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -17,6 +17,7 @@ const Command = enum {
     find_duplicates,
     export_sources,
     prune_export_sources,
+    sync_refs,
     webtest_groups,
     node2json,
     sync_source,
@@ -77,8 +78,14 @@ const QueryOptions = struct {
     output_dir: ?[]const u8 = null,
     profile: ?[]const u8 = null,
     meta_path: ?[]const u8 = null,
+    accounts_path: ?[]const u8 = null,
     all_jsonl_path: ?[]const u8 = null,
     active_source_tags_path: ?[]const u8 = null,
+    plan_input: ?[]const u8 = null,
+    old_current_id: ?[]const u8 = null,
+    old_current_name: ?[]const u8 = null,
+    old_failover_id: ?[]const u8 = null,
+    old_failover_name: ?[]const u8 = null,
     normalized_output: ?[]const u8 = null,
     plan_output: ?[]const u8 = null,
     plan_format: ?[]const u8 = null,
@@ -713,6 +720,11 @@ fn run() !void {
         .prune_export_sources => {
             try runPruneExportSources(allocator, options.query);
         },
+        .sync_refs => {
+            var state = try loadSchema2State(allocator, options.query.socket_path);
+            defer state.deinit(allocator);
+            try runSyncRefs(allocator, &state, options.query);
+        },
         .list, .stat, .find, .airport_domains, .export_sources, .webtest_groups, .node2json => {
             var nodes = try loadSchema2Nodes(allocator, options.query.socket_path);
             defer freeNodeSlice(allocator, nodes);
@@ -801,6 +813,7 @@ fn parseArgs(args: []const []const u8) !Options {
         if (std.mem.eql(u8, args[1], "find-duplicates")) break :blk Command.find_duplicates;
         if (std.mem.eql(u8, args[1], "export-sources")) break :blk Command.export_sources;
         if (std.mem.eql(u8, args[1], "prune-export-sources")) break :blk Command.prune_export_sources;
+        if (std.mem.eql(u8, args[1], "sync-refs")) break :blk Command.sync_refs;
         if (std.mem.eql(u8, args[1], "webtest-groups")) break :blk Command.webtest_groups;
         if (std.mem.eql(u8, args[1], "node2json")) break :blk Command.node2json;
         if (std.mem.eql(u8, args[1], "sync-source")) break :blk Command.sync_source;
@@ -893,6 +906,30 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             query.meta_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--accounts")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            query.accounts_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--plan")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            query.plan_input = args[i];
+        } else if (std.mem.eql(u8, arg, "--old-current-id")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            query.old_current_id = args[i];
+        } else if (std.mem.eql(u8, arg, "--old-current-name")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            query.old_current_name = args[i];
+        } else if (std.mem.eql(u8, arg, "--old-failover-id")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            query.old_failover_id = args[i];
+        } else if (std.mem.eql(u8, arg, "--old-failover-name")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            query.old_failover_name = args[i];
         } else if (std.mem.eql(u8, arg, "--all-jsonl")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -1237,6 +1274,10 @@ fn runStat(allocator: std.mem.Allocator, nodes: []NodeRecord, query: QueryOption
 }
 
 fn runExportSources(allocator: std.mem.Allocator, nodes: []const NodeRecord, query: QueryOptions) !void {
+    if (query.accounts_path) |accounts_path| {
+        try runExportSourcesWithAccounts(allocator, nodes, query, accounts_path);
+        return;
+    }
     const output_dir = query.output_dir orelse return error.InvalidArguments;
     const meta_path = query.meta_path orelse return error.InvalidArguments;
     const format = try resolveExportSourcesFormat(query.format);
@@ -2422,13 +2463,19 @@ fn loadSchema2State(allocator: std.mem.Allocator, socket_path: []const u8) !Sche
     const next_id_value = try client.getAlloc(allocator, "fss_node_next_id");
     defer if (next_id_value) |value| allocator.free(value);
 
+    const computed_next_id = computeNextId(reordered);
+    const resolved_next_id = if (next_id_value) |value| blk: {
+        const parsed = parsePositiveInt(value) catch break :blk computed_next_id;
+        break :blk @max(parsed, computed_next_id);
+    } else computed_next_id;
+
     return .{
         .nodes = reordered,
         .current_id = current_id,
         .current_identity = current_identity,
         .failover_id = failover_id,
         .failover_identity = failover_identity,
-        .next_id = if (next_id_value) |value| parsePositiveInt(value) catch (computeNextId(reordered)) else computeNextId(reordered),
+        .next_id = resolved_next_id,
     };
 }
 
@@ -2614,13 +2661,13 @@ fn writeSchema2State(allocator: std.mem.Allocator, socket_path: []const u8, old_
         }
     }
 
-    const old_next_id = computeNextId(old_nodes);
     const new_next_id = computeNextId(state.nodes);
     const next_id_str = try std.fmt.allocPrint(allocator, "{d}", .{new_next_id});
     defer allocator.free(next_id_str);
-    if (new_next_id != old_next_id) {
-        try client.setValue(allocator, "fss_node_next_id", next_id_str);
-    } else if (old_nodes.len == 0 and state.nodes.len > 0) {
+    const stored_next_id = try client.getAlloc(allocator, "fss_node_next_id");
+    defer if (stored_next_id) |value| allocator.free(value);
+    const stored_next_id_trimmed = if (stored_next_id) |value| std.mem.trim(u8, value, " \t\r\n") else "";
+    if (!std.mem.eql(u8, stored_next_id_trimmed, next_id_str)) {
         try client.setValue(allocator, "fss_node_next_id", next_id_str);
     }
     state.next_id = new_next_id;
@@ -3212,8 +3259,15 @@ fn importNodeDocument(allocator: std.mem.Allocator, state: *SchemaState, raw_doc
         if (findNodeIndexById(state.nodes, hints.preferred_id.?) != null) return error.NodeIdConflict;
         assigned_id = try allocator.dupe(u8, hints.preferred_id.?);
     } else {
-        assigned_id = try std.fmt.allocPrint(allocator, "{d}", .{state.next_id});
-        state.next_id += 1;
+        while (true) {
+            const candidate = try std.fmt.allocPrint(allocator, "{d}", .{state.next_id});
+            state.next_id += 1;
+            if (findNodeIndexById(state.nodes, candidate) == null and findNodeIndexById(match_nodes, candidate) == null) {
+                assigned_id = candidate;
+                break;
+            }
+            allocator.free(candidate);
+        }
     }
     defer allocator.free(assigned_id);
 
@@ -8815,6 +8869,7 @@ fn printUsage(writer: anytype) !void {
             "  node-tool find-duplicates [options]\n" ++
             "  node-tool export-sources [options]\n" ++
             "  node-tool prune-export-sources [options]\n" ++
+            "  node-tool sync-refs [options]\n" ++
             "  node-tool webtest-groups [options]\n" ++
             "  node-tool node2json [options]\n" ++
             "  node-tool sync-source [options]\n" ++
@@ -8842,8 +8897,9 @@ fn printCommandUsage(command: Command, writer: anytype) !void {
         .current_env => try writer.writeAll("Usage: node-tool current-env [--ids 23 | --identity xxx_yyy] [--fields name,type,server] [--socket path]\n"),
         .airport_domains => try writer.writeAll("Usage: node-tool airport-domains [--ids 1,2,3] [--source user|subscribe] [--source-tag tag] [--profile-id value] [--airport-identity value] [--group name] [--protocol type] [--name keyword] [--identity value] [--format text|json] [--socket path]\n"),
         .find_duplicates => try writer.writeAll("Usage: node-tool find-duplicates [--match identity|config|all] [--format text|json|shell] [--socket path]\n"),
-        .export_sources => try writer.writeAll("Usage: node-tool export-sources --output-dir /tmp/fancyss_subs --meta /tmp/fancyss_subs/local_split_meta.tsv [--all-jsonl /tmp/fancyss_subs/ss_nodes_spl.txt] [--source user|subscribe] [--source-tag tag] [--profile-id value] [--airport-identity value] [--group name] [--protocol type] [--name keyword] [--identity value] [--format text|json|shell] [--socket path]\n"),
+        .export_sources => try writer.writeAll("Usage: node-tool export-sources --output-dir /tmp/fancyss_subs --meta /tmp/fancyss_subs/local_split_meta.tsv [--accounts /tmp/fancyss_subs/accounts.json] [--all-jsonl /tmp/fancyss_subs/ss_nodes_spl.txt] [--source user|subscribe] [--source-tag tag] [--profile-id value] [--airport-identity value] [--group name] [--protocol type] [--name keyword] [--identity value] [--format text|json|shell] [--socket path]\n"),
         .prune_export_sources => try writer.writeAll("Usage: node-tool prune-export-sources --meta /tmp/fancyss_subs/local_split_meta.tsv --active-source-tags /tmp/fancyss_subs/active_source_tags.txt [--format text|json|shell]\n"),
+        .sync_refs => try writer.writeAll("Usage: node-tool sync-refs [--plan /tmp/plan.tsv] [--old-current-id id] [--old-current-name name] [--old-failover-id id] [--old-failover-name name] [--format shell|text] [--socket path]\n"),
         .webtest_groups => try writer.writeAll("Usage: node-tool webtest-groups --output-dir /tmp/fancyss_webtest [--ids 1,2,3 | --ids-file /tmp/ids.txt | --source user|subscribe | --source-tag tag | --profile-id value | --effective | --airport-identity value | --group name | --protocol type | --name keyword | --identity value] [--socket path]\n"),
         .node2json => try writer.writeAll("Usage: node-tool node2json [--schema2] [--ids 1,2,3] [--source user|subscribe] [--source-tag tag] [--profile-id value] [--airport-identity value] [--name keyword] [--identity value] [--format json|jsonl] [--canonical] [--socket path]\n"),
         .sync_source => try writer.writeAll("Usage: node-tool sync-source --source-tag tag [--input nodes.jsonl | --stdin] [--reuse-ids] [--normalized-output file] [--plan-output file] [--plan-format shell|json|text] [--dry-run] [--socket path]\n"),
@@ -9569,4 +9625,901 @@ test "xray json direct domain extraction covers xdrive, hysteria, and wireguard"
     try std.testing.expectEqual(@as(usize, 2), d4.items.len);
     try std.testing.expect(containsSlice(d4.items, "wg1.example.com"));
     try std.testing.expect(containsSlice(d4.items, "wg2.example.com"));
+}
+
+// ============================================================================
+// Account-bucketed export-sources (--accounts accounts.json)
+// ============================================================================
+
+const AccountEntry = struct {
+    id: []u8,
+    hash: []u8,
+    domain: []u8,
+    legacy: []u8,
+
+    fn deinit(self: *AccountEntry, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.hash);
+        allocator.free(self.domain);
+        allocator.free(self.legacy);
+    }
+};
+
+fn parseAccountsJsonAlloc(allocator: std.mem.Allocator, content: []const u8) ![]AccountEntry {
+    var list = std.ArrayList(AccountEntry){};
+    errdefer {
+        for (list.items) |*item| item.deinit(allocator);
+        list.deinit(allocator);
+    }
+    const trimmed = std.mem.trim(u8, content, " \t\r\n");
+    if (trimmed.len == 0) return try list.toOwnedSlice(allocator);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{});
+    defer parsed.deinit();
+    if (parsed.value != .array) return error.InvalidArguments;
+
+    for (parsed.value.array.items) |val| {
+        if (val != .object) continue;
+        const obj = val.object;
+        const id_s = if (obj.get("id")) |v| (if (v == .string) v.string else "") else "";
+        const hash_s = if (obj.get("hash")) |v| (if (v == .string) v.string else "") else "";
+        const dom_s = if (obj.get("domain")) |v| (if (v == .string) v.string else "") else "";
+        const leg_s = if (obj.get("legacy")) |v| (if (v == .string) v.string else "") else "";
+        try list.append(allocator, .{
+            .id = try allocator.dupe(u8, id_s),
+            .hash = try allocator.dupe(u8, hash_s),
+            .domain = try allocator.dupe(u8, dom_s),
+            .legacy = try allocator.dupe(u8, leg_s),
+        });
+    }
+    return try list.toOwnedSlice(allocator);
+}
+
+fn sanitizeGroupLabelAlloc(allocator: std.mem.Allocator, raw_group: []const u8) ![]u8 {
+    const trimmed = std.mem.trim(u8, raw_group, " \t\r\n");
+    if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "null") or std.mem.eql(u8, trimmed, "_")) {
+        return try allocator.dupe(u8, "");
+    }
+    const base = if (std.mem.lastIndexOfScalar(u8, trimmed, '_')) |idx|
+        if (idx + 1 < trimmed.len) trimmed[0..idx] else trimmed
+    else
+        trimmed;
+    var out = try allocator.alloc(u8, base.len);
+    for (base, 0..) |ch, i| {
+        out[i] = if (ch < 0x20 or ch == 0x7f) ' ' else ch;
+    }
+    return out;
+}
+
+fn extractPhysicalGroupHash(raw_group: []const u8, group_label: []const u8) []const u8 {
+    if (group_label.len == 0) return "user";
+    if (std.mem.lastIndexOfScalar(u8, raw_group, '_')) |idx| {
+        return raw_group[idx + 1 ..];
+    }
+    return raw_group;
+}
+
+fn resolveNodeAccountBucketAlloc(
+    allocator: std.mem.Allocator,
+    node: NodeRecord,
+    accounts: []const AccountEntry,
+    group_hash: []const u8,
+) ![]u8 {
+    const p = node.profile_id;
+    const url = node.source_url_hash;
+    if ((node.source.len > 0 and !std.mem.eql(u8, node.source, "subscribe")) or
+        (std.mem.eql(u8, group_hash, "user") and p.len == 0 and url.len == 0))
+    {
+        return try allocator.dupe(u8, "user");
+    }
+
+    var matches = std.ArrayList(usize){};
+    defer matches.deinit(allocator);
+
+    const addUniqueByHash = struct {
+        fn call(alloc: std.mem.Allocator, list: *std.ArrayList(usize), accs: []const AccountEntry, idx: usize) !void {
+            for (list.items) |existing_idx| {
+                if (std.mem.eql(u8, accs[existing_idx].hash, accs[idx].hash)) return;
+            }
+            try list.append(alloc, idx);
+        }
+    }.call;
+
+    const matchDomainKey = struct {
+        fn call(acc: AccountEntry, key: []const u8) bool {
+            if (key.len == 0) return false;
+            if (std.mem.eql(u8, acc.domain, key)) return true;
+            if (acc.legacy.len > 0 and std.mem.eql(u8, acc.legacy, key)) return true;
+            const prefix = acc.hash[0..@min(acc.hash.len, 4)];
+            if (prefix.len > 0 and std.mem.eql(u8, prefix, key)) return true;
+            return false;
+        }
+    }.call;
+
+    if (p.len > 0) {
+        for (accounts, 0..) |acc, idx| {
+            if (std.mem.eql(u8, acc.id, p)) try addUniqueByHash(allocator, &matches, accounts, idx);
+        }
+    } else if (std.mem.startsWith(u8, node.source_scope, "profile_")) {
+        const pid = node.source_scope[8..];
+        for (accounts, 0..) |acc, idx| {
+            if (std.mem.eql(u8, acc.id, pid)) try addUniqueByHash(allocator, &matches, accounts, idx);
+        }
+    } else if (url.len > 0) {
+        for (accounts, 0..) |acc, idx| {
+            const prefix = acc.hash[0..@min(acc.hash.len, 4)];
+            if (std.mem.eql(u8, acc.hash, url) or (prefix.len > 0 and std.mem.eql(u8, prefix, url))) {
+                try addUniqueByHash(allocator, &matches, accounts, idx);
+            }
+        }
+        if (matches.items.len == 0 and std.mem.eql(u8, url, group_hash)) {
+            for (accounts, 0..) |acc, idx| {
+                if (matchDomainKey(acc, group_hash)) try addUniqueByHash(allocator, &matches, accounts, idx);
+            }
+        }
+        if (matches.items.len > 1) {
+            var narrowed = std.ArrayList(usize){};
+            defer narrowed.deinit(allocator);
+            for (matches.items) |idx| {
+                const acc = accounts[idx];
+                if (std.mem.eql(u8, acc.domain, group_hash) or (acc.legacy.len > 0 and std.mem.eql(u8, acc.legacy, group_hash))) {
+                    try narrowed.append(allocator, idx);
+                }
+            }
+            if (narrowed.items.len == 1) {
+                matches.clearRetainingCapacity();
+                try matches.append(allocator, narrowed.items[0]);
+            } else {
+                return error.AmbiguousLegacyAccount;
+            }
+        }
+    } else {
+        for (accounts, 0..) |acc, idx| {
+            if (matchDomainKey(acc, group_hash)) try addUniqueByHash(allocator, &matches, accounts, idx);
+        }
+    }
+
+    if (matches.items.len == 0) return try allocator.dupe(u8, "inactive");
+    if (matches.items.len == 1) return try std.fmt.allocPrint(allocator, "acct-{s}", .{accounts[matches.items[0]].hash});
+    return error.AmbiguousLegacyAccount;
+}
+
+fn runExportSourcesWithAccounts(
+    allocator: std.mem.Allocator,
+    nodes: []const NodeRecord,
+    query: QueryOptions,
+    accounts_path: []const u8,
+) !void {
+    const output_dir = query.output_dir orelse return error.InvalidArguments;
+    const meta_path = query.meta_path orelse return error.InvalidArguments;
+    const format = try resolveExportSourcesFormat(query.format);
+
+    try ensureDirExistsCompat(output_dir);
+
+    const accounts_raw = try readFileAllocCompat(allocator, accounts_path, 4 * 1024 * 1024);
+    defer allocator.free(accounts_raw);
+    const accounts = try parseAccountsJsonAlloc(allocator, accounts_raw);
+    defer {
+        for (accounts) |*acc| acc.deinit(allocator);
+        allocator.free(accounts);
+    }
+
+    var buckets = std.ArrayList(SourceExportBucket){};
+    defer {
+        for (buckets.items) |*bucket| bucket.deinit(allocator);
+        buckets.deinit(allocator);
+    }
+    var all_jsonl = std.ArrayList(u8){};
+    defer all_jsonl.deinit(allocator);
+
+    var account_tags_buf = std.ArrayList(u8){};
+    defer account_tags_buf.deinit(allocator);
+    var seen_tags = std.ArrayList([]u8){};
+    defer {
+        for (seen_tags.items) |v| allocator.free(v);
+        seen_tags.deinit(allocator);
+    }
+
+    var unbound_buf = std.ArrayList(u8){};
+    defer unbound_buf.deinit(allocator);
+    var seen_unbound = std.ArrayList([]u8){};
+    defer {
+        for (seen_unbound.items) |v| allocator.free(v);
+        seen_unbound.deinit(allocator);
+    }
+
+    var long_hash_buf = std.ArrayList(u8){};
+    defer long_hash_buf.deinit(allocator);
+    var seen_long_hash = std.ArrayList([]u8){};
+    defer {
+        for (seen_long_hash.items) |v| allocator.free(v);
+        seen_long_hash.deinit(allocator);
+    }
+
+    var next_sub_idx: usize = 0;
+    for (nodes) |node| {
+        const raw_group = if (node.group.len > 0) node.group else "null";
+        const group_label = try sanitizeGroupLabelAlloc(allocator, raw_group);
+        defer allocator.free(group_label);
+        const physical = extractPhysicalGroupHash(raw_group, group_label);
+        const bucket_key = try resolveNodeAccountBucketAlloc(allocator, node, accounts, physical);
+        defer allocator.free(bucket_key);
+
+        // Track sidecars matching nodes2files
+        if (node.profile_id.len == 0) {
+            var found = false;
+            for (seen_unbound.items) |s| if (std.mem.eql(u8, s, bucket_key)) {
+                found = true;
+                break;
+            };
+            if (!found) {
+                try seen_unbound.append(allocator, try allocator.dupe(u8, bucket_key));
+                try unbound_buf.appendSlice(allocator, bucket_key);
+                try unbound_buf.append(allocator, '\n');
+            }
+        }
+        if (node.source_url_hash.len == 32) {
+            var found = false;
+            for (seen_long_hash.items) |s| if (std.mem.eql(u8, s, bucket_key)) {
+                found = true;
+                break;
+            };
+            if (!found) {
+                try seen_long_hash.append(allocator, try allocator.dupe(u8, bucket_key));
+                try long_hash_buf.appendSlice(allocator, bucket_key);
+                try long_hash_buf.append(allocator, '\n');
+            }
+        }
+        {
+            const tag_pair = try std.fmt.allocPrint(allocator, "{s}\t{s}", .{ bucket_key, physical });
+            var found = false;
+            for (seen_tags.items) |s| if (std.mem.eql(u8, s, tag_pair)) {
+                found = true;
+                break;
+            };
+            if (!found) {
+                try seen_tags.append(allocator, tag_pair);
+                try account_tags_buf.appendSlice(allocator, tag_pair);
+                try account_tags_buf.append(allocator, '\n');
+            } else {
+                allocator.free(tag_pair);
+            }
+        }
+
+        // Find or create bucket
+        var bucket_idx: ?usize = null;
+        for (buckets.items, 0..) |b, idx| {
+            if (std.mem.eql(u8, b.key, bucket_key)) {
+                bucket_idx = idx;
+                break;
+            }
+        }
+        if (bucket_idx == null) {
+            const is_user = std.mem.eql(u8, bucket_key, "user");
+            const path = if (is_user)
+                try std.fmt.allocPrint(allocator, "{s}/local_0_user.txt", .{output_dir})
+            else blk: {
+                next_sub_idx += 1;
+                break :blk try std.fmt.allocPrint(allocator, "{s}/local_{d}_{s}.txt", .{ output_dir, next_sub_idx, bucket_key });
+            };
+            errdefer allocator.free(path);
+            try buckets.append(allocator, .{
+                .source = try allocator.dupe(u8, if (is_user) "user" else "subscribe"),
+                .key = try allocator.dupe(u8, bucket_key),
+                .label = try allocator.dupe(u8, if (is_user) "" else group_label),
+                .path = path,
+                .count = 0,
+                .content = std.ArrayList(u8){},
+            });
+            bucket_idx = buckets.items.len - 1;
+        }
+
+        var bucket = &buckets.items[bucket_idx.?];
+        try bucket.content.appendSlice(allocator, node.raw_json);
+        try bucket.content.append(allocator, '\n');
+        bucket.count += 1;
+
+        try all_jsonl.appendSlice(allocator, node.raw_json);
+        try all_jsonl.append(allocator, '\n');
+    }
+
+    if (query.all_jsonl_path) |all_jsonl_path| {
+        try writeFileAtomic(all_jsonl_path, all_jsonl.items);
+    }
+    try writeSourceBuckets(allocator, &buckets);
+    try writeSourceMetaFile(allocator, meta_path, buckets.items);
+
+    const tags_path = try std.fmt.allocPrint(allocator, "{s}/account_tags.tsv", .{output_dir});
+    defer allocator.free(tags_path);
+    try writeFileAtomic(tags_path, account_tags_buf.items);
+
+    const unbound_path = try std.fmt.allocPrint(allocator, "{s}/unbound_accounts", .{output_dir});
+    defer allocator.free(unbound_path);
+    if (unbound_buf.items.len > 0) {
+        try writeFileAtomic(unbound_path, unbound_buf.items);
+    } else {
+        std.fs.cwd().deleteFile(unbound_path) catch {};
+    }
+
+    const long_hash_path = try std.fmt.allocPrint(allocator, "{s}/long_hash_accounts", .{output_dir});
+    defer allocator.free(long_hash_path);
+    if (long_hash_buf.items.len > 0) {
+        try writeFileAtomic(long_hash_path, long_hash_buf.items);
+    } else {
+        std.fs.cwd().deleteFile(long_hash_path) catch {};
+    }
+
+    switch (format) {
+        .text => try writeSourceExportText(std.fs.File.stdout().deprecatedWriter(), buckets.items, nodes.len),
+        .shell => try writeSourceExportShell(std.fs.File.stdout().deprecatedWriter(), buckets.items, nodes.len),
+        .json => try writeSourceExportJson(allocator, std.fs.File.stdout().deprecatedWriter(), buckets.items, nodes.len),
+        else => unreachable,
+    }
+}
+
+// ============================================================================
+// sync-refs: Shunt fallback, shunt rules & current/failover reference rewrite
+// ============================================================================
+
+const PlanMapRow = struct {
+    old_id: []u8,
+    old_identity: []u8,
+    new_id: []u8,
+    new_identity: []u8,
+
+    fn deinit(self: *PlanMapRow, allocator: std.mem.Allocator) void {
+        allocator.free(self.old_id);
+        allocator.free(self.old_identity);
+        allocator.free(self.new_id);
+        allocator.free(self.new_identity);
+    }
+};
+
+const ParsedPlanRefs = struct {
+    maps: std.ArrayList(PlanMapRow) = .{},
+    restored_current: ?[]u8 = null,
+    restored_failover: ?[]u8 = null,
+    has_current_row: bool = false,
+    has_failover_row: bool = false,
+
+    fn deinit(self: *ParsedPlanRefs, allocator: std.mem.Allocator) void {
+        for (self.maps.items) |*row| row.deinit(allocator);
+        self.maps.deinit(allocator);
+        if (self.restored_current) |v| allocator.free(v);
+        if (self.restored_failover) |v| allocator.free(v);
+    }
+};
+
+fn parsePlanRefsFileAlloc(allocator: std.mem.Allocator, plan_path: []const u8) !ParsedPlanRefs {
+    var result = ParsedPlanRefs{};
+    errdefer result.deinit(allocator);
+
+    const content = readFileAllocCompat(allocator, plan_path, 8 * 1024 * 1024) catch return result;
+    defer allocator.free(content);
+
+    var it = std.mem.splitScalar(u8, content, '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trimRight(u8, raw_line, "\r");
+        if (line.len == 0) continue;
+        var cols: [8][]const u8 = .{ "", "", "", "", "", "", "", "" };
+        var col_idx: usize = 0;
+        var cit = std.mem.splitScalar(u8, line, '\t');
+        while (cit.next()) |c| {
+            if (col_idx < cols.len) cols[col_idx] = c;
+            col_idx += 1;
+        }
+        if (std.mem.eql(u8, cols[0], "map")) {
+            // map \t kind \t old_id \t old_identity \t new_id \t new_identity
+            try result.maps.append(allocator, .{
+                .old_id = try allocator.dupe(u8, cols[2]),
+                .old_identity = try allocator.dupe(u8, cols[3]),
+                .new_id = try allocator.dupe(u8, cols[4]),
+                .new_identity = try allocator.dupe(u8, cols[5]),
+            });
+        } else if (std.mem.eql(u8, cols[0], "current")) {
+            result.has_current_row = true;
+            if (result.restored_current) |old| allocator.free(old);
+            result.restored_current = try allocator.dupe(u8, cols[3]);
+        } else if (std.mem.eql(u8, cols[0], "failover")) {
+            result.has_failover_row = true;
+            if (result.restored_failover) |old| allocator.free(old);
+            result.restored_failover = try allocator.dupe(u8, cols[3]);
+        }
+    }
+    return result;
+}
+
+const ResolvedRef = struct {
+    id: []const u8,
+    identity: []const u8,
+};
+
+fn resolveReferenceTarget(
+    nodes: []const NodeRecord,
+    plan: *const ParsedPlanRefs,
+    current_id: []const u8,
+    current_identity: []const u8,
+) ?ResolvedRef {
+    // 1. Match plan map by identity
+    if (current_identity.len > 0) {
+        for (plan.maps.items) |row| {
+            if (row.old_identity.len > 0 and std.mem.eql(u8, row.old_identity, current_identity) and row.new_id.len > 0) {
+                if (findNodeByIdOrIdentity(nodes, row.new_id, null)) |n| {
+                    return .{ .id = n.id, .identity = if (row.new_identity.len > 0) row.new_identity else n.identity };
+                }
+                return .{ .id = row.new_id, .identity = row.new_identity };
+            }
+        }
+    }
+    // 2. Match plan map by old_id
+    if (current_id.len > 0) {
+        for (plan.maps.items) |row| {
+            if (row.old_id.len > 0 and std.mem.eql(u8, row.old_id, current_id) and row.new_id.len > 0) {
+                if (findNodeByIdOrIdentity(nodes, row.new_id, null)) |n| {
+                    return .{ .id = n.id, .identity = if (row.new_identity.len > 0) row.new_identity else n.identity };
+                }
+                return .{ .id = row.new_id, .identity = row.new_identity };
+            }
+        }
+    }
+    // 3. Match live nodes by identity
+    if (current_identity.len > 0) {
+        for (nodes) |n| {
+            if (n.identity.len > 0 and std.mem.eql(u8, n.identity, current_identity)) {
+                return .{ .id = n.id, .identity = n.identity };
+            }
+        }
+    }
+    // 4. Match live nodes by id
+    if (current_id.len > 0) {
+        for (nodes) |n| {
+            if (std.mem.eql(u8, n.id, current_id)) {
+                return .{ .id = n.id, .identity = n.identity };
+            }
+        }
+    }
+    return null;
+}
+
+const RefNoticeItem = struct {
+    ref_type: []u8,
+    title: []u8,
+    message: []u8,
+    old_id: []u8,
+    new_id: []u8,
+    reason: []u8,
+
+    fn deinit(self: *RefNoticeItem, allocator: std.mem.Allocator) void {
+        allocator.free(self.ref_type);
+        allocator.free(self.title);
+        allocator.free(self.message);
+        allocator.free(self.old_id);
+        allocator.free(self.new_id);
+        allocator.free(self.reason);
+    }
+};
+
+fn appendRefNotice(
+    allocator: std.mem.Allocator,
+    notices: *std.ArrayList(RefNoticeItem),
+    ref_type: []const u8,
+    title: []const u8,
+    message: []const u8,
+    old_id: []const u8,
+    new_id: []const u8,
+    reason: []const u8,
+) !void {
+    try notices.append(allocator, .{
+        .ref_type = try allocator.dupe(u8, ref_type),
+        .title = try allocator.dupe(u8, title),
+        .message = try allocator.dupe(u8, message),
+        .old_id = try allocator.dupe(u8, old_id),
+        .new_id = try allocator.dupe(u8, new_id),
+        .reason = try allocator.dupe(u8, reason),
+    });
+}
+
+fn jsonValueToTextAlloc(allocator: std.mem.Allocator, val: ?std.json.Value) ![]u8 {
+    const v = val orelse return try allocator.dupe(u8, "");
+    return switch (v) {
+        .string => |s| try allocator.dupe(u8, s),
+        .integer => |n| try std.fmt.allocPrint(allocator, "{d}", .{n}),
+        .float => |f| try std.fmt.allocPrint(allocator, "{d}", .{f}),
+        .bool => |b| try allocator.dupe(u8, if (b) "true" else "false"),
+        .null => try allocator.dupe(u8, ""),
+        else => try allocator.dupe(u8, ""),
+    };
+}
+
+fn serializeNoticePayloadAlloc(allocator: std.mem.Allocator, notices: []const RefNoticeItem, ts_ms: u64) ![]u8 {
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+    const w = out.writer(allocator);
+    try w.print("{{\"version\":\"1\",\"ts\":\"{d}\",\"items\":[", .{ts_ms});
+    for (notices, 0..) |item, idx| {
+        if (idx > 0) try w.writeAll(",");
+        try w.writeAll("{\"type\":");
+        try writeJsonString(w, item.ref_type);
+        try w.writeAll(",\"title\":");
+        try writeJsonString(w, item.title);
+        try w.writeAll(",\"message\":");
+        try writeJsonString(w, item.message);
+        try w.writeAll(",\"old_id\":");
+        try writeJsonString(w, item.old_id);
+        try w.writeAll(",\"new_id\":");
+        try writeJsonString(w, item.new_id);
+        try w.writeAll(",\"reason\":");
+        try writeJsonString(w, item.reason);
+        try w.writeAll(",\"level\":\"warn\"}");
+    }
+    try w.writeAll("]}");
+    return try out.toOwnedSlice(allocator);
+}
+
+fn rewriteShuntRulesJsonAlloc(
+    allocator: std.mem.Allocator,
+    rules_json: []const u8,
+    nodes: []const NodeRecord,
+    plan: *const ParsedPlanRefs,
+    notices: *std.ArrayList(RefNoticeItem),
+    unresolved_labels: *std.ArrayList([]u8),
+    changed_rules: *usize,
+    synced_identities: *usize,
+    unresolved: *usize,
+) !?[]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const parsed = std.json.parseFromSlice(std.json.Value, arena, rules_json, .{}) catch return null;
+    if (parsed.value != .array) return null;
+
+    var any_rule_modified = false;
+    for (parsed.value.array.items) |*item| {
+        if (item.* != .object) continue;
+        const obj = &item.object;
+
+        const target_id = try jsonValueToTextAlloc(arena, obj.get("target_node_id"));
+        const target_identity = try jsonValueToTextAlloc(arena, obj.get("target_node_identity"));
+        const rule_id = try jsonValueToTextAlloc(arena, obj.get("id"));
+        const remark = try jsonValueToTextAlloc(arena, obj.get("remark"));
+        const preset = try jsonValueToTextAlloc(arena, obj.get("preset"));
+
+        const label = if (remark.len > 0) remark else if (preset.len > 0) preset else rule_id;
+        var desired_target: []const u8 = target_id;
+        var desired_identity: []const u8 = target_identity;
+        var target_changed = false;
+        var identity_changed = false;
+
+        if (std.mem.eql(u8, target_id, "DIRECT") or std.mem.eql(u8, target_id, "REJECT")) {
+            if (target_identity.len > 0) {
+                desired_identity = "";
+                identity_changed = true;
+            }
+        } else {
+            if (resolveReferenceTarget(nodes, plan, target_id, target_identity)) |resolved| {
+                if (!std.mem.eql(u8, resolved.id, target_id)) {
+                    desired_target = resolved.id;
+                    target_changed = true;
+                }
+                if (resolved.identity.len > 0 and !std.mem.eql(u8, resolved.identity, target_identity)) {
+                    desired_identity = resolved.identity;
+                    identity_changed = true;
+                }
+            } else if (target_id.len > 0 or target_identity.len > 0) {
+                try unresolved_labels.append(allocator, try allocator.dupe(u8, label));
+                const msg = try std.fmt.allocPrint(allocator, "节点分流规则【{s}】的目标节点已无法恢复，请进入节点分流页面重新选择。", .{label});
+                defer allocator.free(msg);
+                try appendRefNotice(allocator, notices, "shunt_rule", "分流规则目标节点已失效", msg, target_id, "", "missing");
+                unresolved.* += 1;
+            }
+        }
+
+        if (target_changed or identity_changed) {
+            try obj.put(try arena.dupe(u8, "target_node_id"), .{ .string = try arena.dupe(u8, desired_target) });
+            try obj.put(try arena.dupe(u8, "target_node_identity"), .{ .string = try arena.dupe(u8, desired_identity) });
+            if (target_changed) changed_rules.* += 1;
+            if (identity_changed) synced_identities.* += 1;
+            any_rule_modified = true;
+        }
+    }
+
+    if (!any_rule_modified) return null;
+    var out = std.ArrayList(u8){};
+    errdefer out.deinit(allocator);
+    try out.writer(allocator).print("{f}", .{std.json.fmt(parsed.value, .{})});
+    return try out.toOwnedSlice(allocator);
+}
+
+fn findNodeNameById(nodes: []const NodeRecord, id: []const u8) ?[]const u8 {
+    for (nodes) |n| {
+        if (std.mem.eql(u8, n.id, id)) return n.name;
+    }
+    return null;
+}
+
+fn runSyncRefs(allocator: std.mem.Allocator, state: *SchemaState, query: QueryOptions) !void {
+    var plan = if (query.plan_input) |p| try parsePlanRefsFileAlloc(allocator, p) else ParsedPlanRefs{};
+    defer plan.deinit(allocator);
+
+    var client = try SkipdClient.connect(query.socket_path);
+    defer client.deinit();
+
+    var notices = std.ArrayList(RefNoticeItem){};
+    defer {
+        for (notices.items) |*item| item.deinit(allocator);
+        notices.deinit(allocator);
+    }
+    var unresolved_labels = std.ArrayList([]u8){};
+    defer {
+        for (unresolved_labels.items) |v| allocator.free(v);
+        unresolved_labels.deinit(allocator);
+    }
+
+    var changed_default: usize = 0;
+    var changed_rules: usize = 0;
+    var synced_identities: usize = 0;
+    var unresolved: usize = 0;
+
+    // 1. Shunt default fallback node
+    const default_target = try dupOrEmpty(allocator, try client.getAlloc(allocator, "ss_basic_shunt_default_node"));
+    defer allocator.free(default_target);
+    const default_identity = try dupOrEmpty(allocator, try client.getAlloc(allocator, "ss_basic_shunt_default_node_identity"));
+    defer allocator.free(default_identity);
+
+    if (std.mem.eql(u8, default_target, "DIRECT") or std.mem.eql(u8, default_target, "REJECT")) {
+        if (default_identity.len > 0) {
+            try client.setValue(allocator, "ss_basic_shunt_default_node_identity", "");
+            changed_default += 1;
+        }
+    } else if (default_target.len > 0) {
+        if (resolveReferenceTarget(state.nodes, &plan, default_target, default_identity)) |resolved| {
+            if (!std.mem.eql(u8, resolved.id, default_target)) {
+                try client.setValue(allocator, "ss_basic_shunt_default_node", resolved.id);
+                changed_default += 1;
+            }
+            if (resolved.identity.len > 0 and !std.mem.eql(u8, resolved.identity, default_identity)) {
+                try client.setValue(allocator, "ss_basic_shunt_default_node_identity", resolved.identity);
+                synced_identities += 1;
+            }
+        } else {
+            try appendRefNotice(
+                allocator,
+                &notices,
+                "shunt_default",
+                "分流兜底节点已失效",
+                "节点分流的兜底目标节点已无法恢复，请进入节点分流页面重新选择兜底节点。",
+                default_target,
+                "",
+                "missing",
+            );
+            unresolved += 1;
+        }
+    }
+
+    // 2. Shunt rules
+    const rules_b64 = try dupOrEmpty(allocator, try client.getAlloc(allocator, "ss_basic_shunt_rules"));
+    defer allocator.free(rules_b64);
+    if (rules_b64.len > 0) {
+        const rules_json = try base64DecodeOrDupAlloc(allocator, rules_b64);
+        defer allocator.free(rules_json);
+        if (try rewriteShuntRulesJsonAlloc(
+            allocator,
+            rules_json,
+            state.nodes,
+            &plan,
+            &notices,
+            &unresolved_labels,
+            &changed_rules,
+            &synced_identities,
+            &unresolved,
+        )) |new_rules_json| {
+            defer allocator.free(new_rules_json);
+            if (!std.mem.eql(u8, new_rules_json, rules_json)) {
+                const new_b64 = try base64EncodeAlloc(allocator, new_rules_json);
+                defer allocator.free(new_b64);
+                try client.setValue(allocator, "ss_basic_shunt_rules", new_b64);
+            }
+        }
+    }
+
+    // 3. Current / failover runtime change notices
+    const old_cur_id = query.old_current_id orelse "";
+    const old_cur_name = query.old_current_name orelse "";
+    const old_fo_id = query.old_failover_id orelse "";
+    const old_fo_name = query.old_failover_name orelse "";
+
+    const restored_cur = if (plan.has_current_row) (plan.restored_current orelse "") else state.current_id;
+    const restored_fo = if (plan.has_failover_row) (plan.restored_failover orelse "") else state.failover_id;
+
+    if (old_cur_id.len > 0 and restored_cur.len > 0 and !std.mem.eql(u8, restored_cur, old_cur_id)) {
+        const old_lbl = if (old_cur_name.len > 0) old_cur_name else try std.fmt.allocPrint(allocator, "ID {s}", .{old_cur_id});
+        defer if (old_cur_name.len == 0) allocator.free(old_lbl);
+        const new_nm = findNodeNameById(state.nodes, restored_cur) orelse "";
+        const new_lbl = if (new_nm.len > 0) new_nm else try std.fmt.allocPrint(allocator, "ID {s}", .{restored_cur});
+        defer if (new_nm.len == 0) allocator.free(new_lbl);
+        const msg = try std.fmt.allocPrint(allocator, "原运行节点【{s}】已无法恢复，系统已切换到【{s}】。请确认当前运行节点。", .{ old_lbl, new_lbl });
+        defer allocator.free(msg);
+        try appendRefNotice(allocator, &notices, "current", "运行节点已调整", msg, old_cur_id, restored_cur, "fallback");
+    }
+
+    if (old_fo_id.len > 0) {
+        const old_lbl = if (old_fo_name.len > 0) old_fo_name else try std.fmt.allocPrint(allocator, "ID {s}", .{old_fo_id});
+        defer if (old_fo_name.len == 0) allocator.free(old_lbl);
+        if (restored_fo.len > 0 and !std.mem.eql(u8, restored_fo, old_fo_id)) {
+            const new_nm = findNodeNameById(state.nodes, restored_fo) orelse "";
+            const new_lbl = if (new_nm.len > 0) new_nm else try std.fmt.allocPrint(allocator, "ID {s}", .{restored_fo});
+            defer if (new_nm.len == 0) allocator.free(new_lbl);
+            const msg = try std.fmt.allocPrint(allocator, "原故障转移节点【{s}】已无法恢复，系统已改为【{s}】。请确认故障转移配置。", .{ old_lbl, new_lbl });
+            defer allocator.free(msg);
+            try appendRefNotice(allocator, &notices, "failover", "故障转移节点已调整", msg, old_fo_id, restored_fo, "fallback");
+        } else if (restored_fo.len == 0) {
+            const msg = try std.fmt.allocPrint(allocator, "原故障转移节点【{s}】已无法恢复，当前已清空故障转移目标，请重新选择。", .{old_lbl});
+            defer allocator.free(msg);
+            try appendRefNotice(allocator, &notices, "failover", "故障转移节点已失效", msg, old_fo_id, "", "missing");
+        }
+    }
+
+    // 4. Commit or clear reference notices in DBus
+    if (notices.items.len > 0) {
+        const ts_ms = nowMs();
+        const notice_json = try serializeNoticePayloadAlloc(allocator, notices.items, ts_ms);
+        defer allocator.free(notice_json);
+        const notice_b64 = try base64EncodeAlloc(allocator, notice_json);
+        defer allocator.free(notice_b64);
+        var ts_buf: [32]u8 = undefined;
+        const ts_str = try std.fmt.bufPrint(&ts_buf, "{d}", .{ts_ms});
+        try client.setValue(allocator, "fss_data_reference_notice", notice_b64);
+        try client.setValue(allocator, "fss_data_reference_notice_ts", ts_str);
+    } else {
+        try client.removeKey(allocator, "fss_data_reference_notice");
+        try client.removeKey(allocator, "fss_data_reference_notice_ts");
+    }
+    try client.removeKey(allocator, "fss_reference_notice");
+    try client.removeKey(allocator, "fss_reference_notice_ts");
+
+    // 5. Emit machine-readable shell output
+    const stdout = std.fs.File.stdout().deprecatedWriter();
+    for (unresolved_labels.items) |lbl| {
+        try stdout.print("unresolved_rule\t{s}\n", .{lbl});
+    }
+    try stdout.print("summary\t{d}\t{d}\t{d}\t{d}\t{d}\n", .{
+        changed_default,
+        changed_rules,
+        synced_identities,
+        unresolved,
+        notices.items.len,
+    });
+}
+
+test "export-sources account bucketing matches nodes2files rules" {
+    const a = std.testing.allocator;
+    const accs_json =
+        \\[{"id":"p1","hash":"abcd1111222233334444555566667777","domain":"sub1","legacy":"leg1"},
+        \\ {"id":"p2","hash":"ef001111222233334444555566667777","domain":"sub2","legacy":"leg2"}]
+    ;
+    const accs = try parseAccountsJsonAlloc(a, accs_json);
+    defer {
+        for (accs) |*acc| acc.deinit(a);
+        a.free(accs);
+    }
+    try std.testing.expectEqual(@as(usize, 2), accs.len);
+
+    var n_user = try parseNodeRecordFromRawJson(a, "{\"_id\":\"1\",\"name\":\"Manual\",\"type\":\"0\",\"_source\":\"manual\"}");
+    defer n_user.deinit(a);
+    const b_user = try resolveNodeAccountBucketAlloc(a, n_user, accs, "user");
+    defer a.free(b_user);
+    try std.testing.expectEqualStrings("user", b_user);
+
+    var n_prof = try parseNodeRecordFromRawJson(a, "{\"_id\":\"2\",\"name\":\"P1\",\"type\":\"0\",\"group\":\"Air1_sub1\",\"_source\":\"subscribe\",\"_profile_id\":\"p1\",\"_source_url_hash\":\"abcd\"}");
+    defer n_prof.deinit(a);
+    const b_prof = try resolveNodeAccountBucketAlloc(a, n_prof, accs, "sub1");
+    defer a.free(b_prof);
+    try std.testing.expectEqualStrings("acct-abcd1111222233334444555566667777", b_prof);
+
+    var n_url = try parseNodeRecordFromRawJson(a, "{\"_id\":\"3\",\"name\":\"LegacyHash\",\"type\":\"0\",\"group\":\"Air2_sub2\",\"_source\":\"subscribe\",\"_source_url_hash\":\"ef00\"}");
+    defer n_url.deinit(a);
+    const b_url = try resolveNodeAccountBucketAlloc(a, n_url, accs, "sub2");
+    defer a.free(b_url);
+    try std.testing.expectEqualStrings("acct-ef001111222233334444555566667777", b_url);
+
+    var n_inact = try parseNodeRecordFromRawJson(a, "{\"_id\":\"4\",\"name\":\"Old\",\"type\":\"0\",\"group\":\"Gone_gone\",\"_source\":\"subscribe\",\"_source_url_hash\":\"9999\"}");
+    defer n_inact.deinit(a);
+    const b_inact = try resolveNodeAccountBucketAlloc(a, n_inact, accs, "gone");
+    defer a.free(b_inact);
+    try std.testing.expectEqualStrings("inactive", b_inact);
+}
+
+test "sync-refs rewrites shunt rules and collects notices" {
+    const a = std.testing.allocator;
+    var n1 = try parseNodeRecordFromRawJson(a, "{\"_id\":\"20\",\"name\":\"HK-01\",\"type\":\"4\",\"_identity\":\"aaa_111\"}");
+    defer n1.deinit(a);
+    const nodes = [_]NodeRecord{n1};
+
+    var plan = ParsedPlanRefs{};
+    defer plan.deinit(a);
+    try plan.maps.append(a, .{
+        .old_id = try a.dupe(u8, "10"),
+        .old_identity = try a.dupe(u8, "old_111"),
+        .new_id = try a.dupe(u8, "20"),
+        .new_identity = try a.dupe(u8, "aaa_111"),
+    });
+
+    const rules_in =
+        \\[{"id":"r1","remark":"AI","target_node_id":"10","target_node_identity":"old_111","extra":true},
+        \\ {"id":"r2","preset":"cn","target_node_id":"DIRECT","target_node_identity":"stale_id"},
+        \\ {"id":"r3","remark":"Missing","target_node_id":"99","target_node_identity":"gone_999"}]
+    ;
+
+    var notices = std.ArrayList(RefNoticeItem){};
+    defer {
+        for (notices.items) |*item| item.deinit(a);
+        notices.deinit(a);
+    }
+    var unresolved_labels = std.ArrayList([]u8){};
+    defer {
+        for (unresolved_labels.items) |v| a.free(v);
+        unresolved_labels.deinit(a);
+    }
+    var changed_rules: usize = 0;
+    var synced_identities: usize = 0;
+    var unresolved: usize = 0;
+
+    const rewritten = (try rewriteShuntRulesJsonAlloc(
+        a,
+        rules_in,
+        &nodes,
+        &plan,
+        &notices,
+        &unresolved_labels,
+        &changed_rules,
+        &synced_identities,
+        &unresolved,
+    )).?;
+    defer a.free(rewritten);
+
+    try std.testing.expectEqual(@as(usize, 1), changed_rules);
+    try std.testing.expectEqual(@as(usize, 2), synced_identities);
+    try std.testing.expectEqual(@as(usize, 1), unresolved);
+    try std.testing.expectEqual(@as(usize, 1), notices.items.len);
+    try std.testing.expectEqualStrings("Missing", unresolved_labels.items[0]);
+    try std.testing.expect(std.mem.indexOf(u8, rewritten, "\"target_node_id\":\"20\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rewritten, "\"target_node_identity\":\"aaa_111\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rewritten, "\"extra\":true") != null);
+}
+
+test "importNodeDocument skips existing node IDs when next_id is stale" {
+    const a = std.testing.allocator;
+    const nodes = try a.alloc(NodeRecord, 2);
+    nodes[0] = try parseNodeRecordFromRawJson(a, "{\"_id\":\"563\",\"name\":\"Old563\",\"type\":\"0\",\"server\":\"10.0.0.1\",\"port\":\"8388\",\"method\":\"aes-256-gcm\",\"password\":\"pw1\"}");
+    nodes[1] = try parseNodeRecordFromRawJson(a, "{\"_id\":\"564\",\"name\":\"Old564\",\"type\":\"0\",\"server\":\"10.0.0.2\",\"port\":\"8388\",\"method\":\"aes-256-gcm\",\"password\":\"pw2\"}");
+    var state = SchemaState{
+        .nodes = nodes,
+        .current_id = try a.dupe(u8, ""),
+        .current_identity = try a.dupe(u8, ""),
+        .failover_id = try a.dupe(u8, ""),
+        .failover_identity = try a.dupe(u8, ""),
+        .next_id = 563,
+    };
+    defer state.deinit(a);
+
+    const query = QueryOptions{
+        .reuse_ids = false,
+        .source = "manual",
+    };
+    const res = try importNodeDocument(
+        a,
+        &state,
+        "{\"name\":\"NewNode\",\"type\":\"0\",\"server\":\"10.0.0.3\",\"port\":\"8389\",\"method\":\"aes-256-gcm\",\"password\":\"pw3\"}",
+        query,
+        "tail",
+        null,
+    );
+    try std.testing.expect(res == .added);
+    try std.testing.expectEqual(@as(usize, 3), state.nodes.len);
+    try std.testing.expectEqualStrings("563", state.nodes[0].id);
+    try std.testing.expectEqualStrings("Old563", state.nodes[0].name);
+    try std.testing.expectEqualStrings("564", state.nodes[1].id);
+    try std.testing.expectEqualStrings("565", state.nodes[2].id);
+    try std.testing.expectEqualStrings("NewNode", state.nodes[2].name);
 }
