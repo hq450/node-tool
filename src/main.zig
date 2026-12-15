@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.39";
+const app_version = "0.1.40";
 const webtest_cache_gen_rev = "20261212_ss_no_uot";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -95,6 +95,7 @@ const QueryOptions = struct {
     refs_output: ?[]const u8 = null,
     sync_refs: bool = false,
     check_fast_append: bool = false,
+    from_profiles: bool = false,
     normalized_output: ?[]const u8 = null,
     plan_output: ?[]const u8 = null,
     plan_format: ?[]const u8 = null,
@@ -973,6 +974,8 @@ fn parseArgs(args: []const []const u8) !Options {
             query.sync_refs = true;
         } else if (std.mem.eql(u8, arg, "--check-fast-append")) {
             query.check_fast_append = true;
+        } else if (std.mem.eql(u8, arg, "--from-profiles")) {
+            query.from_profiles = true;
         } else if (std.mem.eql(u8, arg, "--all-jsonl")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -1317,6 +1320,17 @@ fn runStat(allocator: std.mem.Allocator, nodes: []NodeRecord, query: QueryOption
 }
 
 fn runExportSources(allocator: std.mem.Allocator, nodes: []const NodeRecord, query: QueryOptions) !void {
+    if (query.from_profiles) {
+        const output_dir = query.output_dir orelse return error.InvalidArguments;
+        try ensureDirExistsCompat(output_dir);
+        const accounts = try loadAccountsFromProfilesAlloc(allocator, query.socket_path, output_dir);
+        defer {
+            for (accounts) |*acc| acc.deinit(allocator);
+            allocator.free(accounts);
+        }
+        try runExportSourcesWithAccountList(allocator, nodes, query, accounts);
+        return;
+    }
     if (query.accounts_path) |accounts_path| {
         try runExportSourcesWithAccounts(allocator, nodes, query, accounts_path);
         return;
@@ -9839,18 +9853,219 @@ fn resolveNodeAccountBucketAlloc(
     return error.AmbiguousLegacyAccount;
 }
 
+fn md5HexLower(input: []const u8) [32]u8 {
+    var hasher = std.crypto.hash.Md5.init(.{});
+    hasher.update(input);
+    var digest: [16]u8 = undefined;
+    hasher.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn replacePercent20Alloc(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (i + 3 <= raw.len and std.mem.eql(u8, raw[i .. i + 3], "%20")) {
+            try out.append(allocator, ' ');
+            i += 3;
+        } else {
+            try out.append(allocator, raw[i]);
+            i += 1;
+        }
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+fn extractDomainFromUrl(url: []const u8) []const u8 {
+    var s = url;
+    if (std.mem.indexOf(u8, s, "//")) |idx| {
+        s = s[idx + 2 ..];
+    }
+    if (std.mem.indexOfScalar(u8, s, '/')) |idx| {
+        s = s[0..idx];
+    }
+    if (std.mem.indexOfScalar(u8, s, ':')) |idx| {
+        s = s[0..idx];
+    }
+    return s;
+}
+
+fn loadAccountsFromProfilesAlloc(
+    allocator: std.mem.Allocator,
+    socket_path: []const u8,
+    output_dir: []const u8,
+) ![]AccountEntry {
+    var client = try SkipdClient.connect(socket_path);
+    defer client.deinit();
+
+    var list = std.ArrayList(AccountEntry){};
+    errdefer {
+        for (list.items) |*a| a.deinit(allocator);
+        list.deinit(allocator);
+    }
+
+    const RawRow = struct { id: []u8, url: []u8 };
+    var raw_rows = std.ArrayList(RawRow){};
+    defer {
+        for (raw_rows.items) |r| {
+            allocator.free(r.id);
+            allocator.free(r.url);
+        }
+        raw_rows.deinit(allocator);
+    }
+
+    const ids_val = try dupOrEmpty(allocator, try client.getAlloc(allocator, "ss_subprof_ids"));
+    defer allocator.free(ids_val);
+    if (ids_val.len > 0) {
+        var it = std.mem.splitScalar(u8, ids_val, ',');
+        while (it.next()) |raw_id| {
+            const pid = std.mem.trim(u8, raw_id, " \t\r\n");
+            if (pid.len == 0) continue;
+            const key = try std.fmt.allocPrint(allocator, "ss_subprof_{s}", .{pid});
+            defer allocator.free(key);
+            const val_opt = try client.getAlloc(allocator, key);
+            if (val_opt == null) continue;
+            defer allocator.free(val_opt.?);
+            const decoded = try base64DecodeOrDupAlloc(allocator, val_opt.?);
+            defer allocator.free(decoded);
+            var parsed = std.json.parseFromSlice(std.json.Value, allocator, decoded, .{}) catch continue;
+            defer parsed.deinit();
+            if (parsed.value != .object) continue;
+            const obj = parsed.value.object;
+            if (obj.get("enabled")) |en| {
+                if (en == .bool and !en.bool) continue;
+            }
+            const url_str = jsonObjStrField(obj, "url");
+            if (url_str.len == 0) continue;
+            const id_str = blk: {
+                const s = jsonObjStrField(obj, "id");
+                break :blk if (s.len > 0) s else pid;
+            };
+            try raw_rows.append(allocator, .{
+                .id = try allocator.dupe(u8, id_str),
+                .url = try allocator.dupe(u8, url_str),
+            });
+        }
+    } else {
+        const links_b64 = try dupOrEmpty(allocator, try client.getAlloc(allocator, "ss_online_links"));
+        defer allocator.free(links_b64);
+        if (links_b64.len > 0) {
+            const links_raw = try base64DecodeOrDupAlloc(allocator, links_b64);
+            defer allocator.free(links_raw);
+            var lit = std.mem.tokenizeAny(u8, links_raw, "\r\n");
+            while (lit.next()) |line_raw| {
+                const line = std.mem.trim(u8, line_raw, " \t");
+                if (line.len == 0 or line[0] == '#') continue;
+                if (!std.mem.startsWith(u8, line, "http://") and !std.mem.startsWith(u8, line, "https://")) continue;
+                try raw_rows.append(allocator, .{
+                    .id = try allocator.dupe(u8, ""),
+                    .url = try allocator.dupe(u8, line),
+                });
+            }
+        }
+    }
+
+    var tsv_buf = std.ArrayList(u8){};
+    defer tsv_buf.deinit(allocator);
+    const tsv_w = tsv_buf.writer(allocator);
+
+    var seen_id_hash = std.StringHashMap(void).init(allocator);
+    defer {
+        var it = seen_id_hash.keyIterator();
+        while (it.next()) |k| allocator.free(k.*);
+        seen_id_hash.deinit();
+    }
+    var seen_full_hash = std.StringHashMap(void).init(allocator);
+    defer {
+        var it = seen_full_hash.keyIterator();
+        while (it.next()) |k| allocator.free(k.*);
+        seen_full_hash.deinit();
+    }
+    var prefix_counts = std.StringHashMap(usize).init(allocator);
+    defer {
+        var it = prefix_counts.keyIterator();
+        while (it.next()) |k| allocator.free(k.*);
+        prefix_counts.deinit();
+    }
+
+    for (raw_rows.items) |row| {
+        const url_nl = try std.fmt.allocPrint(allocator, "{s}\n", .{row.url});
+        defer allocator.free(url_nl);
+        const full_hash = md5HexLower(url_nl);
+
+        const url_clean = try replacePercent20Alloc(allocator, row.url);
+        defer allocator.free(url_clean);
+        const legacy_hash = md5HexLower(url_clean);
+        const legacy_tag = legacy_hash[0..4];
+
+        const domain_name = extractDomainFromUrl(url_clean);
+        var domain_tag_owned: []u8 = undefined;
+        if (domain_name.len > 0) {
+            const d_md5 = md5HexLower(domain_name);
+            const raw_tag = d_md5[0..4];
+            const alias_key = try std.fmt.allocPrint(allocator, "ss_online_hash_{s}", .{raw_tag});
+            defer allocator.free(alias_key);
+            const alias_val = try dupOrEmpty(allocator, try client.getAlloc(allocator, alias_key));
+            defer allocator.free(alias_val);
+            domain_tag_owned = try allocator.dupe(u8, if (alias_val.len > 0) alias_val else raw_tag);
+        } else {
+            domain_tag_owned = try allocator.dupe(u8, "");
+        }
+        defer allocator.free(domain_tag_owned);
+
+        try tsv_w.print("{s}\t{s}\t{s}\t{s}\n", .{ row.id, full_hash, domain_tag_owned, legacy_tag });
+
+        if (!seen_full_hash.contains(&full_hash)) {
+            try seen_full_hash.put(try allocator.dupe(u8, &full_hash), {});
+            const p4 = full_hash[0..4];
+            if (prefix_counts.getPtr(p4)) |ptr| {
+                ptr.* += 1;
+            } else {
+                try prefix_counts.put(try allocator.dupe(u8, p4), 1);
+            }
+        }
+
+        const dedup_key = try std.fmt.allocPrint(allocator, "{s}\x1f{s}", .{ row.id, full_hash });
+        if (!seen_id_hash.contains(dedup_key)) {
+            try seen_id_hash.put(dedup_key, {});
+            try list.append(allocator, .{
+                .id = try allocator.dupe(u8, row.id),
+                .hash = try allocator.dupe(u8, &full_hash),
+                .domain = try allocator.dupe(u8, domain_tag_owned),
+                .legacy = try allocator.dupe(u8, legacy_tag),
+            });
+        } else {
+            allocator.free(dedup_key);
+        }
+    }
+
+    const hashes_path = try std.fmt.allocPrint(allocator, "{s}/account_hashes.tsv", .{output_dir});
+    defer allocator.free(hashes_path);
+    try writeBytesToPath(hashes_path, tsv_buf.items);
+
+    var shared_buf = std.ArrayList(u8){};
+    defer shared_buf.deinit(allocator);
+    var pit = prefix_counts.iterator();
+    while (pit.next()) |e| {
+        if (e.value_ptr.* > 1) {
+            try shared_buf.appendSlice(allocator, e.key_ptr.*);
+            try shared_buf.append(allocator, '\n');
+        }
+    }
+    const shared_path = try std.fmt.allocPrint(allocator, "{s}/shared_url_prefixes", .{output_dir});
+    defer allocator.free(shared_path);
+    try writeBytesToPath(shared_path, shared_buf.items);
+
+    return try list.toOwnedSlice(allocator);
+}
+
 fn runExportSourcesWithAccounts(
     allocator: std.mem.Allocator,
     nodes: []const NodeRecord,
     query: QueryOptions,
     accounts_path: []const u8,
 ) !void {
-    const output_dir = query.output_dir orelse return error.InvalidArguments;
-    const meta_path = query.meta_path orelse return error.InvalidArguments;
-    const format = try resolveExportSourcesFormat(query.format);
-
-    try ensureDirExistsCompat(output_dir);
-
     const accounts_raw = try readFileAllocCompat(allocator, accounts_path, 4 * 1024 * 1024);
     defer allocator.free(accounts_raw);
     const accounts = try parseAccountsJsonAlloc(allocator, accounts_raw);
@@ -9858,6 +10073,20 @@ fn runExportSourcesWithAccounts(
         for (accounts) |*acc| acc.deinit(allocator);
         allocator.free(accounts);
     }
+    try runExportSourcesWithAccountList(allocator, nodes, query, accounts);
+}
+
+fn runExportSourcesWithAccountList(
+    allocator: std.mem.Allocator,
+    nodes: []const NodeRecord,
+    query: QueryOptions,
+    accounts: []const AccountEntry,
+) !void {
+    const output_dir = query.output_dir orelse return error.InvalidArguments;
+    const meta_path = query.meta_path orelse return error.InvalidArguments;
+    const format = try resolveExportSourcesFormat(query.format);
+
+    try ensureDirExistsCompat(output_dir);
 
     var buckets = std.ArrayList(SourceExportBucket){};
     defer {
@@ -11162,4 +11391,15 @@ test "Plan A: validateJsonlCounts validates JSON objects and counts numeric IDs"
     try std.testing.expectEqual(@as(usize, 1), c.numeric_ids);
     try std.testing.expectError(error.InvalidJsonDocument, validateJsonlCounts(a, "[1,2,3]\n"));
     try std.testing.expectError(error.EmptyJsonl, validateJsonlCounts(a, "   \n"));
+}
+
+test "P2-3: extractDomainFromUrl and md5HexLower match shell helpers" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqualStrings("sub.example.com", extractDomainFromUrl("https://sub.example.com:8443/api/v1?token=1"));
+    try std.testing.expectEqualStrings("23.106.155.137", extractDomainFromUrl("http://23.106.155.137:18769/sub/b64"));
+    const clean = try replacePercent20Alloc(a, "https://a.com/x%20y");
+    defer a.free(clean);
+    try std.testing.expectEqualStrings("https://a.com/x y", clean);
+    const h = md5HexLower("abc");
+    try std.testing.expectEqualStrings("900150983cd24fb0d6963f7d28e17f72", &h);
 }
