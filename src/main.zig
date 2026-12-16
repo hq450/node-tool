@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.42";
+const app_version = "0.1.43";
 const webtest_cache_gen_rev = "20261212_ss_no_uot";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -2272,7 +2272,9 @@ fn normalizeLegacyDefaultField(allocator: std.mem.Allocator, obj: *std.json.Obje
 
 fn normalizeNodeDefaultFields(allocator: std.mem.Allocator, obj: *std.json.ObjectMap) !void {
     const node_type = try jsonGetStringAlloc(allocator, obj, "type");
-    try normalizeLegacyDefaultField(allocator, obj, "mode", "2");
+    const ss_obfs = try jsonGetStringAlloc(allocator, obj, "ss_obfs");
+    const default_mode: []const u8 = if (std.mem.eql(u8, node_type, "6") or (std.mem.eql(u8, node_type, "0") and std.mem.eql(u8, ss_obfs, "tls"))) "2" else "7";
+    try normalizeLegacyDefaultField(allocator, obj, "mode", default_mode);
     if (std.mem.eql(u8, node_type, "0")) {
         try normalizeLegacyDefaultField(allocator, obj, "ss_obfs", "0");
     } else if (std.mem.eql(u8, node_type, "1")) {
@@ -9166,7 +9168,7 @@ test "legacy migration fills empty enum defaults" {
     defer parsed.deinit();
     const obj = parsed.value.object;
     try std.testing.expect(std.mem.eql(u8, obj.get("ss_obfs").?.string, "0"));
-    try std.testing.expect(std.mem.eql(u8, obj.get("mode").?.string, "2"));
+    try std.testing.expect(std.mem.eql(u8, obj.get("mode").?.string, "7"));
 }
 
 test "parse skipd list body" {
