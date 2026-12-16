@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.41";
+const app_version = "0.1.42";
 const webtest_cache_gen_rev = "20261212_ss_no_uot";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -286,6 +286,7 @@ const NodeJson = struct {
     v2ray_headtype_kcp: ?std.json.Value = null,
     xray_headtype_kcp: ?std.json.Value = null,
     xray_flow: ?std.json.Value = null,
+    xray_xhttp_extra: ?std.json.Value = null,
     xray_network_security: ?std.json.Value = null,
     _id: ?[]const u8 = null,
     _schema: ?u64 = null,
@@ -8413,6 +8414,27 @@ fn collectXrayJsonDomains(arena: std.mem.Allocator, field: std.json.Value, out: 
     for (xd_eps.items) |ep| {
         try appendUniqueDomain(arena, out, ep.server);
     }
+    if (ob.get("streamSettings")) |ss_val| {
+        if (ss_val == .object) {
+            if (ss_val.object.get("xhttpSettings")) |xh_val| {
+                if (xh_val == .object) {
+                    if (xh_val.object.get("extra")) |ex_val| {
+                        if (ex_val == .object) {
+                            try collectXhttpExtraObjectDomains(arena, ex_val.object, out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collectXhttpExtraObjectDomains(arena: std.mem.Allocator, extra_obj: std.json.ObjectMap, out: *std.ArrayList([]const u8)) !void {
+    if (extra_obj.get("downloadSettings")) |dl_val| {
+        if (dl_val == .object) {
+            try appendUniqueDomain(arena, out, jsonScalarToText(arena, dl_val.object.get("address")));
+        }
+    }
 }
 
 fn collectNodeDirectDomains(arena: std.mem.Allocator, node: NodeRecord, out: *std.ArrayList([]const u8)) !void {
@@ -8432,6 +8454,12 @@ fn collectNodeDirectDomains(arena: std.mem.Allocator, node: NodeRecord, out: *st
     } else if (is_xray and jsonFlagEnabled(parsed.xray_use_json)) {
         if (parsed.xray_json) |field| {
             try collectXrayJsonDomains(arena, field, out);
+        }
+    } else if (is_xray) {
+        if (parsed.xray_xhttp_extra) |extra_field| {
+            if (decodeEmbeddedJsonObject(arena, extra_field)) |extra_obj| {
+                try collectXhttpExtraObjectDomains(arena, extra_obj, out);
+            }
         }
     }
 }
@@ -11501,4 +11529,21 @@ test "P2-3: extractDomainFromUrl and md5HexLower match shell helpers" {
     try std.testing.expectEqualStrings("https://a.com/x y", clean);
     const h = md5HexLower("abc");
     try std.testing.expectEqualStrings("900150983cd24fb0d6963f7d28e17f72", &h);
+}
+
+test "collectNodeDirectDomains extracts xray_xhttp_extra downloadSettings.address (#33976)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var node = std.mem.zeroes(NodeRecord);
+    node.id = try arena.dupe(u8, "1");
+    node.type_id = try arena.dupe(u8, "4");
+    node.server = try arena.dupe(u8, "up.example");
+    node.raw_json = try arena.dupe(u8, "{\"type\":\"4\",\"server\":\"up.example\",\"xray_network\":\"xhttp\",\"xray_xhttp_extra\":\"{\\\"downloadSettings\\\":{\\\"address\\\":\\\"dl.special.example\\\",\\\"port\\\":8443}}\"}");
+    var out = std.ArrayList([]const u8){};
+    try collectNodeDirectDomains(arena, node, &out);
+    try std.testing.expectEqual(@as(usize, 2), out.items.len);
+    try std.testing.expectEqualStrings("up.example", out.items[0]);
+    try std.testing.expectEqualStrings("dl.special.example", out.items[1]);
 }
