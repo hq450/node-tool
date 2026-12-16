@@ -1,7 +1,7 @@
 const std = @import("std");
 
-const app_version = "0.1.44";
-const webtest_cache_gen_rev = "20261212_ss_no_uot";
+const app_version = "0.1.45";
+const webtest_cache_gen_rev = "20261216_no_global_tfo";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
 const skipd_header_prefix = 16;
@@ -434,13 +434,11 @@ const WebtestGroupBucket = struct {
 
 const WebtestRuntimeConfig = struct {
     linux_ver: []u8,
-    tfo: []u8,
     resolv_mode: []u8,
     resolver: []u8,
 
     fn deinit(self: *WebtestRuntimeConfig, allocator: std.mem.Allocator) void {
         allocator.free(self.linux_ver);
-        allocator.free(self.tfo);
         allocator.free(self.resolv_mode);
         allocator.free(self.resolver);
     }
@@ -1973,7 +1971,6 @@ fn runBuildConfig(allocator: std.mem.Allocator, query: QueryOptions) !void {
         all_nodes_slice = owned_nodes.items;
         runtime_cfg = .{
             .linux_ver = try linuxVerStringAlloc(allocator),
-            .tfo = try allocator.dupe(u8, "0"),
             .resolv_mode = try allocator.dupe(u8, "2"),
             .resolver = try allocator.dupe(u8, ""),
         };
@@ -5450,8 +5447,6 @@ fn webtestGlobalMetaMatches(allocator: std.mem.Allocator, socket_path: []const u
     defer allocator.free(gen_rev);
     const linux_ver = try readMetaValueAlloc(allocator, path, "linux_ver");
     defer allocator.free(linux_ver);
-    const cache_tfo = try readMetaValueAlloc(allocator, path, "ss_basic_tfo");
-    defer allocator.free(cache_tfo);
     const cache_resolv_mode = try readMetaValueAlloc(allocator, path, "server_resolv_mode");
     defer allocator.free(cache_resolv_mode);
     const cache_resolver = try readMetaValueAlloc(allocator, path, "server_resolver");
@@ -5465,8 +5460,6 @@ fn webtestGlobalMetaMatches(allocator: std.mem.Allocator, socket_path: []const u
 
     var client = try SkipdClient.connect(socket_path);
     defer client.deinit();
-    const tfo = try dupOrEmpty(allocator, try client.getAlloc(allocator, "ss_basic_tfo"));
-    defer allocator.free(tfo);
     const server_resolver = try dupOrEmpty(allocator, try client.getAlloc(allocator, "ss_basic_server_resolv"));
     defer allocator.free(server_resolver);
     const resolv_mode_raw = try dupOrEmpty(allocator, try client.getAlloc(allocator, "ss_basic_server_resolv_mode"));
@@ -5481,7 +5474,6 @@ fn webtestGlobalMetaMatches(allocator: std.mem.Allocator, socket_path: []const u
     const current_linux_ver = try linuxVerStringAlloc(allocator);
     defer allocator.free(current_linux_ver);
     const expected_resolv_mode = if (std.mem.eql(u8, resolv_mode_raw, "2")) "2" else "1";
-    const expected_tfo = if (tfo.len > 0) tfo else "0";
     const expected_resolver = if (server_resolver.len > 0) server_resolver else "-1";
     const expected_node_config_ts = if (node_config_ts.len > 0) node_config_ts else "0";
     const expected_count = try std.fmt.allocPrint(allocator, "{d}", .{ids.len});
@@ -5490,7 +5482,6 @@ fn webtestGlobalMetaMatches(allocator: std.mem.Allocator, socket_path: []const u
     return std.mem.eql(u8, cache_rev, "1") and
         std.mem.eql(u8, gen_rev, webtest_cache_gen_rev) and
         std.mem.eql(u8, linux_ver, current_linux_ver) and
-        std.mem.eql(u8, cache_tfo, expected_tfo) and
         std.mem.eql(u8, cache_resolv_mode, expected_resolv_mode) and
         std.mem.eql(u8, cache_resolver, expected_resolver) and
         std.mem.eql(u8, cache_node_config_ts, expected_node_config_ts) and
@@ -5660,7 +5651,6 @@ fn buildWebtestNodeArtifactsWithShell(allocator: std.mem.Allocator, ids_file: []
 fn loadWebtestRuntimeConfig(allocator: std.mem.Allocator, socket_path: []const u8) !WebtestRuntimeConfig {
     var client = try SkipdClient.connect(socket_path);
     defer client.deinit();
-    const tfo = try dupOrEmpty(allocator, try client.getAlloc(allocator, "ss_basic_tfo"));
     const server_resolver = try dupOrEmpty(allocator, try client.getAlloc(allocator, "ss_basic_server_resolv"));
     defer if (server_resolver.len == 0) allocator.free(server_resolver);
     const resolv_mode_raw = try dupOrEmpty(allocator, try client.getAlloc(allocator, "ss_basic_server_resolv_mode"));
@@ -5668,7 +5658,6 @@ fn loadWebtestRuntimeConfig(allocator: std.mem.Allocator, socket_path: []const u
     const linux_ver = try linuxVerStringAlloc(allocator);
     return .{
         .linux_ver = linux_ver,
-        .tfo = tfo,
         .resolv_mode = if (std.mem.eql(u8, resolv_mode_raw, "2")) try allocator.dupe(u8, "2") else try allocator.dupe(u8, "1"),
         .resolver = if (server_resolver.len > 0) server_resolver else try allocator.dupe(u8, "-1"),
     };
@@ -5867,7 +5856,6 @@ fn buildWebtestSsNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir
     const stop_path = try std.fmt.allocPrint(allocator, "{s}/{s}_stop.sh", .{ node_dir, node.id });
     defer allocator.free(stop_path);
 
-    const tcp_fast_open = !std.mem.eql(u8, runtime_cfg.linux_ver, "26") and std.mem.eql(u8, runtime_cfg.tfo, "1");
     const obfs_is_http = obfs_mode != null and std.mem.eql(u8, obfs_mode.?, "http");
     const obfs_is_tls = obfs_mode != null and std.mem.eql(u8, obfs_mode.?, "tls");
     const target_addr = if (obfs_is_tls) "127.0.0.1" else node.server;
@@ -5901,11 +5889,6 @@ fn buildWebtestSsNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir
         "  }},\n" ++
         "  \"streamSettings\": {{\n" ++
         "    \"network\": \"{s}\"{s}" ++
-        "  }},\n" ++
-        "  \"sockopt\": {{\n" ++
-        "    \"tcpFastOpen\": {s},\n" ++
-        "    \"tcpMptcp\": false,\n" ++
-        "    \"tcpcongestion\": \"bbr\"\n" ++
         "  }}\n" ++
         "}}\n", .{
         node.id,
@@ -5915,7 +5898,6 @@ fn buildWebtestSsNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir
         method.?,
         network,
         tcp_settings_line,
-        if (tcp_fast_open) "true" else "false",
     });
     defer allocator.free(out_json);
     try writeFileAtomic(out_path, out_json);
@@ -5944,7 +5926,7 @@ fn buildWebtestSsNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir
 
         const start_script = try std.fmt.allocPrint(allocator, "#!/bin/sh\n" ++
             "_wt_root=${{WT_RUNTIME_ROOT:-$(cd \"$(dirname \"$0\")/..\" && pwd)}}\n" ++
-            "\"${{_wt_root}}/wt-obfs\" -s {s} -p {s} -l {d} --obfs {s}{s}{s} >/dev/null 2>&1 &\n" ++
+            "\"${{_wt_root}}/wt-obfs\" -s {s} -p {s} -l {d} --obfs {s}{s} >/dev/null 2>&1 &\n" ++
             "_i=20\n" ++
             "while [ ${{_i}} -gt 0 ]; do\n" ++
             "    netstat -nl 2>/dev/null | awk '{{print $4}}' | grep -E \"[:\\\\.]{d}$\" >/dev/null 2>&1 && break\n" ++
@@ -5956,7 +5938,6 @@ fn buildWebtestSsNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir
             obfs_start_port.?,
             obfs_quoted,
             obfs_host_segment,
-            if (tcp_fast_open) " --fast-open" else "",
             obfs_start_port.?,
         });
         defer allocator.free(start_script);
@@ -5981,7 +5962,6 @@ fn buildWebtestSsNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir
     const meta = try std.fmt.allocPrint(allocator, "node_type=0\n" ++
         "node_rev={d}\n" ++
         "linux_ver={s}\n" ++
-        "ss_basic_tfo={s}\n" ++
         "server_resolv_mode={s}\n" ++
         "server_resolver={s}\n" ++
         "builder=native\n" ++
@@ -5992,7 +5972,6 @@ fn buildWebtestSsNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir
         "built_at={d}\n", .{
         node.rev,
         runtime_cfg.linux_ver,
-        runtime_cfg.tfo,
         runtime_cfg.resolv_mode,
         runtime_cfg.resolver,
         if (obfs_is_tls) "1" else "0",
@@ -6027,8 +6006,8 @@ fn buildWebtestVmessNative(allocator: std.mem.Allocator, node: NodeRecord, node_
 
         const meta = try std.fmt.allocPrint(
             allocator,
-            "node_type=3\nnode_rev={d}\nlinux_ver={s}\nss_basic_tfo={s}\nserver_resolv_mode={s}\nserver_resolver={s}\nbuilder=native\nbuilder_reason=native\nhas_start=0\nhas_stop=0\nstart_port=\nbuilt_at={d}\n",
-            .{ node.rev, runtime_cfg.linux_ver, runtime_cfg.tfo, runtime_cfg.resolv_mode, runtime_cfg.resolver, std.time.timestamp() },
+            "node_type=3\nnode_rev={d}\nlinux_ver={s}\nserver_resolv_mode={s}\nserver_resolver={s}\nbuilder=native\nbuilder_reason=native\nhas_start=0\nhas_stop=0\nstart_port=\nbuilt_at={d}\n",
+            .{ node.rev, runtime_cfg.linux_ver, runtime_cfg.resolv_mode, runtime_cfg.resolver, std.time.timestamp() },
         );
         defer allocator.free(meta);
         try writeFileAtomic(meta_path, meta);
@@ -6087,7 +6066,6 @@ fn buildWebtestVmessNative(allocator: std.mem.Allocator, node: NodeRecord, node_
     defer allocator.free(out_path);
     const meta_path = try std.fmt.allocPrint(allocator, "{s}/{s}.meta", .{ meta_dir, node.id });
     defer allocator.free(meta_path);
-    const tcp_fast_open = !std.mem.eql(u8, runtime_cfg.linux_ver, "26") and std.mem.eql(u8, runtime_cfg.tfo, "1");
 
     const effective_sni = if (security_sni != null and security_sni.?.len > 0)
         security_sni.?
@@ -6205,7 +6183,7 @@ fn buildWebtestVmessNative(allocator: std.mem.Allocator, node: NodeRecord, node_
             "  \"tag\": \"proxy{s}\",\n" ++
             "  \"protocol\": \"vmess\",\n" ++
             "  \"settings\": {{\"vnext\": [{{\"address\": \"{s}\", \"port\": {s}, \"users\": [{{\"id\": \"{s}\", \"alterId\": {s}, \"security\": \"{s}\"}}]}}]}},\n" ++
-            "  \"streamSettings\": {{\"network\": \"{s}\", \"security\": \"{s}\", \"tlsSettings\": {s}, \"rawSettings\": {s}, \"kcpSettings\": {s}, \"wsSettings\": {s}, \"httpSettings\": {s}, \"quicSettings\": {s}, \"grpcSettings\": {s}, \"sockopt\": {{\"tcpFastOpen\": {s}}}}},\n" ++
+            "  \"streamSettings\": {{\"network\": \"{s}\", \"security\": \"{s}\", \"tlsSettings\": {s}, \"rawSettings\": {s}, \"kcpSettings\": {s}, \"wsSettings\": {s}, \"httpSettings\": {s}, \"quicSettings\": {s}, \"grpcSettings\": {s}}},\n" ++
             "  \"mux\": {{\"enabled\": {s}, \"concurrency\": {s}}}\n" ++
             "}}\n",
         .{
@@ -6224,7 +6202,6 @@ fn buildWebtestVmessNative(allocator: std.mem.Allocator, node: NodeRecord, node_
             http_json,
             quic_json,
             grpc_json,
-            if (tcp_fast_open) "true" else "false",
             if (mux_enabled) "true" else "false",
             mux_value,
         },
@@ -6234,8 +6211,8 @@ fn buildWebtestVmessNative(allocator: std.mem.Allocator, node: NodeRecord, node_
 
     const meta = try std.fmt.allocPrint(
         allocator,
-        "node_type=3\nnode_rev={d}\nlinux_ver={s}\nss_basic_tfo={s}\nserver_resolv_mode={s}\nserver_resolver={s}\nbuilder=native\nbuilder_reason=native\nhas_start=0\nhas_stop=0\nstart_port=\nbuilt_at={d}\n",
-        .{ node.rev, runtime_cfg.linux_ver, runtime_cfg.tfo, runtime_cfg.resolv_mode, runtime_cfg.resolver, std.time.timestamp() },
+        "node_type=3\nnode_rev={d}\nlinux_ver={s}\nserver_resolv_mode={s}\nserver_resolver={s}\nbuilder=native\nbuilder_reason=native\nhas_start=0\nhas_stop=0\nstart_port=\nbuilt_at={d}\n",
+        .{ node.rev, runtime_cfg.linux_ver, runtime_cfg.resolv_mode, runtime_cfg.resolver, std.time.timestamp() },
     );
     defer allocator.free(meta);
     try writeFileAtomic(meta_path, meta);
@@ -6264,8 +6241,8 @@ fn buildWebtestXrayNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
 
         const meta = try std.fmt.allocPrint(
             allocator,
-            "node_type=4\nnode_rev={d}\nlinux_ver={s}\nss_basic_tfo={s}\nserver_resolv_mode={s}\nserver_resolver={s}\nbuilder=native\nbuilder_reason=native\nhas_start=0\nhas_stop=0\nstart_port=\nbuilt_at={d}\n",
-            .{ node.rev, runtime_cfg.linux_ver, runtime_cfg.tfo, runtime_cfg.resolv_mode, runtime_cfg.resolver, std.time.timestamp() },
+            "node_type=4\nnode_rev={d}\nlinux_ver={s}\nserver_resolv_mode={s}\nserver_resolver={s}\nbuilder=native\nbuilder_reason=native\nhas_start=0\nhas_stop=0\nstart_port=\nbuilt_at={d}\n",
+            .{ node.rev, runtime_cfg.linux_ver, runtime_cfg.resolv_mode, runtime_cfg.resolver, std.time.timestamp() },
         );
         defer allocator.free(meta);
         try writeFileAtomic(meta_path, meta);
@@ -6334,7 +6311,6 @@ fn buildWebtestXrayNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
     defer allocator.free(out_path);
     const meta_path = try std.fmt.allocPrint(allocator, "{s}/{s}.meta", .{ meta_dir, node.id });
     defer allocator.free(meta_path);
-    const tcp_fast_open = !std.mem.eql(u8, runtime_cfg.linux_ver, "26") and std.mem.eql(u8, runtime_cfg.tfo, "1");
 
     const effective_sni = if (security_sni != null and security_sni.?.len > 0)
         security_sni.?
@@ -6472,7 +6448,7 @@ fn buildWebtestXrayNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
             "  \"tag\": \"proxy{s}\",\n" ++
             "  \"protocol\": \"{s}\",\n" ++
             "  \"settings\": {{\"vnext\": [{{\"address\": \"{s}\", \"port\": {s}, \"users\": [{s}]}}]}},\n" ++
-            "  \"streamSettings\": {{\"network\": \"{s}\", \"security\": \"{s}\", \"tlsSettings\": {s}, \"xtlsSettings\": null, \"realitySettings\": {s}, \"rawSettings\": {s}, \"kcpSettings\": null, \"wsSettings\": {s}, \"httpSettings\": null, \"quicSettings\": null, \"grpcSettings\": {s}, \"httpupgradeSettings\": {s}, \"xhttpSettings\": {s}, \"sockopt\": {{\"tcpFastOpen\": {s}}}}},\n" ++
+            "  \"streamSettings\": {{\"network\": \"{s}\", \"security\": \"{s}\", \"tlsSettings\": {s}, \"xtlsSettings\": null, \"realitySettings\": {s}, \"rawSettings\": {s}, \"kcpSettings\": null, \"wsSettings\": {s}, \"httpSettings\": null, \"quicSettings\": null, \"grpcSettings\": {s}, \"httpupgradeSettings\": {s}, \"xhttpSettings\": {s}}},\n" ++
             "  \"mux\": {{\"enabled\": false}}\n" ++
             "}}\n",
         .{
@@ -6490,7 +6466,6 @@ fn buildWebtestXrayNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
             grpc_json,
             httpupgrade_json,
             xhttp_json,
-            if (tcp_fast_open) "true" else "false",
         },
     );
     defer allocator.free(out_json);
@@ -6516,8 +6491,8 @@ fn buildWebtestXrayNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
 
     const meta = try std.fmt.allocPrint(
         allocator,
-        "node_type=4\nnode_rev={d}\nlinux_ver={s}\nss_basic_tfo={s}\nserver_resolv_mode={s}\nserver_resolver={s}\nbuilder=native\nbuilder_reason=native\nhas_start=0\nhas_stop=0\nstart_port=\nbuilt_at={d}\n",
-        .{ node.rev, runtime_cfg.linux_ver, runtime_cfg.tfo, runtime_cfg.resolv_mode, runtime_cfg.resolver, std.time.timestamp() },
+        "node_type=4\nnode_rev={d}\nlinux_ver={s}\nserver_resolv_mode={s}\nserver_resolver={s}\nbuilder=native\nbuilder_reason=native\nhas_start=0\nhas_stop=0\nstart_port=\nbuilt_at={d}\n",
+        .{ node.rev, runtime_cfg.linux_ver, runtime_cfg.resolv_mode, runtime_cfg.resolver, std.time.timestamp() },
     );
     defer allocator.free(meta);
     try writeFileAtomic(meta_path, meta);
@@ -6604,8 +6579,8 @@ fn buildWebtestTrojanNative(allocator: std.mem.Allocator, node: NodeRecord, node
 
     const meta = try std.fmt.allocPrint(
         allocator,
-        "node_type=5\nnode_rev={d}\nlinux_ver={s}\nss_basic_tfo={s}\nserver_resolv_mode={s}\nserver_resolver={s}\nbuilder=native\nbuilder_reason=native\nhas_start=0\nhas_stop=0\nstart_port=\nbuilt_at={d}\n",
-        .{ node.rev, runtime_cfg.linux_ver, runtime_cfg.tfo, runtime_cfg.resolv_mode, runtime_cfg.resolver, std.time.timestamp() },
+        "node_type=5\nnode_rev={d}\nlinux_ver={s}\nserver_resolv_mode={s}\nserver_resolver={s}\nbuilder=native\nbuilder_reason=native\nhas_start=0\nhas_stop=0\nstart_port=\nbuilt_at={d}\n",
+        .{ node.rev, runtime_cfg.linux_ver, runtime_cfg.resolv_mode, runtime_cfg.resolver, std.time.timestamp() },
     );
     defer allocator.free(meta);
     try writeFileAtomic(meta_path, meta);
@@ -6729,8 +6704,8 @@ fn buildWebtestHy2Native(allocator: std.mem.Allocator, node: NodeRecord, node_di
 
     const meta = try std.fmt.allocPrint(
         allocator,
-        "node_type=8\nnode_rev={d}\nlinux_ver={s}\nss_basic_tfo={s}\nserver_resolv_mode={s}\nserver_resolver={s}\nbuilder=native\nbuilder_reason=native\nhas_start=0\nhas_stop=0\nstart_port=\nbuilt_at={d}\n",
-        .{ node.rev, runtime_cfg.linux_ver, runtime_cfg.tfo, runtime_cfg.resolv_mode, runtime_cfg.resolver, std.time.timestamp() },
+        "node_type=8\nnode_rev={d}\nlinux_ver={s}\nserver_resolv_mode={s}\nserver_resolver={s}\nbuilder=native\nbuilder_reason=native\nhas_start=0\nhas_stop=0\nstart_port=\nbuilt_at={d}\n",
+        .{ node.rev, runtime_cfg.linux_ver, runtime_cfg.resolv_mode, runtime_cfg.resolver, std.time.timestamp() },
     );
     defer allocator.free(meta);
     try writeFileAtomic(meta_path, meta);
@@ -6894,8 +6869,8 @@ fn buildWebtestAnyTlsNative(allocator: std.mem.Allocator, node: NodeRecord, node
 
     const meta = try std.fmt.allocPrint(
         allocator,
-        "node_type=9\nnode_rev={d}\nlinux_ver={s}\nss_basic_tfo={s}\nserver_resolv_mode={s}\nserver_resolver={s}\nbuilder=native\nbuilder_reason=native\nhas_start=1\nhas_stop=1\nstart_port={s}\nbuilt_at={d}\n",
-        .{ node.rev, runtime_cfg.linux_ver, runtime_cfg.tfo, runtime_cfg.resolv_mode, runtime_cfg.resolver, port_text, std.time.timestamp() },
+        "node_type=9\nnode_rev={d}\nlinux_ver={s}\nserver_resolv_mode={s}\nserver_resolver={s}\nbuilder=native\nbuilder_reason=native\nhas_start=1\nhas_stop=1\nstart_port={s}\nbuilt_at={d}\n",
+        .{ node.rev, runtime_cfg.linux_ver, runtime_cfg.resolv_mode, runtime_cfg.resolver, port_text, std.time.timestamp() },
     );
     defer allocator.free(meta);
     try writeFileAtomic(meta_path, meta);
@@ -7013,8 +6988,8 @@ fn buildWebtestSsrNative(allocator: std.mem.Allocator, node: NodeRecord, node_di
 
     const meta = try std.fmt.allocPrint(
         allocator,
-        "node_type=1\nnode_rev={d}\nlinux_ver={s}\nss_basic_tfo={s}\nserver_resolv_mode={s}\nserver_resolver={s}\nbuilder=native\nbuilder_reason=native\nhas_start=1\nhas_stop=1\nstart_port={s}\nbuilt_at={d}\n",
-        .{ node.rev, runtime_cfg.linux_ver, runtime_cfg.tfo, runtime_cfg.resolv_mode, runtime_cfg.resolver, port_text, std.time.timestamp() },
+        "node_type=1\nnode_rev={d}\nlinux_ver={s}\nserver_resolv_mode={s}\nserver_resolver={s}\nbuilder=native\nbuilder_reason=native\nhas_start=1\nhas_stop=1\nstart_port={s}\nbuilt_at={d}\n",
+        .{ node.rev, runtime_cfg.linux_ver, runtime_cfg.resolv_mode, runtime_cfg.resolver, port_text, std.time.timestamp() },
     );
     defer allocator.free(meta);
     try writeFileAtomic(meta_path, meta);
@@ -7172,8 +7147,8 @@ fn buildWebtestTuicNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
 
     const meta = try std.fmt.allocPrint(
         allocator,
-        "node_type=7\nnode_rev={d}\nlinux_ver={s}\nss_basic_tfo={s}\nserver_resolv_mode={s}\nserver_resolver={s}\nbuilder=native\nbuilder_reason=native\nhas_start=1\nhas_stop=1\nstart_port={s}\nbuilt_at={d}\n",
-        .{ node.rev, runtime_cfg.linux_ver, runtime_cfg.tfo, runtime_cfg.resolv_mode, runtime_cfg.resolver, port_text, std.time.timestamp() },
+        "node_type=7\nnode_rev={d}\nlinux_ver={s}\nserver_resolv_mode={s}\nserver_resolver={s}\nbuilder=native\nbuilder_reason=native\nhas_start=1\nhas_stop=1\nstart_port={s}\nbuilt_at={d}\n",
+        .{ node.rev, runtime_cfg.linux_ver, runtime_cfg.resolv_mode, runtime_cfg.resolver, port_text, std.time.timestamp() },
     );
     defer allocator.free(meta);
     try writeFileAtomic(meta_path, meta);
@@ -7496,7 +7471,7 @@ fn buildWebtestChainNative(
 
     const meta = try std.fmt.allocPrint(
         allocator,
-        "node_type=10\nnode_rev={d}\nchain_relay_id={s}\nchain_relay_rev={d}\nchain_relay_type={s}\nchain_landing_id={s}\nchain_landing_rev={d}\nchain_landing_type={s}\nlinux_ver={s}\nss_basic_tfo={s}\nserver_resolv_mode={s}\nserver_resolver={s}\nbuilder=native\nbuilder_reason=native\nhas_start=0\nhas_stop=0\nstart_port=\nbuilt_at={d}\n",
+        "node_type=10\nnode_rev={d}\nchain_relay_id={s}\nchain_relay_rev={d}\nchain_relay_type={s}\nchain_landing_id={s}\nchain_landing_rev={d}\nchain_landing_type={s}\nlinux_ver={s}\nserver_resolv_mode={s}\nserver_resolver={s}\nbuilder=native\nbuilder_reason=native\nhas_start=0\nhas_stop=0\nstart_port=\nbuilt_at={d}\n",
         .{
             node.rev,
             pair.relay.id,
@@ -7506,7 +7481,6 @@ fn buildWebtestChainNative(
             pair.landing.rev,
             pair.landing.type_id,
             runtime_cfg.linux_ver,
-            runtime_cfg.tfo,
             runtime_cfg.resolv_mode,
             runtime_cfg.resolver,
             std.time.timestamp(),
@@ -7595,8 +7569,6 @@ fn writeWebtestGlobalMeta(allocator: std.mem.Allocator, socket_path: []const u8,
     var client = try SkipdClient.connect(socket_path);
     defer client.deinit();
 
-    const tfo = try dupOrEmpty(allocator, try client.getAlloc(allocator, "ss_basic_tfo"));
-    defer allocator.free(tfo);
     const server_resolver = try dupOrEmpty(allocator, try client.getAlloc(allocator, "ss_basic_server_resolv"));
     defer allocator.free(server_resolver);
     const resolv_mode_raw = try dupOrEmpty(allocator, try client.getAlloc(allocator, "ss_basic_server_resolv_mode"));
@@ -7615,7 +7587,6 @@ fn writeWebtestGlobalMeta(allocator: std.mem.Allocator, socket_path: []const u8,
         "gen_rev=" ++ webtest_cache_gen_rev ++ "\n" ++
         "profile={s}\n" ++
         "linux_ver={s}\n" ++
-        "ss_basic_tfo={s}\n" ++
         "server_resolv_mode={s}\n" ++
         "server_resolver={s}\n" ++
         "node_config_ts={s}\n" ++
@@ -7624,7 +7595,6 @@ fn writeWebtestGlobalMeta(allocator: std.mem.Allocator, socket_path: []const u8,
         "built_at={d}\n", .{
         profile,
         linux_ver,
-        if (tfo.len > 0) tfo else "0",
         if (std.mem.eql(u8, resolv_mode_raw, "2")) "2" else "1",
         if (server_resolver.len > 0) server_resolver else "-1",
         if (node_config_ts.len > 0) node_config_ts else "0",
@@ -9893,7 +9863,6 @@ test "webtest native builders emit ALPN h3 for XHTTP VLESS, VMess, and Trojan" {
     try std.fs.cwd().makePath(meta_dir);
     const runtime_cfg = WebtestRuntimeConfig{
         .linux_ver = @constCast("54"),
-        .tfo = @constCast("0"),
         .resolv_mode = @constCast("0"),
         .resolver = @constCast(""),
     };
@@ -10019,7 +9988,6 @@ test "buildWebtestChainNative generates relay outbound and dialerProxy landing o
     try std.fs.cwd().makePath(meta_dir);
     const runtime_cfg = WebtestRuntimeConfig{
         .linux_ver = @constCast("54"),
-        .tfo = @constCast("1"),
         .resolv_mode = @constCast("0"),
         .resolver = @constCast(""),
     };
@@ -12019,7 +11987,6 @@ test "buildSingleXrayConfigAlloc covers SS, VMess, VLESS, Trojan, Hysteria2, and
     const allocator = std.testing.allocator;
     const runtime_cfg = WebtestRuntimeConfig{
         .linux_ver = @constCast("41"),
-        .tfo = @constCast("1"),
         .resolv_mode = @constCast("2"),
         .resolver = @constCast(""),
     };
