@@ -13140,6 +13140,7 @@ fn isValidIpv4Strict(ip: []const u8) bool {
     var it = std.mem.splitScalar(u8, ip, '.');
     while (it.next()) |seg| {
         if (seg.len == 0 or seg.len > 3) return false;
+        if (seg.len > 1 and seg[0] == '0') return false;
         const v = std.fmt.parseUnsigned(u16, seg, 10) catch return false;
         if (v > 255) return false;
         parts += 1;
@@ -13147,30 +13148,74 @@ fn isValidIpv4Strict(ip: []const u8) bool {
     return parts == 4;
 }
 
-fn isValidHexIpv6Chars(addr: []const u8) bool {
-    if (addr.len == 0) return false;
-    for (addr) |c| {
-        if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or c == ':')) return false;
+fn parseIpv6Side(side: []const u8, allow_v4_tail: bool) ?usize {
+    if (side.len == 0) return 0;
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, side, ':');
+    while (it.next()) |seg| {
+        if (seg.len == 0) return null;
+        if (std.mem.indexOfScalar(u8, seg, '.') != null) {
+            if (!allow_v4_tail or it.peek() != null) return null;
+            if (!isValidIpv4Strict(seg)) return null;
+            count += 2;
+        } else {
+            if (seg.len > 4) return null;
+            for (seg) |c| {
+                const is_hex = (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F');
+                if (!is_hex) return null;
+            }
+            count += 1;
+        }
     }
-    return true;
+    return count;
+}
+
+fn isValidIpv6Strict(addr: []const u8) bool {
+    if (addr.len < 2 or std.mem.indexOfScalar(u8, addr, ':') == null) return false;
+    if (std.mem.indexOf(u8, addr, ":::") != null) return false;
+    if (addr[0] == ':' and addr[1] != ':') return false;
+    if (addr[addr.len - 1] == ':' and addr[addr.len - 2] != ':') return false;
+    if (std.mem.indexOf(u8, addr, "::")) |dc| {
+        const left = addr[0..dc];
+        const right = addr[dc + 2 ..];
+        if (std.mem.indexOf(u8, right, "::") != null) return false;
+        const lc = parseIpv6Side(left, false) orelse return false;
+        const rc = parseIpv6Side(right, true) orelse return false;
+        return (lc + rc) <= 7;
+    }
+    const cnt = parseIpv6Side(addr, true) orelse return false;
+    return cnt == 8;
 }
 
 fn isValidWblistIpEntry(tok: []const u8) bool {
     if (tok.len == 0) return false;
     if (std.mem.indexOfScalar(u8, tok, '/')) |slash| {
+        if (std.mem.indexOfScalar(u8, tok[slash + 1 ..], '/') != null) return false;
         const addr = tok[0..slash];
         const mask_s = tok[slash + 1 ..];
         if (mask_s.len == 0) return false;
         const mask = std.fmt.parseUnsigned(u16, mask_s, 10) catch return false;
         if (std.mem.indexOfScalar(u8, addr, ':') != null) {
-            return isValidHexIpv6Chars(addr) and mask <= 128;
+            return isValidIpv6Strict(addr) and mask >= 1 and mask <= 128;
         }
-        return isValidIpv4Strict(addr) and mask <= 32;
+        return isValidIpv4Strict(addr) and mask >= 1 and mask <= 32;
     }
     if (std.mem.indexOfScalar(u8, tok, ':') != null) {
-        return isValidHexIpv6Chars(tok);
+        return isValidIpv6Strict(tok);
     }
     return isValidIpv4Strict(tok);
+}
+
+fn stripWblistIpBracketsAlloc(allocator: std.mem.Allocator, tok: []const u8) ![]u8 {
+    if (tok.len >= 3 and tok[0] == '[') {
+        if (std.mem.indexOfScalar(u8, tok, ']')) |rb| {
+            const after = tok[rb + 1 ..];
+            if (after.len == 0 or (after[0] == '/' and after.len > 1)) {
+                return try std.fmt.allocPrint(allocator, "{s}{s}", .{ tok[1..rb], after });
+            }
+        }
+    }
+    return try allocator.dupe(u8, tok);
 }
 
 fn parseWblistDomainsAlloc(allocator: std.mem.Allocator, b64_val: []const u8, out: *std.ArrayList([]u8)) !void {
@@ -13201,12 +13246,14 @@ fn parseWblistIpsAlloc(allocator: std.mem.Allocator, b64_val: []const u8, out: *
     while (lines.next()) |raw_line| {
         var line = std.mem.trimRight(u8, raw_line, "\r");
         if (std.mem.indexOfScalar(u8, line, '#')) |hash| line = line[0..hash];
-        var toks = std.mem.tokenizeAny(u8, line, " \t");
+        var toks = std.mem.tokenizeAny(u8, line, " \t,;");
         while (toks.next()) |tok| {
             const lower = try std.ascii.allocLowerString(allocator, tok);
             defer allocator.free(lower);
-            if (isValidWblistIpEntry(lower)) {
-                try out.append(allocator, try allocator.dupe(u8, lower));
+            const clean = try stripWblistIpBracketsAlloc(allocator, lower);
+            defer allocator.free(clean);
+            if (isValidWblistIpEntry(clean)) {
+                try out.append(allocator, try allocator.dupe(u8, clean));
             }
         }
     }
@@ -14287,4 +14334,34 @@ test "build-shunt-config assembles valid shunt xray.json, sidecars and hot_reloa
     var ap = try std.json.parseFromSlice(std.json.Value, allocator, anytls_raw, .{});
     defer ap.deinit();
     try std.testing.expectEqual(@as(usize, 1), ap.value.object.get("endpoints").?.array.items.len);
+}
+
+test "strict IPv4/IPv6/CIDR whitelist-blacklist validation matches shell and UI (audit B1)" {
+    try std.testing.expect(isValidWblistIpEntry("2001:db8::10"));
+    try std.testing.expect(isValidWblistIpEntry("2001:db8::/32"));
+    try std.testing.expect(isValidWblistIpEntry("::ffff:192.0.2.1"));
+    try std.testing.expect(isValidWblistIpEntry("1:2:3:4:5:6:192.0.2.1"));
+    try std.testing.expect(isValidWblistIpEntry("1.2.3.4/24"));
+    try std.testing.expect(!isValidWblistIpEntry("2001:db8:1"));
+    try std.testing.expect(!isValidWblistIpEntry("12345::1"));
+    try std.testing.expect(!isValidWblistIpEntry("::1/0"));
+    try std.testing.expect(!isValidWblistIpEntry("0.0.0.0/0"));
+    try std.testing.expect(!isValidWblistIpEntry("1:2:3:4:5:6:7::8"));
+    try std.testing.expect(!isValidWblistIpEntry("2001:db8::192.0.2.1:1"));
+    try std.testing.expect(!isValidWblistIpEntry("01.2.3.4"));
+
+    const allocator = std.testing.allocator;
+    const raw = "2001:db8:1\n12345::1\n::1/0\n[2001:db8::9]/64\n::ffff:192.0.2.1\n2001:db8::10\n";
+    var encoded: [256]u8 = undefined;
+    const b64 = std.base64.standard.Encoder.encode(&encoded, raw);
+    var out = std.ArrayList([]u8).empty;
+    defer {
+        for (out.items) |it| allocator.free(it);
+        out.deinit(allocator);
+    }
+    try parseWblistIpsAlloc(allocator, b64, &out);
+    try std.testing.expectEqual(@as(usize, 3), out.items.len);
+    try std.testing.expectEqualStrings("2001:db8::9/64", out.items[0]);
+    try std.testing.expectEqualStrings("::ffff:192.0.2.1", out.items[1]);
+    try std.testing.expectEqualStrings("2001:db8::10", out.items[2]);
 }
