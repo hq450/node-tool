@@ -154,6 +154,13 @@ sync_built_files_to_binaries() {
     ) > "$checksum_tmp"
     mv -f "$checksum_tmp" "$binaries_dir/$checksum"
 
+    if [[ ${#TARGETS[@]} -eq 5 ]]; then
+        for prefix in "$@"; do
+            find "$binaries_dir" -maxdepth 1 -type f -name "${prefix}-v*-linux-*" ! -name "${prefix}-v${VERSION}-linux-*" -delete
+        done
+        find "$binaries_dir" -maxdepth 1 -type f -name 'SHA256SUMS-v*' ! -name "$checksum" -delete
+    fi
+
     echo "Synced final artifacts to: $binaries_dir"
 }
 
