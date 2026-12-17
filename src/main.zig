@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.47";
+const app_version = "0.1.48";
 const webtest_cache_gen_rev = "20261216_no_global_tfo";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -39,6 +39,8 @@ const Command = enum {
     migrate_legacy,
     normalize_secrets,
     node_stamp,
+    airport_dns_runtime,
+    build_shunt_config,
     version,
 };
 
@@ -126,6 +128,17 @@ const QueryOptions = struct {
     chain_dir: ?[]const u8 = null,
     force: bool = false,
     anytls_only: bool = false,
+    conf_dir: ?[]const u8 = null,
+    airport_domains_path: ?[]const u8 = null,
+    current_airport: ?[]const u8 = null,
+    default_target: ?[]const u8 = null,
+    runtime_dir: ?[]const u8 = null,
+    backend: ?[]const u8 = null,
+    presets_file: ?[]const u8 = null,
+    anytls_conf: ?[]const u8 = null,
+    tuic_limit: ?[]const u8 = null,
+    ssr_limit: ?[]const u8 = null,
+    arch_label: ?[]const u8 = null,
     socket_path: []const u8 = skipd_socket_path_default,
 };
 
@@ -741,6 +754,12 @@ fn run() !void {
         .node_stamp => {
             try runNodeStamp(allocator, options.query);
         },
+        .airport_dns_runtime => {
+            try runAirportDnsRuntime(allocator, options.query);
+        },
+        .build_shunt_config => {
+            try runBuildShuntConfig(allocator, options.query);
+        },
         .prune_export_sources => {
             try runPruneExportSources(allocator, options.query);
         },
@@ -873,6 +892,8 @@ fn parseArgs(args: []const []const u8) !Options {
         if (std.mem.eql(u8, args[1], "migrate-legacy")) break :blk Command.migrate_legacy;
         if (std.mem.eql(u8, args[1], "normalize-secrets")) break :blk Command.normalize_secrets;
         if (std.mem.eql(u8, args[1], "node-stamp")) break :blk Command.node_stamp;
+        if (std.mem.eql(u8, args[1], "airport-dns-runtime")) break :blk Command.airport_dns_runtime;
+        if (std.mem.eql(u8, args[1], "build-shunt-config")) break :blk Command.build_shunt_config;
         if (std.mem.eql(u8, args[1], "version")) break :blk Command.version;
         return error.InvalidArguments;
     };
@@ -1084,6 +1105,50 @@ fn parseArgs(args: []const []const u8) !Options {
             query.force = true;
         } else if (std.mem.eql(u8, arg, "--anytls-only")) {
             query.anytls_only = true;
+        } else if (std.mem.eql(u8, arg, "--conf-dir")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            query.conf_dir = args[i];
+        } else if (std.mem.eql(u8, arg, "--airport-domains")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            query.airport_domains_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--current-airport")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            query.current_airport = args[i];
+        } else if (std.mem.eql(u8, arg, "--default-target")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            query.default_target = args[i];
+        } else if (std.mem.eql(u8, arg, "--runtime-dir")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            query.runtime_dir = args[i];
+        } else if (std.mem.eql(u8, arg, "--backend")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            query.backend = args[i];
+        } else if (std.mem.eql(u8, arg, "--presets-file")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            query.presets_file = args[i];
+        } else if (std.mem.eql(u8, arg, "--anytls-conf")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            query.anytls_conf = args[i];
+        } else if (std.mem.eql(u8, arg, "--tuic-limit")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            query.tuic_limit = args[i];
+        } else if (std.mem.eql(u8, arg, "--ssr-limit")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            query.ssr_limit = args[i];
+        } else if (std.mem.eql(u8, arg, "--arch-label")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            query.arch_label = args[i];
         } else if (std.mem.eql(u8, arg, "--socket")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -9358,6 +9423,8 @@ fn printUsage(writer: anytype) !void {
             "  node-tool migrate-legacy [options]\n" ++
             "  node-tool normalize-secrets [options]\n" ++
             "  node-tool node-stamp [options]\n" ++
+            "  node-tool airport-dns-runtime [options]\n" ++
+            "  node-tool build-shunt-config [options]\n" ++
             "  node-tool version\n",
     );
 }
@@ -9394,6 +9461,8 @@ fn printCommandUsage(command: Command, writer: anytype) !void {
         .migrate_legacy => try writer.writeAll("Usage: node-tool migrate-legacy [--meta /tmp/legacy_subscribe_sources.tsv] [--dry-run] [--socket path]\n"),
         .normalize_secrets => try writer.writeAll("Usage: node-tool normalize-secrets [--force] [--anytls-only] [--dry-run] [--socket path]\n"),
         .node_stamp => try writer.writeAll("Usage: node-tool node-stamp [--id <id> | --ids 1,2,3] [--socket path]\n"),
+        .airport_dns_runtime => try writer.writeAll("Usage: node-tool airport-dns-runtime [--conf-dir /koolshare/configs/fancyss] [--airport-domains path] [--output-dir /tmp] [--current-airport id]\n"),
+        .build_shunt_config => try writer.writeAll("Usage: node-tool build-shunt-config --id <node_id> --output /koolshare/ss/xray.json [--default-target id|DIRECT] [--runtime-dir /tmp/fancyss_shunt] [--backend geodata|plain] [--presets-file path] [--anytls-conf path] [--tuic-limit n] [--ssr-limit n] [--arch-label str] [--node-json-file path] [--socket path]\n"),
         .version => try writer.writeAll("Usage: node-tool version\n"),
     }
 }
@@ -12338,4 +12407,1847 @@ test "computeNodeStampAlloc ignores _-prefixed and runtime fields and tracks cha
     defer allocator.free(s2);
     try std.testing.expectEqualStrings(s1, s2);
     try std.testing.expectEqual(@as(usize, 32), s1.len);
+}
+
+
+// ============================================================================
+// airport-dns-runtime & build-shunt-config (v0.1.48)
+// ============================================================================
+
+fn fileNonEmptyCompat(path: []const u8) bool {
+    const file = std.fs.cwd().openFile(path, .{}) catch return false;
+    defer file.close();
+    var buf: [1]u8 = undefined;
+    const n = file.read(&buf) catch return false;
+    return n > 0;
+}
+
+fn isDomainNameStrict(host: []const u8) bool {
+    if (host.len == 0) return false;
+    if (std.mem.indexOfScalar(u8, host, ':') != null) return false;
+    if (isIpLiteral(host)) return false;
+    // Also reject naive 4-dotted-numeric strings matching ^([0-9]{1,3}\.){3}[0-9]{1,3}$
+    var dot_count: usize = 0;
+    var all_numeric_dots = true;
+    var label_len: usize = 0;
+    var label_start: usize = 0;
+    for (host, 0..) |ch, idx| {
+        if (ch == '.') {
+            if (label_len == 0 or label_len > 63) return false;
+            const first = host[label_start];
+            const last = host[idx - 1];
+            if (!std.ascii.isAlphanumeric(first) or !std.ascii.isAlphanumeric(last)) return false;
+            if (label_len > 3) all_numeric_dots = false;
+            dot_count += 1;
+            label_len = 0;
+            label_start = idx + 1;
+        } else {
+            if (!std.ascii.isAlphanumeric(ch) and ch != '-') return false;
+            if (!std.ascii.isDigit(ch)) all_numeric_dots = false;
+            label_len += 1;
+        }
+    }
+    if (dot_count == 0 or label_len == 0 or label_len > 63) return false;
+    const first = host[label_start];
+    const last = host[host.len - 1];
+    if (!std.ascii.isAlphanumeric(first) or !std.ascii.isAlphanumeric(last)) return false;
+    if (label_len > 3) all_numeric_dots = false;
+    if (dot_count == 3 and all_numeric_dots) return false;
+    return true;
+}
+
+fn extractAirportDnsHostAlloc(allocator: std.mem.Allocator, raw_in: []const u8) !?[]u8 {
+    var raw = std.mem.trim(u8, raw_in, " \t\r\n");
+    if (raw.len >= 2 and raw[0] == '"' and raw[raw.len - 1] == '"') {
+        raw = raw[1 .. raw.len - 1];
+    } else if (raw.len >= 2 and raw[0] == '\'' and raw[raw.len - 1] == '\'') {
+        raw = raw[1 .. raw.len - 1];
+    }
+    if (raw.len == 0) return null;
+    for (raw) |c| {
+        if (std.ascii.isWhitespace(c)) return null;
+    }
+
+    var proto: []const u8 = "";
+    var authority: []const u8 = raw;
+    if (std.mem.startsWith(u8, raw, "https://")) {
+        proto = "https";
+        authority = raw["https://".len..];
+    } else if (std.mem.startsWith(u8, raw, "quic://")) {
+        proto = "quic";
+        authority = raw["quic://".len..];
+    } else if (std.mem.startsWith(u8, raw, "tls://")) {
+        proto = "tls";
+        authority = raw["tls://".len..];
+    } else if (std.mem.startsWith(u8, raw, "tcp://")) {
+        proto = "tcp";
+        authority = raw["tcp://".len..];
+    } else if (std.mem.startsWith(u8, raw, "udp://")) {
+        proto = "udp";
+        authority = raw["udp://".len..];
+    } else {
+        // Bare IPv4[:port] has no domain host
+        return null;
+    }
+
+    if (std.mem.indexOfScalar(u8, authority, '/')) |slash| {
+        authority = authority[0..slash];
+    }
+
+    var host_part: []const u8 = "";
+    if (std.mem.eql(u8, proto, "tls")) {
+        if (std.mem.indexOfScalar(u8, authority, '@')) |at| {
+            host_part = authority[0..at];
+            authority = authority[at + 1 ..];
+        }
+    } else if (std.mem.eql(u8, proto, "https") or std.mem.eql(u8, proto, "quic")) {
+        if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| {
+            authority = authority[at + 1 ..];
+        }
+    }
+
+    var addr: []const u8 = "";
+    var port_str: []const u8 = "";
+    if (authority.len > 0 and authority[0] == '[') {
+        const rb = std.mem.indexOfScalar(u8, authority, ']') orelse return null;
+        addr = authority[1..rb];
+        if (rb + 1 < authority.len) {
+            if (authority[rb + 1] != ':') return null;
+            port_str = authority[rb + 2 ..];
+        }
+    } else {
+        const first_colon = std.mem.indexOfScalar(u8, authority, ':');
+        const last_colon = std.mem.lastIndexOfScalar(u8, authority, ':');
+        if (first_colon != null and first_colon == last_colon) {
+            addr = authority[0..first_colon.?];
+            port_str = authority[first_colon.? + 1 ..];
+        } else {
+            addr = authority;
+        }
+    }
+    if (addr.len == 0) return null;
+    if (port_str.len > 0) {
+        const port_val = std.fmt.parseUnsigned(u16, port_str, 10) catch return null;
+        if (port_val == 0) return null;
+    }
+
+    if (host_part.len > 0) {
+        const clean_host = std.mem.trimRight(u8, host_part, ".");
+        if (!isDomainNameStrict(clean_host)) return null;
+        if (!isIpLiteral(addr)) return null;
+        return try allocator.dupe(u8, clean_host);
+    }
+
+    const clean_addr = std.mem.trimRight(u8, addr, ".");
+    if (isDomainNameStrict(clean_addr)) {
+        return try allocator.dupe(u8, clean_addr);
+    }
+    return null;
+}
+
+fn endsWithDotLabel(dom: []const u8, suf: []const u8) bool {
+    if (dom.len <= suf.len) return false;
+    return dom[dom.len - suf.len - 1] == '.' and std.mem.endsWith(u8, dom, suf);
+}
+
+fn isKeyValueConfLine(line: []const u8) bool {
+    const eq = std.mem.indexOfScalar(u8, line, '=') orelse return false;
+    if (eq == 0) return false;
+    for (line[0..eq]) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_') return false;
+    }
+    return true;
+}
+
+fn clearAirportRuntimeFiles(out_dir: []const u8) void {
+    var dir = std.fs.cwd().openDir(out_dir, .{ .iterate = true }) catch return;
+    defer dir.close();
+    var it = dir.iterate();
+    while (it.next() catch null) |entry| {
+        const n = entry.name;
+        const should_delete =
+            std.mem.eql(u8, n, "ss_node_domains_airport.txt") or
+            std.mem.eql(u8, n, "ss_node_domains_airport_dns.txt") or
+            std.mem.eql(u8, n, "ss_node_domains_other.txt") or
+            std.mem.eql(u8, n, "ss_node_domains_airport_targets.tsv") or
+            (std.mem.startsWith(u8, n, "ss_node_domains_airport_") and std.mem.endsWith(u8, n, ".txt"));
+        if (should_delete) {
+            dir.deleteFile(n) catch {};
+        }
+    }
+}
+
+fn writeSortedUniqueLinesFile(allocator: std.mem.Allocator, path: []const u8, items: []const []const u8) !bool {
+    if (items.len == 0) {
+        std.fs.cwd().deleteFile(path) catch {};
+        return false;
+    }
+    const copy = try allocator.dupe([]const u8, items);
+    defer allocator.free(copy);
+    std.mem.sort([]const u8, copy, {}, lessThanString);
+
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+    var prev: ?[]const u8 = null;
+    for (copy) |s| {
+        if (s.len == 0) continue;
+        if (prev) |p| {
+            if (std.mem.eql(u8, p, s)) continue;
+        }
+        try out.appendSlice(allocator, s);
+        try out.append(allocator, '\n');
+        prev = s;
+    }
+    if (out.items.len == 0) {
+        std.fs.cwd().deleteFile(path) catch {};
+        return false;
+    }
+    try writeFileAtomic(path, out.items);
+    return true;
+}
+
+const AirportTargetRow = struct {
+    target_id: []u8,
+    airport_identity: []u8,
+    label: []u8,
+    plan: []u8,
+    domain_file: []u8,
+    urls_file: []u8,
+    urls: std.ArrayList([]u8),
+
+    fn deinit(self: *AirportTargetRow, allocator: std.mem.Allocator) void {
+        allocator.free(self.target_id);
+        allocator.free(self.airport_identity);
+        allocator.free(self.label);
+        allocator.free(self.plan);
+        allocator.free(self.domain_file);
+        allocator.free(self.urls_file);
+        for (self.urls.items) |u| allocator.free(u);
+        self.urls.deinit(allocator);
+    }
+};
+
+const AirportMeta = struct {
+    label: []u8,
+    plan: []u8,
+};
+
+fn runAirportDnsRuntime(allocator: std.mem.Allocator, query: QueryOptions) !void {
+    const conf_dir = query.conf_dir orelse "/koolshare/configs/fancyss";
+    const airport_domains_path = query.airport_domains_path orelse "/koolshare/configs/fancyss/node_airport_domains.txt";
+    const out_dir = query.output_dir orelse "/tmp";
+    const current_airport = query.current_airport orelse "";
+    const stdout = std.fs.File.stdout().deprecatedWriter();
+    const sep: u8 = 0x1f;
+
+    clearAirportRuntimeFiles(out_dir);
+
+    const index_path = try std.fmt.allocPrint(allocator, "{s}/airport_special.list", .{conf_dir});
+    defer allocator.free(index_path);
+
+    const index_content = readFileAllocCompat(allocator, index_path, 1024 * 1024) catch {
+        try stdout.print("0{c}0{c}{c}{c}\n", .{ sep, sep, sep, sep });
+        return;
+    };
+    defer allocator.free(index_content);
+
+    const domains_content = readFileAllocCompat(allocator, airport_domains_path, 4 * 1024 * 1024) catch {
+        try stdout.print("0{c}0{c}{c}{c}\n", .{ sep, sep, sep, sep });
+        return;
+    };
+    defer allocator.free(domains_content);
+
+    // Map airport_id -> list of domains (borrowed slices into domains_content)
+    var domains_by_airport = std.StringHashMap(std.ArrayList([]const u8)).init(allocator);
+    defer {
+        var it = domains_by_airport.valueIterator();
+        while (it.next()) |list| list.deinit(allocator);
+        domains_by_airport.deinit();
+    }
+    {
+        var lines = std.mem.splitScalar(u8, domains_content, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trimRight(u8, raw_line, "\r");
+            if (line.len == 0) continue;
+            const tab = std.mem.indexOfScalar(u8, line, '\t') orelse continue;
+            const aid = line[0..tab];
+            const rest = line[tab + 1 ..];
+            const dom = if (std.mem.indexOfScalar(u8, rest, '\t')) |t2| rest[0..t2] else rest;
+            if (aid.len == 0 or dom.len == 0) continue;
+            const gop = try domains_by_airport.getOrPut(aid);
+            if (!gop.found_existing) {
+                gop.value_ptr.* = std.ArrayList([]const u8){};
+            }
+            try gop.value_ptr.append(allocator, dom);
+        }
+    }
+
+    // Active identities in index order (first_active uses index order; processing uses sorted unique)
+    var active_in_order = std.ArrayList([]const u8){};
+    defer active_in_order.deinit(allocator);
+    var active_set = std.StringHashMap(void).init(allocator);
+    defer active_set.deinit();
+    {
+        var lines = std.mem.splitScalar(u8, index_content, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r\n");
+            if (line.len == 0 or line[0] == '#') continue;
+            if (!domains_by_airport.contains(line)) continue;
+            const conf_path = try std.fmt.allocPrint(allocator, "{s}/{s}.conf", .{ conf_dir, line });
+            defer allocator.free(conf_path);
+            if (!fileExists(conf_path)) continue;
+            if (!active_set.contains(line)) {
+                try active_set.put(line, {});
+                try active_in_order.append(allocator, line);
+            }
+        }
+    }
+
+    if (active_in_order.items.len == 0) {
+        try stdout.print("0{c}0{c}{c}{c}\n", .{ sep, sep, sep, sep });
+        return;
+    }
+
+    var other_domains = std.ArrayList([]const u8){};
+    defer other_domains.deinit(allocator);
+    var airport_all_domains = std.ArrayList([]const u8){};
+    defer airport_all_domains.deinit(allocator);
+
+    // Non-active airport domains go directly to other_domains
+    {
+        var it = domains_by_airport.iterator();
+        while (it.next()) |entry| {
+            if (!active_set.contains(entry.key_ptr.*)) {
+                for (entry.value_ptr.items) |dom| {
+                    try other_domains.append(allocator, dom);
+                }
+            }
+        }
+    }
+
+    const active_sorted = try allocator.dupe([]const u8, active_in_order.items);
+    defer allocator.free(active_sorted);
+    std.mem.sort([]const u8, active_sorted, {}, lessThanString);
+
+    var metas = std.StringHashMap(AirportMeta).init(allocator);
+    defer {
+        var it = metas.valueIterator();
+        while (it.next()) |m| {
+            allocator.free(m.label);
+            allocator.free(m.plan);
+        }
+        metas.deinit();
+    }
+
+    var targets = std.ArrayList(AirportTargetRow){};
+    defer {
+        for (targets.items) |*t| t.deinit(allocator);
+        targets.deinit(allocator);
+    }
+
+    for (active_sorted) |aid| {
+        const conf_path = try std.fmt.allocPrint(allocator, "{s}/{s}.conf", .{ conf_dir, aid });
+        defer allocator.free(conf_path);
+        const conf_content = readFileAllocCompat(allocator, conf_path, 1024 * 1024) catch continue;
+        defer allocator.free(conf_content);
+
+        var conf_label: []const u8 = "";
+        var conf_plan: []const u8 = "";
+        var default_urls = std.ArrayList([]const u8){};
+        defer default_urls.deinit(allocator);
+
+        const PolicyPat = struct {
+            pat_lower: []u8,
+            urls: std.ArrayList([]u8),
+        };
+        var pol_pats = std.ArrayList(PolicyPat){};
+        defer {
+            for (pol_pats.items) |*pp| {
+                allocator.free(pp.pat_lower);
+                for (pp.urls.items) |u| allocator.free(u);
+                pp.urls.deinit(allocator);
+            }
+            pol_pats.deinit(allocator);
+        }
+        var pat_index = std.StringHashMap(usize).init(allocator);
+        defer pat_index.deinit();
+
+        var lines = std.mem.splitScalar(u8, conf_content, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trimRight(u8, raw_line, "\r");
+            const trimmed = std.mem.trim(u8, line, " \t");
+            if (trimmed.len == 0 or trimmed[0] == '#') continue;
+            if (std.mem.startsWith(u8, line, "airport_label=")) {
+                if (conf_label.len == 0) conf_label = line["airport_label=".len..];
+                continue;
+            }
+            if (std.mem.startsWith(u8, line, "preferred_dns_plan=")) {
+                if (conf_plan.len == 0) conf_plan = line["preferred_dns_plan=".len..];
+                continue;
+            }
+            if (std.mem.startsWith(u8, line, "policy=")) {
+                const pol = line["policy=".len..];
+                const bar = std.mem.indexOfScalar(u8, pol, '|') orelse continue;
+                if (bar == 0) continue;
+                const pat_raw = pol[0..bar];
+                const url_raw = pol[bar + 1 ..];
+                if (pat_raw.len == 0 or url_raw.len == 0) continue;
+                const pat_lower = try std.ascii.allocLowerString(allocator, pat_raw);
+                if (pat_index.get(pat_lower)) |pidx| {
+                    allocator.free(pat_lower);
+                    var dup = false;
+                    for (pol_pats.items[pidx].urls.items) |existing| {
+                        if (std.mem.eql(u8, existing, url_raw)) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        try pol_pats.items[pidx].urls.append(allocator, try allocator.dupe(u8, url_raw));
+                    }
+                } else {
+                    const pidx = pol_pats.items.len;
+                    var ulist = std.ArrayList([]u8){};
+                    try ulist.append(allocator, try allocator.dupe(u8, url_raw));
+                    try pol_pats.append(allocator, .{ .pat_lower = pat_lower, .urls = ulist });
+                    try pat_index.put(pol_pats.items[pidx].pat_lower, pidx);
+                }
+                continue;
+            }
+            if (isKeyValueConfLine(line)) continue;
+            try default_urls.append(allocator, line);
+        }
+
+        const eff_label = if (conf_label.len > 0) conf_label else aid;
+        const eff_plan = if (conf_plan.len > 0) conf_plan else "smartdns";
+        try metas.put(aid, .{
+            .label = try allocator.dupe(u8, eff_label),
+            .plan = try allocator.dupe(u8, eff_plan),
+        });
+
+        const default_urls_file = try std.fmt.allocPrint(allocator, "{s}/ss_node_domains_airport_urls_{s}.txt", .{ out_dir, aid });
+        defer allocator.free(default_urls_file);
+        const default_domain_file = try std.fmt.allocPrint(allocator, "{s}/ss_node_domains_airport_{s}.txt", .{ out_dir, aid });
+        defer allocator.free(default_domain_file);
+
+        const has_default_urls = try writeSortedUniqueLinesFile(allocator, default_urls_file, default_urls.items);
+        const raw_doms = domains_by_airport.get(aid).?.items;
+        // Deduplicate & sort airport domains
+        const sorted_doms_buf = try allocator.dupe([]const u8, raw_doms);
+        defer allocator.free(sorted_doms_buf);
+        std.mem.sort([]const u8, sorted_doms_buf, {}, lessThanString);
+        var unique_doms = std.ArrayList([]const u8){};
+        defer unique_doms.deinit(allocator);
+        for (sorted_doms_buf) |d| {
+            if (unique_doms.items.len > 0 and std.mem.eql(u8, unique_doms.items[unique_doms.items.len - 1], d)) continue;
+            try unique_doms.append(allocator, d);
+        }
+
+        if (pol_pats.items.len == 0) {
+            if (has_default_urls and unique_doms.items.len > 0) {
+                _ = try writeSortedUniqueLinesFile(allocator, default_domain_file, unique_doms.items);
+                for (unique_doms.items) |d| try airport_all_domains.append(allocator, d);
+                var row_urls = std.ArrayList([]u8){};
+                for (default_urls.items) |u| try row_urls.append(allocator, try allocator.dupe(u8, u));
+                try targets.append(allocator, .{
+                    .target_id = try allocator.dupe(u8, aid),
+                    .airport_identity = try allocator.dupe(u8, aid),
+                    .label = try allocator.dupe(u8, eff_label),
+                    .plan = try allocator.dupe(u8, eff_plan),
+                    .domain_file = try allocator.dupe(u8, default_domain_file),
+                    .urls_file = try allocator.dupe(u8, default_urls_file),
+                    .urls = row_urls,
+                });
+            } else {
+                std.fs.cwd().deleteFile(default_urls_file) catch {};
+                std.fs.cwd().deleteFile(default_domain_file) catch {};
+                for (unique_doms.items) |d| try other_domains.append(allocator, d);
+            }
+        } else {
+            // Group patterns by identical \n-joined URL signature (1-based group index p1, p2...)
+            const PolicyGroup = struct {
+                sig: []u8,
+                urls: []const []u8,
+                domains: std.ArrayList([]const u8),
+            };
+            var groups = std.ArrayList(PolicyGroup){};
+            defer {
+                for (groups.items) |*g| {
+                    allocator.free(g.sig);
+                    g.domains.deinit(allocator);
+                }
+                groups.deinit(allocator);
+            }
+            var sig_to_grp = std.StringHashMap(usize).init(allocator);
+            defer sig_to_grp.deinit();
+            var pat_grp = try allocator.alloc(usize, pol_pats.items.len);
+            defer allocator.free(pat_grp);
+
+            for (pol_pats.items, 0..) |pp, pi| {
+                var sig_buf = std.ArrayList(u8){};
+                defer sig_buf.deinit(allocator);
+                for (pp.urls.items, 0..) |u, ui| {
+                    if (ui > 0) try sig_buf.append(allocator, '\n');
+                    try sig_buf.appendSlice(allocator, u);
+                }
+                if (sig_to_grp.get(sig_buf.items)) |gidx| {
+                    pat_grp[pi] = gidx;
+                } else {
+                    const gidx = groups.items.len;
+                    const sig_owned = try allocator.dupe(u8, sig_buf.items);
+                    try groups.append(allocator, .{
+                        .sig = sig_owned,
+                        .urls = pp.urls.items,
+                        .domains = std.ArrayList([]const u8){},
+                    });
+                    try sig_to_grp.put(sig_owned, gidx);
+                    pat_grp[pi] = gidx;
+                }
+            }
+
+            var def_doms = std.ArrayList([]const u8){};
+            defer def_doms.deinit(allocator);
+
+            for (unique_doms.items) |orig_dom| {
+                const dom_lower = try std.ascii.allocLowerString(allocator, orig_dom);
+                defer allocator.free(dom_lower);
+                var best_score: usize = 0;
+                var best_grp: ?usize = null;
+                for (pol_pats.items, 0..) |pp, pi| {
+                    const p = pp.pat_lower;
+                    var sc: usize = 0;
+                    if (std.mem.startsWith(u8, p, "+.")) {
+                        const suf = p[2..];
+                        if (std.mem.eql(u8, dom_lower, suf) or endsWithDotLabel(dom_lower, suf)) {
+                            sc = 1000 + suf.len;
+                        }
+                    } else if (std.mem.startsWith(u8, p, "*.")) {
+                        const suf = p[2..];
+                        if (endsWithDotLabel(dom_lower, suf)) {
+                            const prefix = dom_lower[0 .. dom_lower.len - suf.len - 1];
+                            if (std.mem.indexOfScalar(u8, prefix, '.') == null) {
+                                sc = 1000 + suf.len;
+                            }
+                        }
+                    } else if (std.mem.startsWith(u8, p, ".")) {
+                        const suf = p[1..];
+                        if (endsWithDotLabel(dom_lower, suf)) {
+                            sc = 1000 + suf.len;
+                        }
+                    } else {
+                        if (std.mem.eql(u8, dom_lower, p)) {
+                            sc = 2000 + p.len;
+                        }
+                    }
+                    if (sc > best_score) {
+                        best_score = sc;
+                        best_grp = pat_grp[pi];
+                    }
+                }
+                if (best_grp) |gidx| {
+                    try groups.items[gidx].domains.append(allocator, orig_dom);
+                } else if (has_default_urls) {
+                    try def_doms.append(allocator, orig_dom);
+                } else {
+                    try other_domains.append(allocator, orig_dom);
+                }
+            }
+
+            if (has_default_urls and def_doms.items.len > 0) {
+                _ = try writeSortedUniqueLinesFile(allocator, default_domain_file, def_doms.items);
+                for (def_doms.items) |d| try airport_all_domains.append(allocator, d);
+                var row_urls = std.ArrayList([]u8){};
+                for (default_urls.items) |u| try row_urls.append(allocator, try allocator.dupe(u8, u));
+                try targets.append(allocator, .{
+                    .target_id = try allocator.dupe(u8, aid),
+                    .airport_identity = try allocator.dupe(u8, aid),
+                    .label = try allocator.dupe(u8, eff_label),
+                    .plan = try allocator.dupe(u8, eff_plan),
+                    .domain_file = try allocator.dupe(u8, default_domain_file),
+                    .urls_file = try allocator.dupe(u8, default_urls_file),
+                    .urls = row_urls,
+                });
+            } else {
+                std.fs.cwd().deleteFile(default_domain_file) catch {};
+                if (!has_default_urls) std.fs.cwd().deleteFile(default_urls_file) catch {};
+            }
+
+            for (groups.items, 0..) |g, gi| {
+                if (g.domains.items.len == 0) continue;
+                const gnum = gi + 1;
+                const tid = try std.fmt.allocPrint(allocator, "{s}_p{d}", .{ aid, gnum });
+                defer allocator.free(tid);
+                const d_file = try std.fmt.allocPrint(allocator, "{s}/ss_node_domains_airport_{s}_p{d}.txt", .{ out_dir, aid, gnum });
+                defer allocator.free(d_file);
+                const u_file = try std.fmt.allocPrint(allocator, "{s}/ss_node_domains_airport_urls_{s}_p{d}.txt", .{ out_dir, aid, gnum });
+                defer allocator.free(u_file);
+
+                const u_blob = try std.fmt.allocPrint(allocator, "{s}\n", .{g.sig});
+                defer allocator.free(u_blob);
+                try writeFileAtomic(u_file, u_blob);
+                _ = try writeSortedUniqueLinesFile(allocator, d_file, g.domains.items);
+                for (g.domains.items) |d| try airport_all_domains.append(allocator, d);
+
+                var row_urls = std.ArrayList([]u8){};
+                for (g.urls) |u| try row_urls.append(allocator, try allocator.dupe(u8, u));
+                try targets.append(allocator, .{
+                    .target_id = try allocator.dupe(u8, tid),
+                    .airport_identity = try allocator.dupe(u8, aid),
+                    .label = try allocator.dupe(u8, eff_label),
+                    .plan = try allocator.dupe(u8, eff_plan),
+                    .domain_file = try allocator.dupe(u8, d_file),
+                    .urls_file = try allocator.dupe(u8, u_file),
+                    .urls = row_urls,
+                });
+            }
+        }
+    }
+
+    const targets_path = try std.fmt.allocPrint(allocator, "{s}/ss_node_domains_airport_targets.tsv", .{out_dir});
+    defer allocator.free(targets_path);
+    const airport_path = try std.fmt.allocPrint(allocator, "{s}/ss_node_domains_airport.txt", .{out_dir});
+    defer allocator.free(airport_path);
+    const other_path = try std.fmt.allocPrint(allocator, "{s}/ss_node_domains_other.txt", .{out_dir});
+    defer allocator.free(other_path);
+    const dns_all_path = try std.fmt.allocPrint(allocator, "{s}/ss_node_domains_airport_dns.txt", .{out_dir});
+    defer allocator.free(dns_all_path);
+
+    _ = try writeSortedUniqueLinesFile(allocator, airport_path, airport_all_domains.items);
+    _ = try writeSortedUniqueLinesFile(allocator, other_path, other_domains.items);
+
+    if (targets.items.len == 0) {
+        std.fs.cwd().deleteFile(targets_path) catch {};
+        std.fs.cwd().deleteFile(dns_all_path) catch {};
+        try stdout.print("0{c}0{c}{c}{c}\n", .{ sep, sep, sep, sep });
+        return;
+    }
+
+    {
+        var tbuf = std.ArrayList(u8){};
+        defer tbuf.deinit(allocator);
+        const tw = tbuf.writer(allocator);
+        for (targets.items) |t| {
+            try tw.print("{s}{c}{s}{c}{s}{c}{s}{c}{s}{c}{s}\n", .{
+                t.target_id, sep, t.airport_identity, sep, t.label, sep, t.plan, sep, t.domain_file, sep, t.urls_file,
+            });
+        }
+        try writeFileAtomic(targets_path, tbuf.items);
+    }
+
+    // Write ss_node_domains_airport_dns.txt and per-airport ss_node_domains_airport_dns_<id>.txt
+    var all_dns_hosts = std.ArrayList([]u8){};
+    defer {
+        for (all_dns_hosts.items) |h| allocator.free(h);
+        all_dns_hosts.deinit(allocator);
+    }
+    for (active_sorted) |aid| {
+        var per_hosts = std.ArrayList([]u8){};
+        defer {
+            for (per_hosts.items) |h| allocator.free(h);
+            per_hosts.deinit(allocator);
+        }
+        for (targets.items) |t| {
+            if (!std.mem.eql(u8, t.airport_identity, aid)) continue;
+            for (t.urls.items) |u| {
+                if (try extractAirportDnsHostAlloc(allocator, u)) |h| {
+                    try per_hosts.append(allocator, h);
+                    try all_dns_hosts.append(allocator, try allocator.dupe(u8, h));
+                }
+            }
+        }
+        const per_dns_path = try std.fmt.allocPrint(allocator, "{s}/ss_node_domains_airport_dns_{s}.txt", .{ out_dir, aid });
+        defer allocator.free(per_dns_path);
+        const per_slices = try allocator.alloc([]const u8, per_hosts.items.len);
+        defer allocator.free(per_slices);
+        for (per_hosts.items, 0..) |h, i| per_slices[i] = h;
+        _ = try writeSortedUniqueLinesFile(allocator, per_dns_path, per_slices);
+    }
+    {
+        const all_slices = try allocator.alloc([]const u8, all_dns_hosts.items.len);
+        defer allocator.free(all_slices);
+        for (all_dns_hosts.items, 0..) |h, i| all_slices[i] = h;
+        _ = try writeSortedUniqueLinesFile(allocator, dns_all_path, all_slices);
+    }
+
+    var matched: u8 = '0';
+    var chosen_id: []const u8 = active_in_order.items[0];
+    if (current_airport.len > 0 and active_set.contains(current_airport)) {
+        matched = '1';
+        chosen_id = current_airport;
+    }
+    const chosen_meta = metas.get(chosen_id);
+    const out_label = if (chosen_meta) |m| m.label else chosen_id;
+    const out_plan = if (chosen_meta) |m| m.plan else "smartdns";
+    try stdout.print("1{c}{c}{c}{s}{c}{s}{c}{s}\n", .{ sep, matched, sep, chosen_id, sep, out_label, sep, out_plan });
+}
+
+fn isValidWblistDomain(d: []const u8) bool {
+    if (d.len == 0) return false;
+    var dots: usize = 0;
+    var label_len: usize = 0;
+    for (d) |ch| {
+        if (ch == '.') {
+            if (label_len == 0) return false;
+            dots += 1;
+            label_len = 0;
+        } else {
+            if (!((ch >= 'a' and ch <= 'z') or (ch >= '0' and ch <= '9') or ch == '-')) return false;
+            label_len += 1;
+        }
+    }
+    return dots >= 1 and label_len > 0;
+}
+
+fn isValidIpv4Strict(ip: []const u8) bool {
+    var parts: usize = 0;
+    var it = std.mem.splitScalar(u8, ip, '.');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or seg.len > 3) return false;
+        const v = std.fmt.parseUnsigned(u16, seg, 10) catch return false;
+        if (v > 255) return false;
+        parts += 1;
+    }
+    return parts == 4;
+}
+
+fn isValidHexIpv6Chars(addr: []const u8) bool {
+    if (addr.len == 0) return false;
+    for (addr) |c| {
+        if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or c == ':')) return false;
+    }
+    return true;
+}
+
+fn isValidWblistIpEntry(tok: []const u8) bool {
+    if (tok.len == 0) return false;
+    if (std.mem.indexOfScalar(u8, tok, '/')) |slash| {
+        const addr = tok[0..slash];
+        const mask_s = tok[slash + 1 ..];
+        if (mask_s.len == 0) return false;
+        const mask = std.fmt.parseUnsigned(u16, mask_s, 10) catch return false;
+        if (std.mem.indexOfScalar(u8, addr, ':') != null) {
+            return isValidHexIpv6Chars(addr) and mask <= 128;
+        }
+        return isValidIpv4Strict(addr) and mask <= 32;
+    }
+    if (std.mem.indexOfScalar(u8, tok, ':') != null) {
+        return isValidHexIpv6Chars(tok);
+    }
+    return isValidIpv4Strict(tok);
+}
+
+fn parseWblistDomainsAlloc(allocator: std.mem.Allocator, b64_val: []const u8, out: *std.ArrayList([]u8)) !void {
+    if (b64_val.len == 0) return;
+    const decoded = decodeBase64SmartAlloc(allocator, b64_val) catch return;
+    defer allocator.free(decoded);
+    var lines = std.mem.splitScalar(u8, decoded, '\n');
+    while (lines.next()) |raw_line| {
+        var line = std.mem.trimRight(u8, raw_line, "\r");
+        if (std.mem.indexOfScalar(u8, line, '#')) |hash| line = line[0..hash];
+        var toks = std.mem.tokenizeAny(u8, line, " \t");
+        while (toks.next()) |tok| {
+            const lower = try std.ascii.allocLowerString(allocator, tok);
+            defer allocator.free(lower);
+            const stripped = std.mem.trimLeft(u8, lower, "*.");
+            if (isValidWblistDomain(stripped)) {
+                try out.append(allocator, try std.fmt.allocPrint(allocator, "domain:{s}", .{stripped}));
+            }
+        }
+    }
+}
+
+fn parseWblistIpsAlloc(allocator: std.mem.Allocator, b64_val: []const u8, out: *std.ArrayList([]u8)) !void {
+    if (b64_val.len == 0) return;
+    const decoded = decodeBase64SmartAlloc(allocator, b64_val) catch return;
+    defer allocator.free(decoded);
+    var lines = std.mem.splitScalar(u8, decoded, '\n');
+    while (lines.next()) |raw_line| {
+        var line = std.mem.trimRight(u8, raw_line, "\r");
+        if (std.mem.indexOfScalar(u8, line, '#')) |hash| line = line[0..hash];
+        var toks = std.mem.tokenizeAny(u8, line, " \t");
+        while (toks.next()) |tok| {
+            const lower = try std.ascii.allocLowerString(allocator, tok);
+            defer allocator.free(lower);
+            if (isValidWblistIpEntry(lower)) {
+                try out.append(allocator, try allocator.dupe(u8, lower));
+            }
+        }
+    }
+}
+
+fn shuntTargetOutboundTagAlloc(allocator: std.mem.Allocator, target_id: []const u8) ![]u8 {
+    if (std.ascii.eqlIgnoreCase(target_id, "DIRECT")) return try allocator.dupe(u8, "direct");
+    if (std.ascii.eqlIgnoreCase(target_id, "REJECT")) return try allocator.dupe(u8, "reject");
+    return try std.fmt.allocPrint(allocator, "proxy{s}", .{target_id});
+}
+
+fn writeSortedUniqueJsonStringArray(allocator: std.mem.Allocator, writer: anytype, items: []const []const u8) !usize {
+    const copy = try allocator.dupe([]const u8, items);
+    defer allocator.free(copy);
+    std.mem.sort([]const u8, copy, {}, lessThanString);
+    try writer.writeByte('[');
+    var prev: ?[]const u8 = null;
+    var count: usize = 0;
+    for (copy) |s| {
+        if (s.len == 0) continue;
+        if (prev) |p| {
+            if (std.mem.eql(u8, p, s)) continue;
+        }
+        if (count > 0) try writer.writeByte(',');
+        try writeJsonString(writer, s);
+        prev = s;
+        count += 1;
+    }
+    try writer.writeByte(']');
+    return count;
+}
+
+fn shuntArtifactsReadyForIds(allocator: std.mem.Allocator, artifact_dir: []const u8, ids: []const []const u8, expected_config_ts: []const u8) bool {
+    const meta_path = std.fmt.allocPrint(allocator, "{s}/cache.meta", .{artifact_dir}) catch return false;
+    defer allocator.free(meta_path);
+    const meta_content = readFileAllocCompat(allocator, meta_path, 256 * 1024) catch return false;
+    defer allocator.free(meta_content);
+
+    var rev_ok = false;
+    var ts_ok = (expected_config_ts.len == 0 or std.mem.eql(u8, expected_config_ts, "0"));
+    var lines = std.mem.splitScalar(u8, meta_content, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (std.mem.startsWith(u8, line, "gen_rev=")) {
+            if (std.mem.eql(u8, line["gen_rev=".len..], webtest_cache_gen_rev)) rev_ok = true;
+        } else if (!ts_ok and std.mem.startsWith(u8, line, "node_config_ts=")) {
+            if (std.mem.eql(u8, line["node_config_ts=".len..], expected_config_ts)) ts_ok = true;
+        }
+    }
+    if (!rev_ok or !ts_ok) return false;
+
+    for (ids) |id| {
+        const out_path = std.fmt.allocPrint(allocator, "{s}/nodes/{s}_outbounds.json", .{ artifact_dir, id }) catch return false;
+        defer allocator.free(out_path);
+        if (!fileNonEmptyCompat(out_path)) return false;
+    }
+    return true;
+}
+
+fn readNonEmptyLinesAlloc(allocator: std.mem.Allocator, path: []const u8) !std.ArrayList([]u8) {
+    var result = std.ArrayList([]u8){};
+    const content = readFileAllocCompat(allocator, path, 4 * 1024 * 1024) catch return result;
+    defer allocator.free(content);
+    var it = std.mem.splitScalar(u8, content, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trimRight(u8, raw, "\r");
+        if (std.mem.trim(u8, line, " \t").len == 0) continue;
+        try result.append(allocator, try allocator.dupe(u8, line));
+    }
+    return result;
+}
+
+fn resetDirEmpty(path: []const u8) !void {
+    if (std.fs.cwd().openDir(path, .{ .iterate = true })) |dir_const| {
+        var dir = dir_const;
+        defer dir.close();
+        var it = dir.iterate();
+        while (it.next() catch null) |entry| {
+            dir.deleteFile(entry.name) catch {};
+        }
+    } else |_| {
+        try ensureDirExistsCompat(path);
+    }
+}
+
+fn writeNormalizedOutboundFragmentAlloc(allocator: std.mem.Allocator, writer: anytype, raw_fragment: []const u8) !void {
+    const trimmed = std.mem.trim(u8, raw_fragment, " \t\r\n");
+    if (std.mem.indexOf(u8, trimmed, "\"uot\"") == null and std.mem.indexOf(u8, trimmed, "\"udpHop\"") == null) {
+        try writer.writeAll(trimmed);
+        return;
+    }
+    // Wrap fragment (which may contain multiple comma-separated outbound objects) into a JSON array, normalize each
+    const wrapped = try std.fmt.allocPrint(allocator, "[{s}]", .{trimmed});
+    defer allocator.free(wrapped);
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, wrapped, .{}) catch {
+        try writer.writeAll(trimmed);
+        return;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .array) {
+        try writer.writeAll(trimmed);
+        return;
+    }
+    for (parsed.value.array.items, 0..) |*item, idx| {
+        try normalizeRuntimeOutboundValue(parsed.arena.allocator(), item, false);
+        if (idx > 0) try writer.writeAll(",\n");
+        const rendered = try std.json.Stringify.valueAlloc(allocator, item.*, .{});
+        defer allocator.free(rendered);
+        try writer.writeAll(rendered);
+    }
+}
+
+fn runBuildShuntConfig(allocator: std.mem.Allocator, query: QueryOptions) !void {
+    const current_id = query.node_id orelse return error.InvalidArguments;
+    const output_path = query.output_path orelse return error.InvalidArguments;
+    const runtime_dir = query.runtime_dir orelse "/tmp/fancyss_shunt";
+    const backend = query.backend orelse "geodata";
+    const presets_file = query.presets_file orelse "/koolshare/ss/rules_ng2/meta/presets.json";
+    const anytls_conf = query.anytls_conf orelse "/tmp/anytls_shunt.json";
+    const arch_label = query.arch_label orelse "32位";
+    const tuic_limit: usize = if (query.tuic_limit) |s| (std.fmt.parseUnsigned(usize, s, 10) catch 0) else 0;
+    const ssr_limit: usize = if (query.ssr_limit) |s| (std.fmt.parseUnsigned(usize, s, 10) catch 0) else 0;
+    const default_target_in = query.default_target orelse current_id;
+    const eff_default_target = if (default_target_in.len > 0) default_target_in else current_id;
+    const default_is_special = std.ascii.eqlIgnoreCase(eff_default_target, "DIRECT") or std.ascii.eqlIgnoreCase(eff_default_target, "REJECT");
+
+    const stdout = std.fs.File.stdout().deprecatedWriter();
+    const stderr = std.fs.File.stderr().deprecatedWriter();
+
+    const artifact_dir = try std.fmt.allocPrint(allocator, "{s}/runtime_artifacts", .{runtime_dir});
+    defer allocator.free(artifact_dir);
+    const outbound_dir = try std.fmt.allocPrint(allocator, "{s}/outbounds", .{runtime_dir});
+    defer allocator.free(outbound_dir);
+    const active_file = try std.fmt.allocPrint(allocator, "{s}/active_rules.tsv", .{runtime_dir});
+    defer allocator.free(active_file);
+    const targets_file = try std.fmt.allocPrint(allocator, "{s}/target_nodes.txt", .{runtime_dir});
+    defer allocator.free(targets_file);
+    const cache_ids_file = try std.fmt.allocPrint(allocator, "{s}/cache_ids.txt", .{runtime_dir});
+    defer allocator.free(cache_ids_file);
+    const hot_state_file = try std.fmt.allocPrint(allocator, "{s}/hot_reload_state.tsv", .{runtime_dir});
+    defer allocator.free(hot_state_file);
+    const sidecars_wanted_file = try std.fmt.allocPrint(allocator, "{s}/sidecars_wanted.tsv", .{runtime_dir});
+    defer allocator.free(sidecars_wanted_file);
+
+    try ensureDirExistsCompat(runtime_dir);
+
+    // 1. Load all nodes once + read skipd settings in one connection
+    var owned_nodes = std.ArrayList(NodeRecord){};
+    defer {
+        for (owned_nodes.items) |*n| n.deinit(allocator);
+        owned_nodes.deinit(allocator);
+    }
+    var loaded_skipd_nodes: ?[]NodeRecord = null;
+    defer if (loaded_skipd_nodes) |s| freeNodeSlice(allocator, s);
+    var all_nodes: []const NodeRecord = &.{};
+
+    var custom_presets_b64: []u8 = try allocator.dupe(u8, "");
+    defer allocator.free(custom_presets_b64);
+    var white_dom_b64: []u8 = try allocator.dupe(u8, "");
+    defer allocator.free(white_dom_b64);
+    var white_ip_b64: []u8 = try allocator.dupe(u8, "");
+    defer allocator.free(white_ip_b64);
+    var black_dom_b64: []u8 = try allocator.dupe(u8, "");
+    defer allocator.free(black_dom_b64);
+    var black_ip_b64: []u8 = try allocator.dupe(u8, "");
+    defer allocator.free(black_ip_b64);
+    var proxy_newb: []u8 = try allocator.dupe(u8, "");
+    defer allocator.free(proxy_newb);
+    var node_config_ts: []u8 = try allocator.dupe(u8, "");
+    defer allocator.free(node_config_ts);
+
+    if (query.node_json_file) |json_file| {
+        const content = try readFileAllocCompat(allocator, json_file, max_skipd_frame);
+        defer allocator.free(content);
+        var line_it = std.mem.splitScalar(u8, content, '\n');
+        var seq: usize = 1;
+        while (line_it.next()) |raw_line| {
+            const trimmed = std.mem.trim(u8, raw_line, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            var rec = try parseNodeRecordFromRawJson(allocator, trimmed);
+            if (rec.id.len == 0) {
+                allocator.free(rec.id);
+                rec.id = try std.fmt.allocPrint(allocator, "{d}", .{seq});
+            }
+            try owned_nodes.append(allocator, rec);
+            seq += 1;
+        }
+        all_nodes = owned_nodes.items;
+    } else {
+        loaded_skipd_nodes = try loadSchema2Nodes(allocator, query.socket_path);
+        all_nodes = loaded_skipd_nodes.?;
+        if (SkipdClient.connect(query.socket_path)) |client_const| {
+            var client = client_const;
+            defer client.deinit();
+            if (client.getAlloc(allocator, "ss_basic_shunt_custom_presets") catch null) |v| {
+                allocator.free(custom_presets_b64);
+                custom_presets_b64 = v;
+            }
+            if (client.getAlloc(allocator, "ss_wan_white_domain") catch null) |v| {
+                allocator.free(white_dom_b64);
+                white_dom_b64 = v;
+            }
+            if (client.getAlloc(allocator, "ss_wan_white_ip") catch null) |v| {
+                allocator.free(white_ip_b64);
+                white_ip_b64 = v;
+            }
+            if (client.getAlloc(allocator, "ss_wan_black_domain") catch null) |v| {
+                allocator.free(black_dom_b64);
+                black_dom_b64 = v;
+            }
+            if (client.getAlloc(allocator, "ss_wan_black_ip") catch null) |v| {
+                allocator.free(black_ip_b64);
+                black_ip_b64 = v;
+            }
+            if (client.getAlloc(allocator, "ss_basic_proxy_newb") catch null) |v| {
+                allocator.free(proxy_newb);
+                proxy_newb = v;
+            }
+            if (client.getAlloc(allocator, "fss_data_node_config_ts") catch null) |v| {
+                allocator.free(node_config_ts);
+                node_config_ts = v;
+            }
+        } else |_| {}
+    }
+
+    // 2. Gather initial IDs (current_id + default_target + targets.txt)
+    var target_ids = try readNonEmptyLinesAlloc(allocator, targets_file);
+    defer {
+        for (target_ids.items) |s| allocator.free(s);
+        target_ids.deinit(allocator);
+    }
+
+    var raw_ids = std.ArrayList([]const u8){};
+    defer raw_ids.deinit(allocator);
+    try raw_ids.append(allocator, current_id);
+    if (!default_is_special and !containsSliceConst(raw_ids.items, eff_default_target)) {
+        try raw_ids.append(allocator, eff_default_target);
+    }
+    for (target_ids.items) |tid| {
+        const t = std.mem.trim(u8, tid, " \t\r\n");
+        if (t.len == 0) continue;
+        if (!containsSliceConst(raw_ids.items, t)) {
+            try raw_ids.append(allocator, t);
+        }
+    }
+    std.mem.sort([]const u8, raw_ids.items, {}, lessThanString);
+
+    // 3. Expand chain nodes & validate chain pairs
+    var cache_ids = std.ArrayList([]const u8){};
+    defer cache_ids.deinit(allocator);
+    const require_bins = fileExists("/koolshare/bin/xray");
+    for (raw_ids.items) |id| {
+        const idx_opt = findNodeIndexById(all_nodes, id);
+        if (idx_opt) |idx| {
+            const node = all_nodes[idx];
+            if (std.mem.eql(u8, node.type_id, "10")) {
+                const pair = (try resolveChainEndpoints(allocator, node, all_nodes)) orelse {
+                    try stderr.print("错误：链式节点 {s} 引用的前置或落地节点不存在。\n", .{id});
+                    std.process.exit(1);
+                };
+                if (try validateChainPairAlloc(allocator, pair.relay, pair.landing, false, require_bins)) |err_msg| {
+                    defer allocator.free(err_msg);
+                    try stderr.print("错误：链式节点 {s} 校验失败：{s}\n", .{ id, err_msg });
+                    std.process.exit(1);
+                }
+                if (!containsSliceConst(cache_ids.items, pair.relay.id)) {
+                    try cache_ids.append(allocator, pair.relay.id);
+                }
+            }
+        }
+        if (!containsSliceConst(cache_ids.items, id)) {
+            try cache_ids.append(allocator, id);
+        }
+    }
+
+    // Write cache_ids.txt
+    {
+        const ids_blob = try joinIdsWithNewlineAlloc(allocator, cache_ids.items);
+        defer allocator.free(ids_blob);
+        try writeFileAtomic(cache_ids_file, ids_blob);
+    }
+
+    // 4. Validate TUIC / SSR protocol quotas
+    var tuic_count: usize = 0;
+    var ssr_count: usize = 0;
+    for (cache_ids.items) |id| {
+        if (findNodeIndexById(all_nodes, id)) |idx| {
+            if (std.mem.eql(u8, all_nodes[idx].type_id, "7")) tuic_count += 1;
+            if (std.mem.eql(u8, all_nodes[idx].type_id, "1")) ssr_count += 1;
+        }
+    }
+    if (tuic_count > tuic_limit) {
+        if (tuic_limit == 0) {
+            try stderr.print("错误：当前插件版本未包含 tuic-client，不支持 TUIC 节点参与 xray 分流。\n", .{});
+        } else {
+            try stderr.print("错误：当前{s}路由器在 xray 分流模式下最多允许 {d} 个 TUIC 节点参与分流（分流+兜底），当前已选 {d} 个！\n", .{ arch_label, tuic_limit, tuic_count });
+        }
+        std.process.exit(1);
+    }
+    if (ssr_count > ssr_limit) {
+        if (ssr_limit == 0) {
+            try stderr.print("错误：当前插件未找到 rss-local，不支持 SSR 节点参与 xray 分流。\n", .{});
+        } else {
+            try stderr.print("错误：当前{s}路由器在 xray 分流模式下最多允许 {d} 个 SSR 节点参与分流（分流+兜底），当前已选 {d} 个！\n", .{ arch_label, ssr_limit, ssr_count });
+        }
+        std.process.exit(1);
+    }
+
+    // 5. Reuse or materialize shunt runtime artifacts
+    var selected_nodes = std.ArrayList(NodeRecord){};
+    defer selected_nodes.deinit(allocator);
+    for (cache_ids.items) |id| {
+        if (findNodeIndexById(all_nodes, id)) |idx| {
+            try selected_nodes.append(allocator, all_nodes[idx]);
+        }
+    }
+
+    var rebuilt: bool = false;
+    if (!shuntArtifactsReadyForIds(allocator, artifact_dir, cache_ids.items, node_config_ts)) {
+        if (query.node_json_file != null) {
+            try stderr.print("error: runtime artifacts missing in offline --node-json-file mode\n", .{});
+            std.process.exit(1);
+        }
+        _ = try materializeRuntimeArtifactsFresh(allocator, query.socket_path, all_nodes, selected_nodes.items, artifact_dir, .shunt);
+        rebuilt = true;
+    }
+
+    // Verify current_id outbound exists
+    const current_art_path = try std.fmt.allocPrint(allocator, "{s}/nodes/{s}_outbounds.json", .{ artifact_dir, current_id });
+    defer allocator.free(current_art_path);
+    if (!fileNonEmptyCompat(current_art_path)) {
+        try stderr.print("error: missing shunt outbound artifact for current node {s}\n", .{current_id});
+        std.process.exit(1);
+    }
+
+    // 6. Refresh runtime_outbounds symlinks (compatible with hot_reload)
+    try resetDirEmpty(outbound_dir);
+    for (cache_ids.items) |id| {
+        const src = try std.fmt.allocPrint(allocator, "{s}/nodes/{s}_outbounds.json", .{ artifact_dir, id });
+        defer allocator.free(src);
+        if (!fileNonEmptyCompat(src)) continue;
+        const dst = try std.fmt.allocPrint(allocator, "{s}/{s}_outbounds.json", .{ outbound_dir, id });
+        defer allocator.free(dst);
+        std.fs.cwd().deleteFile(dst) catch {};
+        try std.posix.symlink(src, dst);
+    }
+
+    // 7. Prune missing targets from targets.txt & active.tsv if any
+    var pruned: bool = false;
+    var kept_target_set = std.StringHashMap(void).init(allocator);
+    defer kept_target_set.deinit();
+    var kept_targets = std.ArrayList([]const u8){};
+    defer kept_targets.deinit(allocator);
+    for (target_ids.items) |tid| {
+        const t = std.mem.trim(u8, tid, " \t\r\n");
+        if (t.len == 0) continue;
+        const out_p = try std.fmt.allocPrint(allocator, "{s}/nodes/{s}_outbounds.json", .{ artifact_dir, t });
+        defer allocator.free(out_p);
+        if (fileNonEmptyCompat(out_p)) {
+            try kept_target_set.put(t, {});
+            try kept_targets.append(allocator, t);
+        } else {
+            pruned = true;
+        }
+    }
+    var active_lines = try readNonEmptyLinesAlloc(allocator, active_file);
+    defer {
+        for (active_lines.items) |s| allocator.free(s);
+        active_lines.deinit(allocator);
+    }
+    if (pruned) {
+        const tblob = try joinIdsWithNewlineAlloc(allocator, kept_targets.items);
+        defer allocator.free(tblob);
+        try writeFileAtomic(targets_file, tblob);
+
+        var kept_active = std.ArrayList(u8){};
+        defer kept_active.deinit(allocator);
+        var new_active_lines = std.ArrayList([]u8){};
+        for (active_lines.items) |line| {
+            var parts = std.mem.splitScalar(u8, line, '|');
+            _ = parts.next();
+            const tid = parts.next() orelse "";
+            if (std.mem.eql(u8, tid, "DIRECT") or std.mem.eql(u8, tid, "REJECT") or kept_target_set.contains(tid)) {
+                try kept_active.appendSlice(allocator, line);
+                try kept_active.append(allocator, '\n');
+                try new_active_lines.append(allocator, try allocator.dupe(u8, line));
+            }
+        }
+        try writeFileAtomic(active_file, kept_active.items);
+        for (active_lines.items) |s| allocator.free(s);
+        active_lines.deinit(allocator);
+        active_lines = new_active_lines;
+    }
+
+    // 8. Sync /tmp/anytls_shunt.json, sidecars/wanted.tsv, and check non-sidecar helpers
+    var has_helpers: bool = false;
+    {
+        var anytls_buf = std.ArrayList(u8){};
+        defer anytls_buf.deinit(allocator);
+        var anytls_count: usize = 0;
+
+        var wanted_buf = std.ArrayList(u8){};
+        defer wanted_buf.deinit(allocator);
+        const ww = wanted_buf.writer(allocator);
+
+        for (cache_ids.items) |id| {
+            // AnyTLS endpoint
+            const ep_path = try std.fmt.allocPrint(allocator, "{s}/nodes/{s}_anytls_endpoint.json", .{ artifact_dir, id });
+            defer allocator.free(ep_path);
+            if (readFileAllocCompat(allocator, ep_path, 256 * 1024)) |ep_raw| {
+                defer allocator.free(ep_raw);
+                const ep_trim = std.mem.trim(u8, ep_raw, " \t\r\n");
+                if (ep_trim.len > 0) {
+                    if (anytls_count == 0) {
+                        try anytls_buf.appendSlice(allocator, "{\"endpoints\":[");
+                    } else {
+                        try anytls_buf.append(allocator, ',');
+                    }
+                    try anytls_buf.appendSlice(allocator, ep_trim);
+                    anytls_count += 1;
+                }
+            } else |_| {}
+
+            // Meta for TUIC / SSR sidecars and helper start scripts
+            const meta_path = try std.fmt.allocPrint(allocator, "{s}/meta/{s}.meta", .{ artifact_dir, id });
+            defer allocator.free(meta_path);
+            if (readFileAllocCompat(allocator, meta_path, 64 * 1024)) |meta_raw| {
+                defer allocator.free(meta_raw);
+                var ntype: []const u8 = "";
+                var sport: []const u8 = "";
+                var has_start = false;
+                var ml = std.mem.splitScalar(u8, meta_raw, '\n');
+                while (ml.next()) |raw_m| {
+                    const m = std.mem.trim(u8, raw_m, " \t\r");
+                    if (std.mem.startsWith(u8, m, "node_type=") and ntype.len == 0) {
+                        ntype = m["node_type=".len..];
+                    } else if (std.mem.startsWith(u8, m, "start_port=") and sport.len == 0) {
+                        sport = m["start_port=".len..];
+                    } else if (std.mem.eql(u8, m, "has_start=1")) {
+                        has_start = true;
+                    }
+                }
+                if (std.mem.eql(u8, ntype, "7")) {
+                    const conf = try std.fmt.allocPrint(allocator, "{s}/nodes/{s}_tuic.json", .{ artifact_dir, id });
+                    defer allocator.free(conf);
+                    if (fileNonEmptyCompat(conf)) {
+                        try ww.print("tuic\t{s}\t{s}\t{s}\n", .{ id, sport, conf });
+                    }
+                } else if (std.mem.eql(u8, ntype, "1")) {
+                    const conf = try std.fmt.allocPrint(allocator, "{s}/nodes/{s}_ssr.json", .{ artifact_dir, id });
+                    defer allocator.free(conf);
+                    if (fileNonEmptyCompat(conf)) {
+                        try ww.print("ssr\t{s}\t{s}\t{s}\n", .{ id, sport, conf });
+                    }
+                } else if (!std.mem.eql(u8, ntype, "9") and has_start) {
+                    has_helpers = true;
+                }
+            } else |_| {}
+        }
+
+        if (anytls_count > 0) {
+            try anytls_buf.appendSlice(allocator, "]}\n");
+            try writeFileAtomic(anytls_conf, anytls_buf.items);
+        } else {
+            std.fs.cwd().deleteFile(anytls_conf) catch {};
+        }
+        try writeFileAtomic(sidecars_wanted_file, wanted_buf.items);
+    }
+
+    // 9. Write hot_reload_rules.tsv
+    {
+        var hot_buf = std.ArrayList(u8){};
+        defer hot_buf.deinit(allocator);
+        if (active_lines.items.len > 0) {
+            const hw = hot_buf.writer(allocator);
+            for (active_lines.items) |line| {
+                var parts = std.mem.splitScalar(u8, line, '|');
+                const rule_id = parts.next() orelse "";
+                const target_id = parts.next() orelse "";
+                const domain_file = parts.next() orelse "";
+                if (rule_id.len == 0) continue;
+                const base = if (std.mem.endsWith(u8, domain_file, ".domains"))
+                    domain_file[0 .. domain_file.len - ".domains".len]
+                else
+                    domain_file;
+                const ip_file = try std.fmt.allocPrint(allocator, "{s}.ips", .{base});
+                defer allocator.free(ip_file);
+                const geoip_file = try std.fmt.allocPrint(allocator, "{s}.geoips", .{base});
+                defer allocator.free(geoip_file);
+                if (fileNonEmptyCompat(domain_file)) {
+                    try hw.print("fss_{s}_domain|{s}|{s}||||prepend\n", .{ rule_id, target_id, domain_file });
+                }
+                if (fileNonEmptyCompat(ip_file) or fileNonEmptyCompat(geoip_file)) {
+                    try hw.print("fss_{s}_ip|{s}||{s},{s}|||prepend\n", .{ rule_id, target_id, ip_file, geoip_file });
+                }
+            }
+            try hw.print("fss_default|{s}|||||append\n", .{eff_default_target});
+        }
+        try writeFileAtomic(hot_state_file, hot_buf.items);
+    }
+
+    // 10. Parse custom preset IDs and presets.json (for geodata backend)
+    var custom_preset_ids = std.StringHashMap(void).init(allocator);
+    defer {
+        var it = custom_preset_ids.keyIterator();
+        while (it.next()) |k| allocator.free(k.*);
+        custom_preset_ids.deinit();
+    }
+    if (custom_presets_b64.len > 0 and !std.mem.eql(u8, custom_presets_b64, "W10=") and !std.mem.eql(u8, custom_presets_b64, "W10")) {
+        if (decodeBase64SmartAlloc(allocator, custom_presets_b64)) |dec| {
+            defer allocator.free(dec);
+            if (std.json.parseFromSlice(std.json.Value, allocator, dec, .{})) |parsed| {
+                defer parsed.deinit();
+                if (parsed.value == .array) {
+                    for (parsed.value.array.items) |item| {
+                        if (item == .object) {
+                            if (item.object.get("id")) |idv| {
+                                if (idv == .string and idv.string.len > 0) {
+                                    if (!custom_preset_ids.contains(idv.string)) {
+                                        try custom_preset_ids.put(try allocator.dupe(u8, idv.string), {});
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else |_| {}
+        } else |_| {}
+    }
+
+    const PresetAssets = struct {
+        sites: std.ArrayList([]u8),
+        ips: std.ArrayList([]u8),
+    };
+    var preset_map = std.StringHashMap(PresetAssets).init(allocator);
+    defer {
+        var it = preset_map.iterator();
+        while (it.next()) |e| {
+            allocator.free(e.key_ptr.*);
+            for (e.value_ptr.sites.items) |s| allocator.free(s);
+            e.value_ptr.sites.deinit(allocator);
+            for (e.value_ptr.ips.items) |s| allocator.free(s);
+            e.value_ptr.ips.deinit(allocator);
+        }
+        preset_map.deinit();
+    }
+    const use_geodata = std.mem.eql(u8, backend, "geodata");
+    if (use_geodata and active_lines.items.len > 0) {
+        if (readFileAllocCompat(allocator, presets_file, 2 * 1024 * 1024)) |p_raw| {
+            defer allocator.free(p_raw);
+            if (std.json.parseFromSlice(std.json.Value, allocator, p_raw, .{})) |parsed| {
+                defer parsed.deinit();
+                if (parsed.value == .array) {
+                    for (parsed.value.array.items) |item| {
+                        if (item != .object) continue;
+                        const pid_val = item.object.get("id") orelse continue;
+                        if (pid_val != .string or pid_val.string.len == 0) continue;
+                        var sites = std.ArrayList([]u8){};
+                        var ips = std.ArrayList([]u8){};
+                        if (item.object.get("site")) |sv| {
+                            if (sv == .array) {
+                                for (sv.array.items) |a| {
+                                    if (a == .string and a.string.len > 0) {
+                                        try sites.append(allocator, try std.ascii.allocUpperString(allocator, a.string));
+                                    }
+                                }
+                            }
+                        }
+                        if (item.object.get("ip")) |iv| {
+                            if (iv == .array) {
+                                for (iv.array.items) |a| {
+                                    if (a == .string and a.string.len > 0) {
+                                        try ips.append(allocator, try std.ascii.allocUpperString(allocator, a.string));
+                                    }
+                                }
+                            }
+                        }
+                        try preset_map.put(try allocator.dupe(u8, pid_val.string), .{ .sites = sites, .ips = ips });
+                    }
+                }
+            } else |_| {}
+        } else |_| {}
+    }
+
+    // 11. Assemble complete shunt xray.json
+    var out = std.ArrayList(u8){};
+    defer out.deinit(allocator);
+    const w = out.writer(allocator);
+
+    try w.writeAll(
+        \\{
+        \\  "log": {
+        \\    "access": "none",
+        \\    "error": "none",
+        \\    "loglevel": "warning"
+        \\  },
+        \\  "api": {
+        \\    "tag": "api",
+        \\    "services": ["StatsService", "HandlerService", "RoutingService"]
+        \\  },
+        \\  "stats": {},
+        \\  "policy": {
+        \\    "system": {
+        \\      "statsOutboundUplink": true,
+        \\      "statsOutboundDownlink": true
+        \\    }
+        \\  },
+        \\  "inbounds": [
+        \\    {
+        \\      "tag": "socks-in",
+        \\      "port": 23456,
+        \\      "listen": "127.0.0.1",
+        \\      "protocol": "socks",
+        \\      "settings": {
+        \\        "auth": "noauth",
+        \\        "udp": true,
+        \\        "ip": "127.0.0.1"
+        \\      }
+        \\    },
+        \\    {
+        \\      "tag": "tproxy-in",
+        \\      "listen": "0.0.0.0",
+        \\      "port": 3333,
+        \\      "protocol": "dokodemo-door",
+        \\      "settings": {
+        \\        "network": "tcp,udp",
+        \\        "followRedirect": true
+        \\      },
+        \\      "sniffing": {
+        \\        "enabled": true,
+        \\        "destOverride": ["http", "tls"],
+        \\        "routeOnly": true
+        \\      }
+        \\    },
+        \\    {
+        \\      "tag": "api-in",
+        \\      "listen": "127.0.0.1",
+        \\      "port": 10085,
+        \\      "protocol": "dokodemo-door",
+        \\      "settings": {
+        \\        "address": "127.0.0.1"
+        \\      }
+        \\    }
+        \\  ],
+        \\  "outbounds": [
+        \\
+    );
+
+    // Emit outbounds in exact shell order: current_id -> default_target -> targets.txt -> remaining cache_ids.txt -> direct -> reject -> api
+    var emitted_outbounds = std.StringHashMap(void).init(allocator);
+    defer emitted_outbounds.deinit();
+    var outbound_emit_order = std.ArrayList([]const u8){};
+    defer outbound_emit_order.deinit(allocator);
+
+    try outbound_emit_order.append(allocator, current_id);
+    try emitted_outbounds.put(current_id, {});
+    if (!default_is_special and !emitted_outbounds.contains(eff_default_target)) {
+        try outbound_emit_order.append(allocator, eff_default_target);
+        try emitted_outbounds.put(eff_default_target, {});
+    }
+    for (kept_targets.items) |t| {
+        if (!emitted_outbounds.contains(t)) {
+            try outbound_emit_order.append(allocator, t);
+            try emitted_outbounds.put(t, {});
+        }
+    }
+    for (cache_ids.items) |cid| {
+        if (!emitted_outbounds.contains(cid)) {
+            try outbound_emit_order.append(allocator, cid);
+            try emitted_outbounds.put(cid, {});
+        }
+    }
+
+    var emitted_count: usize = 0;
+    for (outbound_emit_order.items) |id| {
+        const p = try std.fmt.allocPrint(allocator, "{s}/nodes/{s}_outbounds.json", .{ artifact_dir, id });
+        defer allocator.free(p);
+        const frag = readFileAllocCompat(allocator, p, 2 * 1024 * 1024) catch continue;
+        defer allocator.free(frag);
+        if (std.mem.trim(u8, frag, " \t\r\n").len == 0) continue;
+        if (emitted_count > 0) try w.writeAll(",\n");
+        try writeNormalizedOutboundFragmentAlloc(allocator, w, frag);
+        emitted_count += 1;
+    }
+    try w.writeAll(",\n        {\"tag\":\"direct\",\"protocol\":\"freedom\",\"settings\":{}}");
+    try w.writeAll(",\n        {\"tag\":\"reject\",\"protocol\":\"blackhole\",\"settings\":{}}");
+    try w.writeAll(",\n        {\"tag\":\"api\",\"protocol\":\"freedom\",\"settings\":{}}\n  ],\n");
+
+    const default_outbound_tag = if (std.ascii.eqlIgnoreCase(eff_default_target, "DIRECT"))
+        try allocator.dupe(u8, "direct")
+    else
+        try std.fmt.allocPrint(allocator, "proxy{s}", .{eff_default_target});
+    defer allocator.free(default_outbound_tag);
+
+    try w.print(
+        \\  "routing": {{
+        \\    "domainStrategy": "AsIs",
+        \\    "rules": [
+        \\      {{"type":"field","ruleTag":"fss_socks_in","inboundTag":["socks-in"],"outboundTag":"proxy{s}"}},
+        \\      {{"type":"field","inboundTag":["api-in"],"outboundTag":"api"}}
+    , .{current_id});
+
+    // Internal policy rules (direct 204 + white domains/IPs + black domains/IPs)
+    {
+        const builtin_direct_204 = [_][]const u8{
+            "full:connectivitycheck.platform.hicloud.com",
+            "full:connectivitycheck.platform.hihonorcloud.com",
+            "full:connectivitycheck.cbg-app.huawei.com",
+            "full:connect.rom.miui.com",
+            "full:wifi.vivo.com.cn",
+            "full:conn1.oppomobile.com",
+            "full:conn2.oppomobile.com",
+            "full:connectivity.samsung.com.cn",
+            "full:www.qualcomm.cn",
+        };
+        var wd = std.ArrayList([]u8){};
+        defer {
+            for (wd.items) |s| allocator.free(s);
+            wd.deinit(allocator);
+        }
+        for (builtin_direct_204) |h| try wd.append(allocator, try allocator.dupe(u8, h));
+        try parseWblistDomainsAlloc(allocator, white_dom_b64, &wd);
+        if (wd.items.len > 0) {
+            const slices = try allocator.alloc([]const u8, wd.items.len);
+            defer allocator.free(slices);
+            for (wd.items, 0..) |s, i| slices[i] = s;
+            try w.writeAll(",\n        {\"type\":\"field\",\"ruleTag\":\"fss_internal_direct_site\",\"domain\":");
+            _ = try writeSortedUniqueJsonStringArray(allocator, w, slices);
+            try w.writeAll(",\"outboundTag\":\"direct\"}");
+        }
+
+        var wi = std.ArrayList([]u8){};
+        defer {
+            for (wi.items) |s| allocator.free(s);
+            wi.deinit(allocator);
+        }
+        try parseWblistIpsAlloc(allocator, white_ip_b64, &wi);
+        if (wi.items.len > 0) {
+            const slices = try allocator.alloc([]const u8, wi.items.len);
+            defer allocator.free(slices);
+            for (wi.items, 0..) |s, i| slices[i] = s;
+            try w.writeAll(",\n        {\"type\":\"field\",\"ruleTag\":\"fss_internal_direct_cidr\",\"ip\":");
+            _ = try writeSortedUniqueJsonStringArray(allocator, w, slices);
+            try w.writeAll(",\"outboundTag\":\"direct\"}");
+        }
+
+        var bd = std.ArrayList([]u8){};
+        defer {
+            for (bd.items) |s| allocator.free(s);
+            bd.deinit(allocator);
+        }
+        if (std.mem.eql(u8, proxy_newb, "1")) {
+            try bd.append(allocator, try allocator.dupe(u8, "domain:bing.com"));
+        }
+        try parseWblistDomainsAlloc(allocator, black_dom_b64, &bd);
+        if (bd.items.len > 0) {
+            const slices = try allocator.alloc([]const u8, bd.items.len);
+            defer allocator.free(slices);
+            for (bd.items, 0..) |s, i| slices[i] = s;
+            try w.writeAll(",\n        {\"type\":\"field\",\"ruleTag\":\"fss_internal_proxy_site\",\"domain\":");
+            _ = try writeSortedUniqueJsonStringArray(allocator, w, slices);
+            try w.print(",\"outboundTag\":\"proxy{s}\"}}", .{current_id});
+        }
+
+        var bi = std.ArrayList([]u8){};
+        defer {
+            for (bi.items) |s| allocator.free(s);
+            bi.deinit(allocator);
+        }
+        try parseWblistIpsAlloc(allocator, black_ip_b64, &bi);
+        if (bi.items.len > 0) {
+            const slices = try allocator.alloc([]const u8, bi.items.len);
+            defer allocator.free(slices);
+            for (bi.items, 0..) |s, i| slices[i] = s;
+            try w.writeAll(",\n        {\"type\":\"field\",\"ruleTag\":\"fss_internal_proxy_cidr\",\"ip\":");
+            _ = try writeSortedUniqueJsonStringArray(allocator, w, slices);
+            try w.print(",\"outboundTag\":\"proxy{s}\"}}", .{current_id});
+        }
+    }
+
+    // Active shunt routing rules
+    var emitted_rules: usize = 0;
+    for (active_lines.items) |line| {
+        var parts = std.mem.splitScalar(u8, line, '|');
+        const rule_id = parts.next() orelse "";
+        const target_id = parts.next() orelse "";
+        const domain_file = parts.next() orelse "";
+        const source_type = parts.next() orelse "";
+        const preset = parts.next() orelse "";
+        if (target_id.len == 0 or domain_file.len == 0) continue;
+
+        const out_tag = try shuntTargetOutboundTagAlloc(allocator, target_id);
+        defer allocator.free(out_tag);
+
+        if (use_geodata and std.mem.eql(u8, source_type, "builtin") and !custom_preset_ids.contains(preset)) {
+            if (preset_map.get(preset)) |pa| {
+                if (pa.sites.items.len > 0) {
+                    try w.print(",\n        {{\"type\":\"field\",\"ruleTag\":\"fss_{s}_domain\",\"domain\":[", .{rule_id});
+                    for (pa.sites.items, 0..) |s, si| {
+                        if (si > 0) try w.writeByte(',');
+                        const ref = try std.fmt.allocPrint(allocator, "geosite:{s}", .{s});
+                        defer allocator.free(ref);
+                        try writeJsonString(w, ref);
+                    }
+                    try w.print("],\"outboundTag\":\"{s}\"}}", .{out_tag});
+                    emitted_rules += 1;
+                }
+                if (pa.ips.items.len > 0) {
+                    try w.print(",\n        {{\"type\":\"field\",\"ruleTag\":\"fss_{s}_ip\",\"ip\":[", .{rule_id});
+                    for (pa.ips.items, 0..) |ip_a, ii| {
+                        if (ii > 0) try w.writeByte(',');
+                        const ref = try std.fmt.allocPrint(allocator, "geoip:{s}", .{ip_a});
+                        defer allocator.free(ref);
+                        try writeJsonString(w, ref);
+                    }
+                    try w.print("],\"outboundTag\":\"{s}\"}}", .{out_tag});
+                    emitted_rules += 1;
+                }
+            }
+            continue;
+        }
+
+        const base = if (std.mem.endsWith(u8, domain_file, ".domains"))
+            domain_file[0 .. domain_file.len - ".domains".len]
+        else
+            domain_file;
+        const ip_file = try std.fmt.allocPrint(allocator, "{s}.ips", .{base});
+        defer allocator.free(ip_file);
+        const geoip_file = try std.fmt.allocPrint(allocator, "{s}.geoips", .{base});
+        defer allocator.free(geoip_file);
+
+        var dom_lines = try readNonEmptyLinesAlloc(allocator, domain_file);
+        defer {
+            for (dom_lines.items) |s| allocator.free(s);
+            dom_lines.deinit(allocator);
+        }
+        if (dom_lines.items.len > 0) {
+            try w.print(",\n        {{\"type\":\"field\",\"ruleTag\":\"fss_{s}_domain\",\"domain\":[", .{rule_id});
+            for (dom_lines.items, 0..) |d, di| {
+                if (di > 0) try w.writeByte(',');
+                try writeJsonString(w, d);
+            }
+            try w.print("],\"outboundTag\":\"{s}\"}}", .{out_tag});
+            emitted_rules += 1;
+        }
+
+        var ip_lines = try readNonEmptyLinesAlloc(allocator, ip_file);
+        defer {
+            for (ip_lines.items) |s| allocator.free(s);
+            ip_lines.deinit(allocator);
+        }
+        var geoip_lines = try readNonEmptyLinesAlloc(allocator, geoip_file);
+        defer {
+            for (geoip_lines.items) |s| allocator.free(s);
+            geoip_lines.deinit(allocator);
+        }
+        if (ip_lines.items.len > 0 or geoip_lines.items.len > 0) {
+            try w.print(",\n        {{\"type\":\"field\",\"ruleTag\":\"fss_{s}_ip\",\"ip\":[", .{rule_id});
+            var first_ip = true;
+            for (ip_lines.items) |ip_l| {
+                if (!first_ip) try w.writeByte(',');
+                first_ip = false;
+                try writeJsonString(w, ip_l);
+            }
+            for (geoip_lines.items) |g_l| {
+                if (!first_ip) try w.writeByte(',');
+                first_ip = false;
+                const ref = try std.fmt.allocPrint(allocator, "geoip:{s}", .{g_l});
+                defer allocator.free(ref);
+                try writeJsonString(w, ref);
+            }
+            try w.print("],\"outboundTag\":\"{s}\"}}", .{out_tag});
+            emitted_rules += 1;
+        }
+    }
+
+    try w.print(
+        \\,
+        \\      {{"type":"field","ruleTag":"fss_default","network":"tcp,udp","outboundTag":"{s}"}}
+        \\    ]
+        \\  }}
+        \\}}
+        \\
+    , .{default_outbound_tag});
+
+    try writeFileAtomic(output_path, out.items);
+
+    // Collect artifact summary counts for logging compatibility
+    const meta_dir = try std.fmt.allocPrint(allocator, "{s}/meta", .{artifact_dir});
+    defer allocator.free(meta_dir);
+    var summary = try collectRuntimeArtifactSummary(allocator, meta_dir, selected_nodes.items, .shunt);
+    defer summary.deinit(allocator);
+
+    try stdout.print("rebuilt={d}\n", .{@as(u8, if (rebuilt) 1 else 0)});
+    try stdout.print("pruned={d}\n", .{@as(u8, if (pruned) 1 else 0)});
+    try stdout.print("helpers={d}\n", .{@as(u8, if (has_helpers) 1 else 0)});
+    try stdout.print("native={d}\n", .{summary.native_count});
+    try stdout.print("shell={d}\n", .{summary.shell_count});
+    try stdout.print("missing={d}\n", .{summary.missing_count});
+    try stdout.print("other={d}\n", .{summary.other_count});
+    try stdout.print("outbounds={d}\n", .{emitted_count});
+    try stdout.print("rules={d}\n", .{emitted_rules});
+}
+
+test "airport-dns-runtime partitions policy, default, other and extracts DNS hosts" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base_dir = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(base_dir);
+    const conf_dir = try std.fmt.allocPrint(allocator, "{s}/conf", .{base_dir});
+    defer allocator.free(conf_dir);
+    const out_dir = try std.fmt.allocPrint(allocator, "{s}/out", .{base_dir});
+    defer allocator.free(out_dir);
+    try ensureDirExistsCompat(conf_dir);
+    try ensureDirExistsCompat(out_dir);
+
+    const list_p = try std.fmt.allocPrint(allocator, "{s}/airport_special.list", .{conf_dir});
+    defer allocator.free(list_p);
+    try writeFileAtomic(list_p, "ap_a\nap_unused\n");
+
+    const conf_a = try std.fmt.allocPrint(allocator, "{s}/ap_a.conf", .{conf_dir});
+    defer allocator.free(conf_a);
+    try writeFileAtomic(
+        conf_a,
+        \\airport_label=AirportA
+        \\preferred_dns_plan=smartdns
+        \\https://dns1.example.com/dns-query
+        \\policy=+.vip.example.org|tls://dot.vip.net@1.2.3.4:853
+        \\policy=exact.vip.example.org|https://9.9.9.9/dns-query
+        \\
+    );
+
+    const doms_p = try std.fmt.allocPrint(allocator, "{s}/domains.txt", .{base_dir});
+    defer allocator.free(doms_p);
+    try writeFileAtomic(
+        doms_p,
+        "ap_a\tn1.default.com\nap_a\thk.vip.example.org\nap_a\texact.vip.example.org\nother_ap\tplain.other.net\n",
+    );
+
+    try runAirportDnsRuntime(allocator, .{
+        .conf_dir = conf_dir,
+        .airport_domains_path = doms_p,
+        .output_dir = out_dir,
+        .current_airport = "ap_a",
+    });
+
+    const p_def = try std.fmt.allocPrint(allocator, "{s}/ss_node_domains_airport_ap_a.txt", .{out_dir});
+    defer allocator.free(p_def);
+    const def_c = try readFileAllocCompat(allocator, p_def, 4096);
+    defer allocator.free(def_c);
+    try std.testing.expectEqualStrings("n1.default.com\n", def_c);
+
+    const p_p1 = try std.fmt.allocPrint(allocator, "{s}/ss_node_domains_airport_ap_a_p1.txt", .{out_dir});
+    defer allocator.free(p_p1);
+    const p1_c = try readFileAllocCompat(allocator, p_p1, 4096);
+    defer allocator.free(p1_c);
+    try std.testing.expectEqualStrings("hk.vip.example.org\n", p1_c);
+
+    const p_p2 = try std.fmt.allocPrint(allocator, "{s}/ss_node_domains_airport_ap_a_p2.txt", .{out_dir});
+    defer allocator.free(p_p2);
+    const p2_c = try readFileAllocCompat(allocator, p_p2, 4096);
+    defer allocator.free(p2_c);
+    try std.testing.expectEqualStrings("exact.vip.example.org\n", p2_c);
+
+    const p_other = try std.fmt.allocPrint(allocator, "{s}/ss_node_domains_other.txt", .{out_dir});
+    defer allocator.free(p_other);
+    const other_c = try readFileAllocCompat(allocator, p_other, 4096);
+    defer allocator.free(other_c);
+    try std.testing.expectEqualStrings("plain.other.net\n", other_c);
+
+    const p_dns = try std.fmt.allocPrint(allocator, "{s}/ss_node_domains_airport_dns.txt", .{out_dir});
+    defer allocator.free(p_dns);
+    const dns_c = try readFileAllocCompat(allocator, p_dns, 4096);
+    defer allocator.free(dns_c);
+    try std.testing.expectEqualStrings("dns1.example.com\ndot.vip.net\n", dns_c);
+}
+
+test "build-shunt-config assembles valid shunt xray.json, sidecars and hot_reload_rules offline" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base_dir = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(base_dir);
+    const rt_dir = try std.fmt.allocPrint(allocator, "{s}/shunt", .{base_dir});
+    defer allocator.free(rt_dir);
+    const art_nodes = try std.fmt.allocPrint(allocator, "{s}/runtime_artifacts/nodes", .{rt_dir});
+    defer allocator.free(art_nodes);
+    const art_meta = try std.fmt.allocPrint(allocator, "{s}/runtime_artifacts/meta", .{rt_dir});
+    defer allocator.free(art_meta);
+    const rules_dir = try std.fmt.allocPrint(allocator, "{s}/rules", .{rt_dir});
+    defer allocator.free(rules_dir);
+    try ensureDirExistsCompat(art_nodes);
+    try ensureDirExistsCompat(art_meta);
+    try ensureDirExistsCompat(rules_dir);
+
+    const gmeta = try std.fmt.allocPrint(allocator, "{s}/runtime_artifacts/cache.meta", .{rt_dir});
+    defer allocator.free(gmeta);
+    const gmeta_body = try std.fmt.allocPrint(allocator, "gen_rev={s}\n", .{webtest_cache_gen_rev});
+    defer allocator.free(gmeta_body);
+    try writeFileAtomic(gmeta, gmeta_body);
+
+    const n1_ob = try std.fmt.allocPrint(allocator, "{s}/1_outbounds.json", .{art_nodes});
+    defer allocator.free(n1_ob);
+    try writeFileAtomic(n1_ob, "{\"tag\":\"proxy1\",\"protocol\":\"trojan\",\"settings\":{\"servers\":[{\"address\":\"a.test\",\"port\":443,\"password\":\"p\"}]}}");
+    const n2_ob = try std.fmt.allocPrint(allocator, "{s}/2_outbounds.json", .{art_nodes});
+    defer allocator.free(n2_ob);
+    try writeFileAtomic(n2_ob, "{\"tag\":\"proxy2\",\"protocol\":\"socks\",\"settings\":{\"servers\":[{\"address\":\"127.0.0.1\",\"port\":24001}]}}");
+    const n2_ep = try std.fmt.allocPrint(allocator, "{s}/2_anytls_endpoint.json", .{art_nodes});
+    defer allocator.free(n2_ep);
+    try writeFileAtomic(n2_ep, "{\"listen\":\"127.0.0.1:24001\",\"server\":\"b.test:443\"}");
+
+    const r1_dom = try std.fmt.allocPrint(allocator, "{s}/r1.domains", .{rules_dir});
+    defer allocator.free(r1_dom);
+    try writeFileAtomic(r1_dom, "domain:openai.com\n");
+
+    const active_p = try std.fmt.allocPrint(allocator, "{s}/active_rules.tsv", .{rt_dir});
+    defer allocator.free(active_p);
+    const active_body = try std.fmt.allocPrint(allocator, "r1|2|{s}|builtin|ai|AI\n", .{r1_dom});
+    defer allocator.free(active_body);
+    try writeFileAtomic(active_p, active_body);
+
+    const targets_p = try std.fmt.allocPrint(allocator, "{s}/target_nodes.txt", .{rt_dir});
+    defer allocator.free(targets_p);
+    try writeFileAtomic(targets_p, "2\n");
+
+    const presets_p = try std.fmt.allocPrint(allocator, "{s}/presets.json", .{base_dir});
+    defer allocator.free(presets_p);
+    try writeFileAtomic(presets_p, "[{\"id\":\"ai\",\"site\":[\"openai\"],\"ip\":[]}]");
+
+    const nodes_p = try std.fmt.allocPrint(allocator, "{s}/nodes.jsonl", .{base_dir});
+    defer allocator.free(nodes_p);
+    try writeFileAtomic(nodes_p, "{\"id\":\"1\",\"type\":\"5\",\"server\":\"a.test\",\"port\":\"443\"}\n{\"id\":\"2\",\"type\":\"9\",\"server\":\"b.test\",\"port\":\"443\"}\n");
+
+    const xray_out = try std.fmt.allocPrint(allocator, "{s}/xray.json", .{base_dir});
+    defer allocator.free(xray_out);
+    const anytls_out = try std.fmt.allocPrint(allocator, "{s}/anytls_shunt.json", .{base_dir});
+    defer allocator.free(anytls_out);
+
+    try runBuildShuntConfig(allocator, .{
+        .node_id = "1",
+        .output_path = xray_out,
+        .default_target = "1",
+        .runtime_dir = rt_dir,
+        .backend = "geodata",
+        .presets_file = presets_p,
+        .anytls_conf = anytls_out,
+        .tuic_limit = "2",
+        .ssr_limit = "3",
+        .node_json_file = nodes_p,
+    });
+
+    const xray_raw = try readFileAllocCompat(allocator, xray_out, 1024 * 1024);
+    defer allocator.free(xray_raw);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, xray_raw, .{});
+    defer parsed.deinit();
+    const outbounds = parsed.value.object.get("outbounds").?.array.items;
+    try std.testing.expectEqual(@as(usize, 5), outbounds.len);
+    try std.testing.expectEqualStrings("proxy1", outbounds[0].object.get("tag").?.string);
+    try std.testing.expectEqualStrings("proxy2", outbounds[1].object.get("tag").?.string);
+    const rules = parsed.value.object.get("routing").?.object.get("rules").?.array.items;
+    var found_ai = false;
+    for (rules) |r| {
+        if (r.object.get("ruleTag")) |rt| {
+            if (std.mem.eql(u8, rt.string, "fss_r1_domain")) {
+                try std.testing.expectEqualStrings("geosite:OPENAI", r.object.get("domain").?.array.items[0].string);
+                try std.testing.expectEqualStrings("proxy2", r.object.get("outboundTag").?.string);
+                found_ai = true;
+            }
+        }
+    }
+    try std.testing.expect(found_ai);
+
+    const anytls_raw = try readFileAllocCompat(allocator, anytls_out, 4096);
+    defer allocator.free(anytls_raw);
+    var ap = try std.json.parseFromSlice(std.json.Value, allocator, anytls_raw, .{});
+    defer ap.deinit();
+    try std.testing.expectEqual(@as(usize, 1), ap.value.object.get("endpoints").?.array.items.len);
 }
