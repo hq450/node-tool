@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.48";
+const app_version = "0.1.49";
 const webtest_cache_gen_rev = "20261216_no_global_tfo";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -2180,9 +2180,8 @@ fn buildSingleXrayConfigAlloc(
     var primary_val = try std.json.parseFromSliceLeaky(std.json.Value, arena, primary_bytes, .{});
     if (primary_val != .object) return error.InvalidOutboundJson;
     try normalizeRuntimeOutboundValue(arena, &primary_val, is_linux_26);
-    if (!is_chain) {
-        try jsonPutString(arena, &primary_val.object, "tag", "proxy");
-    }
+    const primary_tag = try std.fmt.allocPrint(arena, "proxy{s}", .{target_node.id});
+    try jsonPutString(arena, &primary_val.object, "tag", primary_tag);
 
     const extracted_server = extractOutboundServerAddress(primary_val);
     const outbound_server = try allocator.dupe(u8, if (extracted_server.len > 0) extracted_server else target_node.server);
@@ -2209,8 +2208,22 @@ fn buildSingleXrayConfigAlloc(
         \\    "error": "none",
         \\    "loglevel": "none"
         \\  },
+        \\  "api": {
+        \\    "tag": "api",
+        \\    "services": ["HandlerService", "RoutingService"]
+        \\  },
         \\  "inbounds": [
         \\    {
+        \\      "tag": "api-in",
+        \\      "listen": "127.0.0.1",
+        \\      "port": 10085,
+        \\      "protocol": "dokodemo-door",
+        \\      "settings": {
+        \\        "address": "127.0.0.1"
+        \\      }
+        \\    },
+        \\    {
+        \\      "tag": "socks-in",
         \\      "port": 23456,
         \\      "listen": "127.0.0.1",
         \\      "protocol": "socks",
@@ -2221,6 +2234,7 @@ fn buildSingleXrayConfigAlloc(
         \\      }
         \\    },
         \\    {
+        \\      "tag": "redir-in",
         \\      "listen": "0.0.0.0",
         \\      "port": 3333,
         \\      "protocol": "dokodemo-door",
@@ -2229,11 +2243,28 @@ fn buildSingleXrayConfigAlloc(
         \\        "followRedirect": true
         \\      }
         \\    }
-        \\  ]
+        \\  ],
+        \\  "routing": {
+        \\    "rules": [
+        \\      {
+        \\        "type": "field",
+        \\        "inboundTag": ["api-in"],
+        \\        "outboundTag": "api"
+        \\      },
+        \\      {
+        \\        "type": "field",
+        \\        "ruleTag": "fss_default",
+        \\        "network": "tcp,udp",
+        \\        "outboundTag": ""
+        \\      }
+        \\    ]
+        \\  }
         \\}
     ;
     var root = try std.json.parseFromSliceLeaky(std.json.Value, arena, base_template, .{});
     try root.object.put("outbounds", .{ .array = outbounds_arr });
+    const rules_arr = root.object.getPtr("routing").?.object.getPtr("rules").?.array.items;
+    try jsonPutString(arena, &rules_arr[1].object, "outboundTag", primary_tag);
 
     const rendered = try std.json.Stringify.valueAlloc(arena, root, .{ .whitespace = .indent_2 });
     const config_json = try std.fmt.allocPrint(allocator, "{s}\n", .{rendered});
@@ -12014,8 +12045,14 @@ test "buildSingleXrayConfigAlloc covers SS, VMess, VLESS, Trojan, Hysteria2, and
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, res.config_json, .{});
         defer parsed.deinit();
         const out0 = parsed.value.object.get("outbounds").?.array.items[0].object;
-        try std.testing.expectEqualStrings("proxy", out0.get("tag").?.string);
+        try std.testing.expectEqualStrings("proxy1", out0.get("tag").?.string);
         try std.testing.expectEqualStrings("shadowsocks", out0.get("protocol").?.string);
+        const api_obj = parsed.value.object.get("api").?.object;
+        try std.testing.expectEqualStrings("api", api_obj.get("tag").?.string);
+        const rules = parsed.value.object.get("routing").?.object.get("rules").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), rules.len);
+        try std.testing.expectEqualStrings("fss_default", rules[1].object.get("ruleTag").?.string);
+        try std.testing.expectEqualStrings("proxy1", rules[1].object.get("outboundTag").?.string);
         const srv = out0.get("settings").?.object.get("servers").?.array.items[0].object;
         try std.testing.expectEqualStrings("127.0.0.1", srv.get("address").?.string);
         try std.testing.expectEqual(@as(i64, 23555), srv.get("port").?.integer);
@@ -12031,7 +12068,7 @@ test "buildSingleXrayConfigAlloc covers SS, VMess, VLESS, Trojan, Hysteria2, and
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, res.config_json, .{});
         defer parsed.deinit();
         const out0 = parsed.value.object.get("outbounds").?.array.items[0].object;
-        try std.testing.expectEqualStrings("proxy", out0.get("tag").?.string);
+        try std.testing.expectEqualStrings("proxy2", out0.get("tag").?.string);
         const raw = out0.get("streamSettings").?.object.get("rawSettings").?.object;
         try std.testing.expectEqualStrings("http", raw.get("header").?.object.get("type").?.string);
     }
