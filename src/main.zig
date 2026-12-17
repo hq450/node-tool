@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.46";
+const app_version = "0.1.47";
 const webtest_cache_gen_rev = "20261216_no_global_tfo";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -5562,16 +5562,7 @@ fn collectMissingWebtestIds(allocator: std.mem.Allocator, node_dir: []const u8, 
 }
 
 fn buildWebtestNodeArtifactsWithShell(allocator: std.mem.Allocator, ids_file: []const u8, nodes: []const NodeRecord, cache_dir: []const u8, node_dir: []const u8, meta_dir: []const u8, runtime_cfg: WebtestRuntimeConfig, obfs_start_ports: *const std.StringHashMap(u16)) !void {
-    const shell_ids_file = try std.fmt.allocPrint(allocator, "/tmp/node_tool_webtest_shell_ids_{d}.txt", .{std.time.microTimestamp()});
-    defer {
-        std.fs.cwd().deleteFile(shell_ids_file) catch {};
-        allocator.free(shell_ids_file);
-    }
-    var shell_ids = std.ArrayList(u8){};
-    defer shell_ids.deinit(allocator);
-    var shell_reasons = std.StringHashMap([]const u8).init(allocator);
-    defer shell_reasons.deinit();
-
+    _ = cache_dir;
     const ids_content = try readFileAllocCompat(allocator, ids_file, max_skipd_frame);
     defer allocator.free(ids_content);
     var lines = std.mem.splitScalar(u8, ids_content, '\n');
@@ -5587,80 +5578,14 @@ fn buildWebtestNodeArtifactsWithShell(allocator: std.mem.Allocator, ids_file: []
             if (try buildWebtestNodeArtifactNative(allocator, nodes[idx], nodes, node_dir, meta_dir, runtime_cfg, obfs_start_ports)) {
                 continue;
             }
-            try shell_reasons.put(node_id, try webtestNativeFallbackReason(allocator, nodes[idx], nodes, obfs_start_ports.get(node_id)));
-        } else {
-            try shell_reasons.put(node_id, "node_not_found");
         }
-        try shell_ids.appendSlice(allocator, node_id);
-        try shell_ids.append(allocator, '\n');
-    }
-    if (std.mem.trim(u8, shell_ids.items, " \t\r\n").len == 0) return;
-    try writeFileAtomic(shell_ids_file, shell_ids.items);
-
-    const script =
-        "export KSROOT=/koolshare\n" ++
-        ". /koolshare/scripts/ss_base.sh\n" ++
-        ". /koolshare/scripts/ss_webtest.sh >/dev/null 2>&1\n" ++
-        "FSS_WEBTEST_CACHE_DIR=\"$2\"\n" ++
-        "FSS_WEBTEST_CACHE_NODE_DIR=\"$3\"\n" ++
-        "FSS_WEBTEST_CACHE_META_DIR=\"$4\"\n" ++
-        "FSS_WEBTEST_CACHE_INDEX_FILE=\"$2/materialize_index.txt\"\n" ++
-        "FSS_WEBTEST_CACHE_AGG_OUTBOUNDS_FILE=\"$2/all_outbounds.json\"\n" ++
-        "FSS_WEBTEST_CACHE_GLOBAL_META_FILE=\"$2/cache.meta\"\n" ++
-        "WT_NODE_CACHE_DIR=\"$FSS_NODE_JSON_CACHE_DIR\"\n" ++
-        "wt_webtest_cache_prepare_dirs || exit 1\n" ++
-        "wt_init_reserved_ports\n" ++
-        "wt_reset_active_node_env\n" ++
-        "WT_CACHE_START_PORT_MAP_FILE=\"/tmp/node_tool_cache_start_ports.$$\"\n" ++
-        "wt_assign_webtest_cache_start_ports \"$1\" >/dev/null 2>&1 || exit 1\n" ++
-        "worker_threads=$(wt_get_cache_build_threads)\n" ++
-        "printf '%s' \"$worker_threads\" | grep -Eq '^[0-9]+$' || worker_threads=1\n" ++
-        "[ \"$worker_threads\" -gt 0 ] || worker_threads=1\n" ++
-        "worker_fifo=\"/tmp/node_tool_cache_fifo.$$\"\n" ++
-        "fail_file=\"/tmp/node_tool_cache_fail.$$\"\n" ++
-        "rm -f \"$fail_file\"\n" ++
-        "wt_open_fifo_pool \"$worker_threads\" \"$worker_fifo\"\n" ++
-        "worker_pids=\"\"\n" ++
-        "while IFS= read -r node_id; do\n" ++
-        "  [ -n \"$node_id\" ] || continue\n" ++
-        "  read -r _ <&3\n" ++
-        "  {\n" ++
-        "    trap 'echo >&3' EXIT\n" ++
-        "    wt_webtest_cache_build_node \"$node_id\" >/dev/null 2>&1 || {\n" ++
-        "      echo \"$node_id\" >> \"$fail_file\"\n" ++
-        "      fss_clear_webtest_cache_node \"$node_id\" >/dev/null 2>&1\n" ++
-        "    }\n" ++
-        "  } &\n" ++
-        "  worker_pids=\"$worker_pids $!\"\n" ++
-        "done < \"$1\"\n" ++
-        "[ -n \"$worker_pids\" ] && wait $worker_pids\n" ++
-        "wt_close_fifo_pool\n" ++
-        "rm -f \"$WT_CACHE_START_PORT_MAP_FILE\"\n" ++
-        "WT_CACHE_START_PORT_MAP_FILE=\"\"\n" ++
-        "[ ! -s \"$fail_file\" ] || exit 1\n" ++
-        "rm -f \"$fail_file\"\n";
-
-    const result = try std.process.Child.run(.{
-        .allocator = allocator,
-        .argv = &.{ "sh", "-c", script, "sh", shell_ids_file, cache_dir, node_dir, meta_dir },
-        .max_output_bytes = 64 * 1024,
-    });
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-    if (result.term != .Exited or result.term.Exited != 0) {
-        return error.ChildProcessFailed;
-    }
-
-    var shell_lines = std.mem.splitScalar(u8, shell_ids.items, '\n');
-    while (shell_lines.next()) |raw_line| {
-        const node_id = std.mem.trim(u8, raw_line, " \t\r\n");
-        if (node_id.len == 0) continue;
-        const reason = shell_reasons.get(node_id) orelse "native_fallback_unknown";
+        // Native node-tool covers all supported protocols; drop stale artifacts for invalid/unsupported nodes.
+        const out_path = try std.fmt.allocPrint(allocator, "{s}/{s}_outbounds.json", .{ node_dir, node_id });
+        defer allocator.free(out_path);
         const meta_path = try std.fmt.allocPrint(allocator, "{s}/{s}.meta", .{ meta_dir, node_id });
         defer allocator.free(meta_path);
-        if (fileExists(meta_path)) {
-            try upsertMetaValue(meta_path, "builder_reason", reason);
-        }
+        std.fs.cwd().deleteFile(out_path) catch {};
+        std.fs.cwd().deleteFile(meta_path) catch {};
     }
 }
 
