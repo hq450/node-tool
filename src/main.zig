@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const app_version = "0.1.45";
+const app_version = "0.1.46";
 const webtest_cache_gen_rev = "20261216_no_global_tfo";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -37,6 +37,8 @@ const Command = enum {
     reorder,
     plan,
     migrate_legacy,
+    normalize_secrets,
+    node_stamp,
     version,
 };
 
@@ -122,6 +124,8 @@ const QueryOptions = struct {
     node_json_file: ?[]const u8 = null,
     obfs_port: ?[]const u8 = null,
     chain_dir: ?[]const u8 = null,
+    force: bool = false,
+    anytls_only: bool = false,
     socket_path: []const u8 = skipd_socket_path_default,
 };
 
@@ -731,6 +735,12 @@ fn run() !void {
                 return err;
             };
         },
+        .normalize_secrets => {
+            try runNormalizeSecrets(allocator, options.query);
+        },
+        .node_stamp => {
+            try runNodeStamp(allocator, options.query);
+        },
         .prune_export_sources => {
             try runPruneExportSources(allocator, options.query);
         },
@@ -861,6 +871,8 @@ fn parseArgs(args: []const []const u8) !Options {
         if (std.mem.eql(u8, args[1], "reorder")) break :blk Command.reorder;
         if (std.mem.eql(u8, args[1], "plan")) break :blk Command.plan;
         if (std.mem.eql(u8, args[1], "migrate-legacy")) break :blk Command.migrate_legacy;
+        if (std.mem.eql(u8, args[1], "normalize-secrets")) break :blk Command.normalize_secrets;
+        if (std.mem.eql(u8, args[1], "node-stamp")) break :blk Command.node_stamp;
         if (std.mem.eql(u8, args[1], "version")) break :blk Command.version;
         return error.InvalidArguments;
     };
@@ -1068,6 +1080,10 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             query.chain_dir = args[i];
+        } else if (std.mem.eql(u8, arg, "--force")) {
+            query.force = true;
+        } else if (std.mem.eql(u8, arg, "--anytls-only")) {
+            query.anytls_only = true;
         } else if (std.mem.eql(u8, arg, "--socket")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -9415,6 +9431,8 @@ fn printUsage(writer: anytype) !void {
             "  node-tool reorder [options]\n" ++
             "  node-tool plan [options]\n" ++
             "  node-tool migrate-legacy [options]\n" ++
+            "  node-tool normalize-secrets [options]\n" ++
+            "  node-tool node-stamp [options]\n" ++
             "  node-tool version\n",
     );
 }
@@ -9449,6 +9467,8 @@ fn printCommandUsage(command: Command, writer: anytype) !void {
         .reorder => try writer.writeAll("Usage: node-tool reorder [--ids 5,3,1 | --sort name|created|updated|id|protocol] [--source user|subscribe] [--source-tag tag] [--profile-id value] [--airport-identity value] [--group name] [--protocol type] [--name keyword] [--identity value] [--dry-run] [--socket path]\n"),
         .plan => try writer.writeAll("Usage: node-tool plan [--input nodes.jsonl | --stdin] [--mode append|replace] [--reuse-ids] [--source user|subscribe] [--format json|text|shell] [--socket path]\n"),
         .migrate_legacy => try writer.writeAll("Usage: node-tool migrate-legacy [--meta /tmp/legacy_subscribe_sources.tsv] [--dry-run] [--socket path]\n"),
+        .normalize_secrets => try writer.writeAll("Usage: node-tool normalize-secrets [--force] [--anytls-only] [--dry-run] [--socket path]\n"),
+        .node_stamp => try writer.writeAll("Usage: node-tool node-stamp [--id <id> | --ids 1,2,3] [--socket path]\n"),
         .version => try writer.writeAll("Usage: node-tool version\n"),
     }
 }
@@ -12085,4 +12105,312 @@ test "buildSingleXrayConfigAlloc covers SS, VMess, VLESS, Trojan, Hysteria2, and
         try std.testing.expectEqualStrings("proxy10", outs.items[0].object.get("streamSettings").?.object.get("sockopt").?.object.get("dialerProxy").?.string);
         try std.testing.expectEqualStrings("proxy10", outs.items[1].object.get("tag").?.string);
     }
+}
+
+fn isStrictBase64Char(ch: u8) bool {
+    return (ch >= 'A' and ch <= 'Z') or (ch >= 'a' and ch <= 'z') or (ch >= '0' and ch <= '9') or ch == '+' or ch == '/' or ch == '=';
+}
+
+fn isUuidFormat(s: []const u8) bool {
+    if (s.len != 36) return false;
+    for (s, 0..) |ch, idx| {
+        if (idx == 8 or idx == 13 or idx == 18 or idx == 23) {
+            if (ch != '-') return false;
+        } else {
+            const is_hex = (ch >= '0' and ch <= '9') or (ch >= 'a' and ch <= 'f') or (ch >= 'A' and ch <= 'F');
+            if (!is_hex) return false;
+        }
+    }
+    return true;
+}
+
+fn decodeSecretCandidateAlloc(allocator: std.mem.Allocator, value: []const u8, require_uuid: bool) !?[]u8 {
+    if (value.len == 0 or (value.len % 4) != 0) return null;
+    for (value) |ch| {
+        if (!isStrictBase64Char(ch)) return null;
+    }
+    const decoded = decodeBase64StandardAlloc(allocator, value) catch return null;
+    errdefer allocator.free(decoded);
+    if (decoded.len == 0 or std.mem.eql(u8, decoded, value)) {
+        allocator.free(decoded);
+        return null;
+    }
+    if (!std.unicode.utf8ValidateSlice(decoded)) {
+        allocator.free(decoded);
+        return null;
+    }
+    for (decoded) |ch| {
+        if (ch < 0x20 or ch == 0x7f) {
+            allocator.free(decoded);
+            return null;
+        }
+    }
+    const re_encoded = try encodeBase64StandardAlloc(allocator, decoded);
+    defer allocator.free(re_encoded);
+    if (!std.mem.eql(u8, re_encoded, value)) {
+        allocator.free(decoded);
+        return null;
+    }
+    if (require_uuid and !isUuidFormat(decoded)) {
+        allocator.free(decoded);
+        return null;
+    }
+    return decoded;
+}
+
+fn normalizeNodeSecretsJsonAlloc(allocator: std.mem.Allocator, raw_json: []const u8, anytls_only: bool, updated_at: u64, changed_fields_out: *usize) !?[]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var doc = std.json.parseFromSliceLeaky(std.json.Value, arena, raw_json, .{}) catch return null;
+    if (doc != .object) return null;
+
+    var changed: usize = 0;
+    if (!anytls_only) {
+        const fields = [_][]const u8{ "password", "naive_pass" };
+        for (fields) |f| {
+            if (doc.object.get(f)) |val| {
+                if (val == .string and val.string.len > 0) {
+                    if (try decodeSecretCandidateAlloc(arena, val.string, false)) |decoded| {
+                        try doc.object.put(f, .{ .string = decoded });
+                        changed += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    const is_anytls = blk: {
+        const t = doc.object.get("type") orelse break :blk false;
+        break :blk switch (t) {
+            .string => std.mem.eql(u8, t.string, "9"),
+            .integer => t.integer == 9,
+            else => false,
+        };
+    };
+    if (is_anytls) {
+        if (doc.object.get("anytls_pass")) |val| {
+            if (val == .string and val.string.len > 0) {
+                if (try decodeSecretCandidateAlloc(arena, val.string, true)) |decoded| {
+                    try doc.object.put("anytls_pass", .{ .string = decoded });
+                    changed += 1;
+                }
+            }
+        }
+    }
+
+    if (changed == 0) return null;
+    changed_fields_out.* += changed;
+    try doc.object.put("_b64_mode", .{ .string = "raw" });
+    var cur_rev: i64 = 0;
+    if (doc.object.get("_rev")) |rv| {
+        cur_rev = switch (rv) {
+            .integer => rv.integer,
+            .string => std.fmt.parseInt(i64, rv.string, 10) catch 0,
+            else => 0,
+        };
+    }
+    try doc.object.put("_rev", .{ .integer = cur_rev + 1 });
+    try doc.object.put("_updated_at", .{ .integer = @as(i64, @intCast(updated_at)) });
+    return try renderCompactJsonAlloc(allocator, doc);
+}
+
+fn runNormalizeSecrets(allocator: std.mem.Allocator, query: QueryOptions) !void {
+    const stdout = std.fs.File.stdout().deprecatedWriter();
+    var client = try SkipdClient.connect(query.socket_path);
+    defer client.deinit();
+
+    const schema = try dupOrEmpty(allocator, try client.getAlloc(allocator, "fss_data_schema"));
+    defer allocator.free(schema);
+    if (!std.mem.eql(u8, schema, "2")) {
+        try stdout.print("scanned=0 changed_nodes=0 changed_fields=0\n", .{});
+        return;
+    }
+
+    const secret_mode = try dupOrEmpty(allocator, try client.getAlloc(allocator, "fss_data_secret_mode"));
+    defer allocator.free(secret_mode);
+    const effective_anytls_only = query.anytls_only or (!query.force and std.mem.eql(u8, secret_mode, "raw"));
+
+    const nodes = try loadSchema2Nodes(allocator, query.socket_path);
+    defer freeNodeSlice(allocator, nodes);
+
+    const updated_at = nowMs();
+    var changed_nodes: usize = 0;
+    var changed_fields: usize = 0;
+    for (nodes) |node| {
+        if (try normalizeNodeSecretsJsonAlloc(allocator, node.raw_json, effective_anytls_only, updated_at, &changed_fields)) |new_json| {
+            defer allocator.free(new_json);
+            changed_nodes += 1;
+            if (!query.dry_run) {
+                const key = try std.fmt.allocPrint(allocator, "fss_node_{s}", .{node.id});
+                defer allocator.free(key);
+                const encoded = try encodeBase64StandardAlloc(allocator, new_json);
+                defer allocator.free(encoded);
+                try client.setValue(allocator, key, encoded);
+            }
+        }
+    }
+
+    if (!query.dry_run) {
+        if (changed_nodes > 0) {
+            const ts_str = try std.fmt.allocPrint(allocator, "{d}", .{updated_at});
+            defer allocator.free(ts_str);
+            try client.setValue(allocator, "fss_node_catalog_ts", ts_str);
+            try client.setValue(allocator, "fss_node_config_ts", ts_str);
+        }
+        if (!effective_anytls_only) {
+            try client.setValue(allocator, "fss_data_secret_mode", "raw");
+        }
+        try client.setValue(allocator, "fss_data_anytls_pass_raw", "1");
+    }
+
+    try stdout.print("scanned={d} changed_nodes={d} changed_fields={d}\n", .{ nodes.len, changed_nodes, changed_fields });
+}
+
+fn writeSortedCanonicalJson(writer: anytype, val: std.json.Value, allocator: std.mem.Allocator, strip_top_meta: bool) !void {
+    switch (val) {
+        .null => try writer.writeAll("null"),
+        .bool => |b| try writer.writeAll(if (b) "true" else "false"),
+        .integer => |n| try writer.print("{d}", .{n}),
+        .float => |f| try writer.print("{d}", .{f}),
+        .number_string => |s| try writer.writeAll(s),
+        .string => |s| try writeJsonString(writer, s),
+        .array => |arr| {
+            try writer.writeByte('[');
+            for (arr.items, 0..) |item, idx| {
+                if (idx > 0) try writer.writeByte(',');
+                try writeSortedCanonicalJson(writer, item, allocator, false);
+            }
+            try writer.writeByte(']');
+        },
+        .object => |obj| {
+            var keys = std.ArrayList([]const u8){};
+            defer keys.deinit(allocator);
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                const k = entry.key_ptr.*;
+                if (strip_top_meta) {
+                    if (k.len > 0 and k[0] == '_') continue;
+                    if (std.mem.eql(u8, k, "latency") or std.mem.eql(u8, k, "ping")) continue;
+                }
+                try keys.append(allocator, k);
+            }
+            std.mem.sort([]const u8, keys.items, {}, struct {
+                fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                    return std.mem.lessThan(u8, a, b);
+                }
+            }.lessThan);
+            try writer.writeByte('{');
+            for (keys.items, 0..) |k, idx| {
+                if (idx > 0) try writer.writeByte(',');
+                try writeJsonString(writer, k);
+                try writer.writeByte(':');
+                try writeSortedCanonicalJson(writer, obj.get(k).?, allocator, false);
+            }
+            try writer.writeByte('}');
+        },
+    }
+}
+
+fn canonicalNodeJsonForStampAlloc(allocator: std.mem.Allocator, raw_json: []const u8) ![]u8 {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw_json, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidJson;
+    var out = std.ArrayList(u8){};
+    errdefer out.deinit(allocator);
+    try writeSortedCanonicalJson(out.writer(allocator), parsed.value, allocator, true);
+    return try out.toOwnedSlice(allocator);
+}
+
+fn computeNodeStampAlloc(allocator: std.mem.Allocator, node: NodeRecord, all_nodes: []const NodeRecord) ![]u8 {
+    const base_json = try canonicalNodeJsonForStampAlloc(allocator, node.raw_json);
+    defer allocator.free(base_json);
+    if (std.mem.eql(u8, node.type_id, "10")) {
+        if (try resolveChainEndpoints(allocator, node, all_nodes)) |pair| {
+            const r_json = try canonicalNodeJsonForStampAlloc(allocator, pair.relay.raw_json);
+            defer allocator.free(r_json);
+            const l_json = try canonicalNodeJsonForStampAlloc(allocator, pair.landing.raw_json);
+            defer allocator.free(l_json);
+            const combined = try std.fmt.allocPrint(allocator, "{s}|{s}|{s}", .{ base_json, r_json, l_json });
+            defer allocator.free(combined);
+            return try md5Hex32Alloc(allocator, combined);
+        }
+    }
+    return try md5Hex32Alloc(allocator, base_json);
+}
+
+fn runNodeStamp(allocator: std.mem.Allocator, query: QueryOptions) !void {
+    const stdout = std.fs.File.stdout().deprecatedWriter();
+    const nodes = try loadSchema2Nodes(allocator, query.socket_path);
+    defer freeNodeSlice(allocator, nodes);
+
+    if (query.node_id) |single_id| {
+        const idx = findNodeIndexById(nodes, single_id) orelse return error.NodeNotFound;
+        const stamp = try computeNodeStampAlloc(allocator, nodes[idx], nodes);
+        defer allocator.free(stamp);
+        try stdout.print("{s}\n", .{stamp});
+        return;
+    }
+
+    if (query.ids_csv) |csv| {
+        var it = std.mem.splitScalar(u8, csv, ',');
+        while (it.next()) |raw_id| {
+            const id = std.mem.trim(u8, raw_id, " \t\r\n");
+            if (id.len == 0) continue;
+            const idx = findNodeIndexById(nodes, id) orelse continue;
+            const stamp = try computeNodeStampAlloc(allocator, nodes[idx], nodes);
+            defer allocator.free(stamp);
+            try stdout.print("{s}\t{s}\n", .{ id, stamp });
+        }
+        return;
+    }
+
+    for (nodes) |node| {
+        const stamp = try computeNodeStampAlloc(allocator, node, nodes);
+        defer allocator.free(stamp);
+        try stdout.print("{s}\t{s}\n", .{ node.id, stamp });
+    }
+}
+
+test "normalizeNodeSecretsJsonAlloc decodes legacy base64 password and anytls UUID" {
+    const allocator = std.testing.allocator;
+    // "mysecret" -> "bXlzZWNyZXQ="
+    var changed_fields: usize = 0;
+    const out1 = (try normalizeNodeSecretsJsonAlloc(allocator, "{\"type\":\"0\",\"password\":\"bXlzZWNyZXQ=\",\"_rev\":2}", false, 123456, &changed_fields)).?;
+    defer allocator.free(out1);
+    try std.testing.expectEqual(@as(usize, 1), changed_fields);
+    var p1 = try std.json.parseFromSlice(std.json.Value, allocator, out1, .{});
+    defer p1.deinit();
+    try std.testing.expectEqualStrings("mysecret", p1.value.object.get("password").?.string);
+    try std.testing.expectEqualStrings("raw", p1.value.object.get("_b64_mode").?.string);
+    try std.testing.expectEqual(@as(i64, 3), p1.value.object.get("_rev").?.integer);
+
+    // Non-UUID anytls_pass must NOT be touched; valid base64 UUID must be decoded
+    // "11111111-2222-3333-4444-555555555555" -> "MTExMTExMTEtMjIyMi0zMzMzLTQ0NDQtNTU1NTU1NTU1NTU1"
+    var cf2: usize = 0;
+    const out2 = (try normalizeNodeSecretsJsonAlloc(allocator, "{\"type\":\"9\",\"anytls_pass\":\"MTExMTExMTEtMjIyMi0zMzMzLTQ0NDQtNTU1NTU1NTU1NTU1\"}", true, 999, &cf2)).?;
+    defer allocator.free(out2);
+    try std.testing.expectEqual(@as(usize, 1), cf2);
+    var p2 = try std.json.parseFromSlice(std.json.Value, allocator, out2, .{});
+    defer p2.deinit();
+    try std.testing.expectEqualStrings("11111111-2222-3333-4444-555555555555", p2.value.object.get("anytls_pass").?.string);
+
+    // Non-UUID base64 on anytls_pass should return null
+    var cf3: usize = 0;
+    try std.testing.expect((try normalizeNodeSecretsJsonAlloc(allocator, "{\"type\":\"9\",\"anytls_pass\":\"bXlzZWNyZXQ=\"}", true, 999, &cf3)) == null);
+}
+
+test "computeNodeStampAlloc ignores _-prefixed and runtime fields and tracks chain endpoints" {
+    const allocator = std.testing.allocator;
+    var a1 = try parseNodeRecordFromRawJson(allocator, "{\"id\":\"1\",\"type\":\"5\",\"server\":\"a.test\",\"port\":\"443\",\"_rev\":1,\"latency\":\"50\"}");
+    defer a1.deinit(allocator);
+    var a2 = try parseNodeRecordFromRawJson(allocator, "{\"port\":\"443\",\"server\":\"a.test\",\"type\":\"5\",\"id\":\"1\",\"_rev\":9,\"ping\":\"12\"}");
+    defer a2.deinit(allocator);
+    const s1 = try computeNodeStampAlloc(allocator, a1, &.{a1});
+    defer allocator.free(s1);
+    const s2 = try computeNodeStampAlloc(allocator, a2, &.{a2});
+    defer allocator.free(s2);
+    try std.testing.expectEqualStrings(s1, s2);
+    try std.testing.expectEqual(@as(usize, 32), s1.len);
 }
