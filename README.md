@@ -398,15 +398,19 @@ jq '{snapshot:.candidate, queries}' "$work/preview-input.json" | "$work/node-too
 | 操作 | 约定 |
 | --- | --- |
 | `archive-install` | `source` 为 `{"source":"new"}` 或 B05 的 `dbus`、`demo` 输入。已有原始档案优先读取。源文件或 DBus 先存到受限目录，遇到未来版本、损坏或未完成事务拒绝新建替代品 |
-| `archive-seal` | 首次安装后携带 `sourceKey`、`baseRev` 和补完默认键的 `source`，只接受一次。用于识别安装器自身的默认值归一化 |
+| `archive-normalize` | 宿主完成旧键解析、内联转换和 DAT 编译后，在安装锁下分别重建保存版与运行版，核对原修订并移除旧来源副本 |
 | `archive-info`、`archive-load` | 分别读取状态摘要和完整私有档案。`appliedRev=null` 代表尚无已应用版本。`stored` 表示保存版与上次应用版一致，不证明当前服务运行 |
 | `archive-boot` | 需要布尔值 `enabled`。返回 `disabled`、`unapplied` 或 `ready`。仅输出已应用内容及对应槽位，不输出未应用的草稿 |
 | `archive-save`、`archive-discard` | 按 `baseRev` 防止覆盖。提交的 `profiles.rev` 等于基线加一。丢弃时使用已应用内容生成下一修订，防止旧请求再次有效。仅编辑档案时保留暂存上下文 |
-| `archive-diff`、`archive-keep`、`archive-remigrate` | 输入最新 B05 `source`。旧键变化时显示变化键名，选择时带回 `sourceDigest` 与 `baseRev`。该摘要绑定完整来源和上下文。重新迁移仅产生待应用档案 |
+
 
 `shunt_profiles.json`、`shunt_applied.json` 和 `port_slots.json` 为私有文件。先同步 `archive.next`，再依次替换视图，最后写入带校验的 `archive.json` 并清理意图文件。恢复前逐一核对旧内容或候选摘要。正式应用仍走 B24 的运行核验和提交路径。`archive-load`、`load` 和 `archive-boot` 的结果须由可信宿主私下消费，不能直接作为管理 HTTP 接口。调用者需检查 JSON 的 `ok`、`status` 和迁移诊断。
 
 在主仓运行 `python3 -BS scripts/tests/shunt-archive.py "$NODE_TOOL" "$LAB/bin" "$LAB/anyserver"`，以及 `python3 -BS scripts/tests/shunt-storage.py "$NODE_TOOL"`。
+
+### 定制集合与自动迁移（0.1.56）
+
+定制集合在 `customPresets` 中保存 `extra.site`、`extra.ip` 的完整内容摘要及内置标签引用。文件名严格由固定前缀、摘要前 16 位和 DAT 扩展名构成，分类固定为 FSS。文件名不从网页输入读取。带 `extra` 的命名集合编译为两条按 OR 匹配的外部 DAT 引用，DNS 和静态集合按需解析同一份文件。正式升级只从旧档案导入一次，取消手工选择接管入口与退版重迁。
 
 ## 私有备份（B30）
 

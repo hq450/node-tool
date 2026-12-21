@@ -56,8 +56,44 @@ fn validToken(s: Text, extra: Text) bool {
 
 const Format = enum { builtin, lines, encoded };
 
+// Only the private catalog supplies digests. A user cannot supply an
+// Xray asset path or a category expression in the digest.
+pub fn validHash(text: Text) bool {
+    if (text.len != 32) return false;
+    for (text) |ch| if (!std.ascii.isDigit(ch) and !(ch >= 'a' and ch <= 'f')) return false;
+    return true;
+}
+
+fn external(a: Allocator, item: Value, ip: bool) ![]const Text {
+    if (item != .object) return error.InvalidItem;
+    const hash = item.object.get(if (ip) "ip" else "site") orelse return error.InvalidItem;
+    if (hash != .string) return error.InvalidItem;
+    var result: std.ArrayList(Text) = .empty;
+    if (hash.string.len != 0) {
+        if (!validHash(hash.string)) return error.InvalidItem;
+        try result.append(a, try std.mem.concat(a, u8, &.{
+            if (ip) "ext:geoip_extra_" else "ext:geosite_extra_", hash.string[0..16], ".dat:FSS",
+        }));
+    }
+    if (item.object.get(if (ip) "ipRefs" else "siteRefs")) |list| {
+        if (list != .array) return error.InvalidItem;
+        for (list.array.items) |v| {
+            if (v != .string or !validToken(v.string, "._@-")) return error.InvalidItem;
+            try result.append(a, try std.mem.concat(a, u8, &.{ if (ip) "geoip:" else "geosite:", v.string }));
+        }
+    }
+    return result.items;
+}
+
 fn expand(a: Allocator, item: Value, separate: bool) !Result {
     const obj = item.object;
+    if (obj.get("extra")) |extra| {
+        if (!separate or obj.contains("domain_b64") or obj.contains("ip_b64") or obj.contains("domains") or obj.contains("ips")) return error.InvalidItem;
+        const names = try external(a, extra, false);
+        const nets = try external(a, extra, true);
+        if (names.len + nets.len == 0) return error.InvalidItem;
+        return .{ .status = "exact", .domains = names, .ips = nets };
+    }
     const encoded = obj.contains("domain_b64") or obj.contains("ip_b64");
     var custom = separate or encoded;
     var marked_builtin = false;

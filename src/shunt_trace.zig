@@ -272,7 +272,7 @@ fn datMatch(token: Text, q: Query) Match {
 
 fn domainMatch(token: Text, q: Query) Match {
     if (q.domain.len == 0) return if (q.sniffed) .no else .host;
-    if (std.mem.startsWith(u8, token, "geosite:")) return datMatch(token, q);
+    if (std.mem.startsWith(u8, token, "geosite:") or std.mem.startsWith(u8, token, "ext:")) return datMatch(token, q);
     if (std.mem.startsWith(u8, token, "regexp:")) return .regexp;
     if (std.mem.startsWith(u8, token, "keyword:")) return if (std.ascii.indexOfIgnoreCase(q.domain, token[8..]) != null) .yes else .no;
     if (std.mem.startsWith(u8, token, "full:")) return if (std.ascii.eqlIgnoreCase(q.domain, token[5..])) .yes else .no;
@@ -283,7 +283,7 @@ fn domainMatch(token: Text, q: Query) Match {
 
 fn ipMatch(token: Text, q: Query) Match {
     if (q.dest == null) return .address;
-    if (std.mem.startsWith(u8, token, "geoip:")) return datMatch(token, q);
+    if (std.mem.startsWith(u8, token, "geoip:") or std.mem.startsWith(u8, token, "ext:")) return datMatch(token, q);
     return if (q.dest.?.matches(token)) .yes else .no;
 }
 

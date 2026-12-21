@@ -97,7 +97,7 @@ const Builder = struct {
         // blanket port-53 rule would also capture unrelated device traffic.
         try self.add(.{ .ruleTag = "fss_socks_in", .inboundTag = &.{"socks-in"}, .outboundTag = self.main }, "__system__", "socks-in", "socks");
         try self.add(.{ .ruleTag = "fss_api_in", .inboundTag = &.{"api-in"}, .outboundTag = "api" }, "__system__", "api-in", "api");
-        if (p.mainMode == 2) {
+        if (p.mainMode != 7) {
             // C3: no shared/dedicated trees while all mode-7 cards sleep.
             if (p.routing.trees.len != 0 or p.listeners.len > 1) return error.InvalidRoute;
             if (p.listeners.len != 0)
@@ -170,7 +170,7 @@ fn inbounds(a: Allocator, p: *const Plan) ![]const Value {
         .settings = .{ .address = "127.0.0.1" },
     });
     for (p.listeners, rows[2..]) |l, *row| {
-        if (p.mainMode == 2) {
+        if (p.mainMode != 7) {
             if (!l.tcp or !eq(l.inboundTag, "redir-in") or l.port != 3333 or !eq(l.protocol, "current-core")) return error.InvalidRoute;
         } else if (!l.tcp or !l.udp or !l.followRedirect or !l.routeOnly or !eq(l.protocol, "dokodemo-door")) return error.InvalidRoute;
         row.* = try valueOf(a, .{
@@ -240,8 +240,8 @@ pub fn verifyCompiled(a: Allocator, snapshot: Value, compiled: *const planner.Co
         try writer.writeByte('\n');
         return null;
     }
-    if (p.mainMode != 7 and !(cold and p.mainMode == 2 and p.outbounds.len == 1 and
-        eq(p.outbounds[0].nodeId, p.mainId) and ctx.includes(&.{ "ss", "v2ray", "xray", "trojan", "hysteria2" }, p.outbounds[0].protocol) and p.sidecars.len == 0)) return error.Inactive;
+    if (p.mainMode != 7 and !(cold and p.outbounds.len == 1 and
+        eq(p.outbounds[0].nodeId, p.mainId))) return error.Inactive;
     // Release the canonical JSON scratch before rendering the three outputs.
     const plan_digest = blk: {
         var temp = std.heap.ArenaAllocator.init(std.heap.c_allocator);

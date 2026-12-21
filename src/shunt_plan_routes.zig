@@ -289,13 +289,13 @@ const Builder = struct {
             if (!proxy and !od) continue;
             // DNS names compare case-insensitively. Leave the actual Xray
             // expression and DAT identifiers untouched.
-            const token = if (std.mem.startsWith(u8, d, "geosite:")) d else try std.ascii.allocLowerString(self.a, d);
+            const token = if (std.mem.startsWith(u8, d, "geosite:") or std.mem.startsWith(u8, d, "ext:")) d else try std.ascii.allocLowerString(self.a, d);
             if (proxy) try self.ordinary.add(self.a, token, source, t.ipv4, t.ipv6);
             if (od) try self.dynamic.add(self.a, token, source, self.pool4, self.pool6);
         }
         if (!od) return;
         for (e.ip) |ip| {
-            const geo = std.mem.startsWith(u8, ip, "geoip:");
+            const geo = std.mem.startsWith(u8, ip, "geoip:") or std.mem.startsWith(u8, ip, "ext:");
             const colon = std.mem.indexOfScalar(u8, ip, ':') != null;
             const v4 = self.pool4 and (geo or !colon);
             const v6 = self.pool6 and (geo or colon);

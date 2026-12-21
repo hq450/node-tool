@@ -14,7 +14,7 @@ const shunt_ondemand = @import("shunt_ondemand.zig");
 const shunt_preview = @import("shunt_preview.zig");
 const ip_address = @import("ip_address.zig");
 
-const app_version = "0.1.55";
+const app_version = "0.1.56";
 const webtest_cache_gen_rev = "20261216_no_global_tfo";
 const shunt_cache_gen_rev = "20261221_tuic_eager";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
@@ -9830,7 +9830,7 @@ fn printCommandUsage(command: Command, writer: anytype) !void {
         .shunt_dual => try writer.writeAll("Usage: node-tool shunt-dual --output-dir /tmp/private/dual [--file path | --stdin]\n"),
         .shunt_request => try writer.writeAll("Usage: node-tool shunt-request --stdin\n"),
         .shunt_digest => try writer.writeAll("Usage: node-tool shunt-digest --stdin\n"),
-        .shunt_journal => try writer.writeAll("Usage: node-tool shunt-journal --output-dir <private>/shunt-ledger --stdin\nArchive operations: archive-install, archive-info, archive-load, archive-boot, archive-save, archive-discard, archive-diff, archive-keep, archive-remigrate, archive-seal, archive-export, archive-restore\n"),
+        .shunt_journal => try writer.writeAll("Usage: node-tool shunt-journal --output-dir <private>/shunt-ledger --stdin\nArchive operations: archive-install, archive-info, archive-load, archive-boot, archive-save, archive-discard, archive-normalize, archive-export, archive-restore\n"),
         .shunt_ondemand => try writer.writeAll("Usage: node-tool shunt-ondemand --output-dir /tmp/private/ondemand [--bin-dir dir] [--dat-dir dir] [--file path | --stdin]\n"),
         .shunt_bundle => try writer.writeAll("Usage: node-tool shunt-bundle --output-dir /tmp/private/material [--bin-dir dir] [--dat-dir dir] [--file path | --stdin]\n"),
         .shunt_runtime => try writer.writeAll("Usage: node-tool shunt-runtime --output-dir /tmp/private/runtime [--bin-dir path] [--file path | --stdin]\n"),

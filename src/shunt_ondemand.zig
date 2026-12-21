@@ -112,11 +112,21 @@ const Builder = struct {
     fn expand(self: *Builder, selector: Text, site: bool) !Text {
         if (self.cache.get(selector)) |data| return data;
         const prefix: Text = if (site) "geosite:" else "geoip:";
-        const tag = selector[prefix.len..];
+        const ext = starts(u8, selector, "ext:");
+        var filename: Text = if (site) "geosite.dat" else "geoip.dat";
+        var tag = selector[prefix.len..];
+        if (ext) {
+            const marker: Text = if (site) "ext:geosite_extra_" else "ext:geoip_extra_";
+            if (!starts(u8, selector, marker) or selector.len != marker.len + 16 + 8 or
+                !std.mem.endsWith(u8, selector, ".dat:FSS")) return error.BadTag;
+            for (selector[marker.len..][0..16]) |ch| if (!std.ascii.isHex(ch)) return error.BadTag;
+            tag = "FSS";
+            filename = selector[4 .. selector.len - 4];
+        }
         if (tag.len == 0 or tag.len > 255) return error.BadTag;
         for (tag) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "_.-@", c) == null) return error.BadTag;
         const program = try std.fs.path.join(self.a, &.{ self.bins, "geotool" });
-        const path = try std.fs.path.join(self.a, &.{ self.dat, if (site) @as(Text, "geosite.dat") else "geoip.dat" });
+        const path = try std.fs.path.join(self.a, &.{ self.dat, filename });
         const child = try std.process.Child.run(.{ .allocator = std.heap.c_allocator, .argv = &.{ program, if (site) @as(Text, "export") else "geoip-export", "-i", path, "-c", tag }, .max_output_bytes = profile.max_input - self.total });
         defer std.heap.c_allocator.free(child.stderr);
         defer std.heap.c_allocator.free(child.stdout);
@@ -154,7 +164,7 @@ const Builder = struct {
 
     fn domains(self: *Builder, tokens: []const routes.Token, od: bool) !void {
         for (tokens) |t| {
-            if (!starts(u8, t.token, "geosite:")) {
+            if (!starts(u8, t.token, "geosite:") and !starts(u8, t.token, "ext:")) {
                 try self.domain(t.token, od);
                 continue;
             }
@@ -168,7 +178,7 @@ const Builder = struct {
 
     fn networks(self: *Builder, tokens: []const routes.Token) !void {
         for (tokens) |t| {
-            const raw = if (starts(u8, t.token, "geoip:")) try self.expand(t.token, false) else t.token;
+            const raw = if (starts(u8, t.token, "geoip:") or starts(u8, t.token, "ext:")) try self.expand(t.token, false) else t.token;
             var iter = std.mem.tokenizeScalar(u8, raw, '\n');
             while (iter.next()) |entry| {
                 const item = std.mem.trim(u8, entry, " \t\r");

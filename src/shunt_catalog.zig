@@ -169,7 +169,7 @@ fn project(audit: *Audit, gen: Value, side: Text, in: Value, query: Value) !Proj
         const catalog = try required(in, "catalog");
         if (catalog != .object) return error.InvalidCatalog;
         for (catalog.object.keys(), catalog.object.values()) |key, v| {
-            if (!ctx.includes(&.{ "nodes", "presets", "customPresets", "rulesetRev", "catalogRev" }, key)) return error.InvalidCatalog;
+            if (!ctx.includes(&.{ "nodes", "presets", "customPresets", "rulesetRev", "catalogRev", "mainMode", "proxyIpv6", "capabilities", "xrayLists" }, key)) return error.InvalidCatalog;
             if (eq(key, "nodes")) {
                 const nodes = try businessNodes(a, v);
                 const original = try businessNodes(a, try required(old, "nodes"));

@@ -146,7 +146,7 @@ fn compile(a: Allocator, input: Value, output: Text, bins: Text, dat: ?Text, wri
         try writer.writeByte('\n');
         return false;
     }
-    if ((p.mainMode != 7 and p.mainMode != 2) or p.xrayListsDigest.len == 0) return error.InvalidMaterial;
+    if (p.xrayListsDigest.len == 0) return error.InvalidMaterial;
     if (p.resources.ssr > (if (@sizeOf(usize) == 4) @as(usize, 2) else 3) or
         p.resources.tuic > (if (@sizeOf(usize) == 4) @as(usize, 1) else 2)) return error.AbiQuota;
     try executable(a, bins, "xray");

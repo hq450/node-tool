@@ -205,36 +205,6 @@ pub fn reflect(s: Store, h: j.Head) !void {
     var r = (try load(s, root)) orelse return error.Uninitialized;
     try project(s, root, &r, h);
 }
-// Legacy evidence is immutable. Re-run the conversion from the original
-// source, never from the form or from post-install defaults. Only the exact
-// regenerated result may become an editable native v2 profile. An unknown
-// historical IPv6 state requires explicit acknowledgement, not an invented
-// observation. The report and original are retained after attachment.
-fn nativeCandidate(s: Store, r: Archive, lists: Value) !Value {
-    if (!eq(r.origin, "dbus") or r.savedKey != null or r.appliedProfiles != null) return error.InvalidSnapshot;
-    const original = try readBackup(s, "source", r.sourceKey);
-    const converted = try migration.forArchive(s.a, try required(original, "source"));
-    if (!try same(s.a, converted.saved, r.profiles) or
-        !try same(s.a, converted.custom orelse return error.InvalidSnapshot, r.customPresets))
-        return error.RevisionConflict;
-    const issues = try required(converted.report, "issues");
-    for (issues.array.items) |risk| {
-        if (!try ctx.flag(risk, "blocking", true)) continue;
-        const code = try ctx.read(risk, "code", "");
-        if (eq(code, "ipv6_state_unknown")) continue;
-        if (!eq(code, "black_before_white")) return error.InvalidSnapshot;
-        // A priority difference cannot affect an empty pair of user lists.
-        // Do not extend this exception to non-empty or missing lists.
-        for ([_]Text{ "whiteDomains", "whiteCidrs", "blackDomains", "blackCidrs" }) |key| {
-            const items = try required(lists, key);
-            if (items != .array or items.array.items.len != 0) return error.InvalidSnapshot;
-        }
-    }
-    var doc = converted.saved;
-    try doc.object.put("migration_meta", .null);
-    return doc;
-}
-
 pub fn guard(s: Store, state: ?j.Head, op: Text, in: Value) !void {
     var root = try parent(s);
     defer root.dir.close();
@@ -245,13 +215,8 @@ pub fn guard(s: Store, state: ?j.Head, op: Text, in: Value) !void {
         if (r.savedKey != null) return error.RevisionConflict;
         const snap = try required(in, "snapshot");
         const supplied = try required(snap, "profiles");
-        if (eq(r.origin, "dbus") and r.appliedProfiles == null) {
-            if (!try same(s.a, supplied, try nativeCandidate(s, r, try required(snap, "xrayLists"))) or
-                !try same(s.a, try required(snap, "customPresets"), r.customPresets)) return error.RevisionConflict;
-            return;
-        }
         if (!try same(s.a, supplied, r.appliedProfiles orelse r.profiles)) return error.RevisionConflict;
-        if (r.report) |report| if (eq(try ctx.read(report, "status", ""), "review")) return error.ReviewRequired;
+        if ((eq(r.origin, "native") or r.customPresets.array.items.len != 0) and !try same(s.a, try required(snap, "customPresets"), r.appliedCustomPresets orelse r.customPresets)) return error.RevisionConflict;
     }
 }
 
@@ -357,22 +322,6 @@ fn checkBase(in: Value, r: Archive) !void {
     const n = profile.number(try required(in, "baseRev")) orelse return error.RevisionConflict;
     if (n != try revision(r.profiles)) return error.RevisionConflict;
 }
-fn differences(a: Allocator, old: Value, new: Value) !Value {
-    var keys = std.json.Array.init(a);
-    const prev = old.object.get("dbus") orelse Value{ .object = std.json.ObjectMap.init(a) };
-    const next = try required(new, "dbus");
-    for (prev.object.keys()) |key| {
-        if (!next.object.contains(key) or !try same(a, prev.object.get(key).?, next.object.get(key).?)) try keys.append(.{ .string = key });
-    }
-    for (next.object.keys()) |key| if (!prev.object.contains(key)) {
-        try keys.append(.{ .string = key });
-    };
-    return .{ .array = keys };
-}
-// A portable backup is data, never a copied ledger. In particular the
-// source host's limits, executable paths, receipts and occupied ports have
-// no authority over the destination. The caller publishes the staged
-// directory only after it has also checked the node database.
 fn portableContext(s: Store, ref: j.Ref) !Value {
     const gen = try s.validate(ref);
     const snap = try required(gen, "snapshot");
@@ -481,6 +430,64 @@ fn restoreArchive(s: Store, root: Store, in: Value, w: *Writer) !void {
     return respond(w, r, "restored", false);
 }
 
+// One-way conversion under the installer lock. Rebind saved and applied
+// independently, keeping the existing node snapshots and service intent.
+fn rematerialize(s: Store, prior: j.Ref, doc: Value, entries: Value) !j.Ref {
+    const prev = try s.validate(prior);
+    var snap = try required(prev, "snapshot");
+    try snap.object.put("profiles", doc);
+    try snap.object.put("customPresets", entries);
+    return s.generation(try value(s.a, .{ .snapshot = snap, .options = try required(prev, "options") }));
+}
+
+fn normalize(s: Store, root: Store, in: Value, original: Archive, head: ?j.Head, w: *Writer) !void {
+    var r = original;
+    try checkBase(in, r);
+    const a = s.a;
+    r.profiles = try required(in, "profiles");
+    r.appliedProfiles = try required(in, "appliedProfiles");
+    r.customPresets = try required(in, "customPresets");
+    r.appliedCustomPresets = try required(in, "appliedCustomPresets");
+    if (try revision(r.profiles) != try revision(original.profiles) or try revision(r.appliedProfiles.?) != try revision(original.appliedProfiles orelse original.profiles)) return error.RevisionConflict;
+    try pair(a, r);
+    for ([_]Value{ r.customPresets, r.appliedCustomPresets.? }) |list| {
+        const catalog = try @import("shunt_presets.zig").Catalog.init(a, try parsed(a, "[]"), list);
+        for (list.array.items) |item| if (!eq(catalog.resolve(try ctx.read(item, "id", "")).status, "exact")) return error.InvalidCustomPresets;
+    }
+    const ref = try backup(s, "source", try value(a, .{ .source = .{ .source = "new" } }));
+    r.origin = "native";
+    r.sourceKey = ref;
+    r.acceptedKey = ref;
+    r.baseline = null;
+    r.sealed = true;
+    r.report = null;
+    if (head) |prior| {
+        var next = prior;
+        next.applied = try rematerialize(s, prior.applied, r.appliedProfiles.?, r.appliedCustomPresets.?);
+        next.saved = if (eq(prior.applied.key, prior.saved.key)) next.applied else try rematerialize(s, prior.saved, r.profiles, r.customPresets);
+        next.previous = null;
+        r.appliedKey = next.applied.key;
+        r.savedKey = next.saved.key;
+        try s.write("state.json", next);
+        try save(s, root, r);
+        try j.gc(s, next);
+    } else try save(s, root, r);
+    // Old installation backups can contain the complete legacy plaintext.
+    var it = s.dir.iterate();
+    while (try it.next()) |entry| {
+        if (entry.kind != .file) continue;
+        for ([_]Text{ "source", "incoming" }) |prefix| {
+            if (entry.name.len != prefix.len + 70 or !std.mem.startsWith(u8, entry.name, prefix) or entry.name[prefix.len] != '-' or !std.mem.endsWith(u8, entry.name, ".json")) continue;
+            const key = entry.name[prefix.len + 1 ..][0..64];
+            if (eq(key, ref)) continue;
+            for (key) |ch| {
+                if (!std.ascii.isHex(ch)) break;
+            } else try s.dir.deleteFile(entry.name);
+        }
+    }
+    return respond(w, r, "normalized", false);
+}
+
 fn execute(s: Store, in: Value, op: Text, w: *Writer) !void {
     var root = try parent(s);
     defer root.dir.close();
@@ -523,67 +530,35 @@ fn execute(s: Store, in: Value, op: Text, w: *Writer) !void {
             const next = try revision(r.profiles) + 1;
             try prev.object.put("rev", .{ .integer = next });
             try advance(s, root, &r, head, prev, true);
-        } else try advance(s, root, &r, head, try required(in, "profiles"), false);
+        } else {
+            if (in.object.get("customPresets")) |items| {
+                const empty = try parsed(a, "[]");
+                const catalog = try @import("shunt_presets.zig").Catalog.init(a, empty, items);
+                for (items.array.items) |item| if (!eq(catalog.resolve(try ctx.read(item, "id", "")).status, "exact")) return error.InvalidCustomPresets;
+                r.customPresets = items;
+            }
+            try advance(s, root, &r, head, try required(in, "profiles"), false);
+        }
         return respond(w, r, if (eq(op, "save")) "saved" else "discarded", false);
     }
-    const source = try required(in, "source");
-    const db = try dbDigest(a, source);
-    const binding = try digest(a, source);
-    if (eq(op, "candidate")) {
-        if (head != null or !matches(r.baseline, db)) return error.RevisionConflict;
-        return j.reply(w, .{ .ok = true, .profiles = try nativeCandidate(s, r, try required(in, "xrayLists")) });
-    }
-    if (eq(op, "seal")) {
-        try checkBase(in, r);
-        if (r.sealed or !eq(try ctx.read(in, "sourceKey", ""), r.sourceKey)) return error.RevisionConflict;
-        r.baseline = db orelse return error.InvalidSource;
-        r.acceptedKey = try backup(s, "source", try value(a, .{ .source = source }));
-        r.sealed = true;
-        try save(s, root, r);
-        return respond(w, r, "sealed", false);
-    }
-    if (!eq(op, "install") and !eq(op, "diff") and !eq(op, "keep") and !eq(op, "remigrate")) return error.InvalidOperation;
-    if (db == null) {
-        if (!eq(op, "install")) return error.InvalidSource;
-        if (r.baseline != null) return error.InvalidSource;
+    if (eq(op, "normalize")) return normalize(s, root, in, r, head, w);
+    if (eq(op, "install")) {
+        // Prior experimental installations kept an inactive DBus mirror.
+        // Import the latest live source once, before retiring the old editor.
+        if (head == null and r.appliedProfiles == null and eq(r.origin, "dbus") and try revision(r.profiles) == 1) {
+            const source = try required(in, "source");
+            if (eq(try ctx.read(source, "source", ""), "dbus") and !matches(r.baseline, try dbDigest(a, source))) {
+                const imported = try migration.forArchive(a, source);
+                r.profiles = imported.saved;
+                r.customPresets = imported.custom orelse return error.InvalidSnapshot;
+                r.report = imported.report;
+                r.baseline = try dbDigest(a, source);
+                try save(s, root, r);
+            }
+        }
         return respond(w, r, "existing", false);
     }
-    if (matches(r.baseline, db) and eq(op, "install")) {
-        const accepted = try readBackup(s, "source", r.acceptedKey);
-        if (!try same(a, try required(accepted, "source"), source))
-            return j.reply(w, .{ .ok = true, .status = "existing", .contextChanged = true, .message = "旧键相同，节点或规则库上下文有变化，应用前需要重新预览。" });
-        return respond(w, r, "existing", false);
-    }
-    if (!eq(ctx.read(source, "source", "") catch "", "dbus")) return error.InvalidSource;
-    const prior = try readBackup(s, "source", r.acceptedKey);
-    const keys = try differences(a, try required(prior, "source"), source);
-    // The installer may normalize the legacy DBus keys immediately after
-    // this check. Preserve the pre-default source even if no choice is made.
-    if (eq(op, "install")) _ = try backup(s, "incoming", source);
-    if (eq(op, "install") or eq(op, "diff")) {
-        return j.reply(w, .{ .ok = true, .status = @as(Text, if (matches(r.baseline, db)) "existing" else "legacy_changed"), .baseRev = try revision(r.profiles), .sourceDigest = binding, .legacySourceDigest = db, .previousDigest = r.baseline, .changedKeys = keys, .choices = .{ "keep", "remigrate", "diff" } });
-    }
-    try checkBase(in, r);
-    if (!eq(try ctx.read(in, "sourceDigest", ""), binding)) return error.RevisionConflict;
-    if (matches(r.baseline, db)) return respond(w, r, "existing", false);
-    const key = try backup(s, "source", try value(a, .{ .source = source }));
-    _ = try backup(s, "prior", try value(a, r));
-    r.acceptedKey = key;
-    r.baseline = db;
-    r.sealed = true;
-    if (eq(op, "keep")) {
-        try save(s, root, r);
-        return respond(w, r, "kept", false);
-    }
-    const imported = try migration.forArchive(a, source);
-    var doc = imported.saved;
-    try doc.object.put("rev", .{ .integer = try revision(r.profiles) + 1 });
-    r.customPresets = imported.custom.?;
-    r.report = imported.report;
-    r.sourceKey = key;
-    r.origin = "dbus";
-    try advance(s, root, &r, head, doc, false);
-    return respond(w, r, "remigrated", false);
+    return error.InvalidOperation;
 }
 pub fn run(s: Store, in: Value, op: Text, w: *Writer) !void {
     execute(s, in, op, w) catch |err| {
