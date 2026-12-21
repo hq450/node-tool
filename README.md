@@ -513,6 +513,12 @@ Ubuntu 可运行 `python3 -BS scripts/tests/shunt-tcp4.py "$NODE_TOOL" "$XRAY"`�
 
 沿用 B11 的 0700 父目录规则。输出 `helper-N.json`、`xray-request.json` 及最后的 `runtime.json`。前两类含私有节点配置和凭据，禁止公开、打印或加入分发。标准输出仅含运行摘要。将 `xray-request.json` 交给 `shunt-xray`，宿主核对核心、旁路监听和实际连接后再提交。
 
+## TUIC 旁路启动与测速
+
+`shunt` 运行产物、单节点链式前置和高级分流使用 `lazy=false`。随包 TUIC 2.2.0 在初次 QUIC 建联后开放 SOCKS 监听。宿主应按进程与端口核对就绪，首次建联可比单纯绑定监听慢数秒。监听就绪不能代替服务端认证与实际转发验证。
+
+`webtest` 运行产物沿用按需连接。分流缓存修订和 TUIC 旁路复用标识单独更新，避免复用带有旧启动策略的配置。未修改订阅原文及用户节点。主仓可用 `scripts/tests/tuic-shunt-startup.sh` 对照旧版分流启动器的等待、端口归属和清理。
+
 ## 正式宿主合并生成（B33）
 
 `shunt-bundle` 供持有写锁的宿主使用。输入为 `shunt-runtime` 使用的 `snapshot`、`leases`、`availablePorts`，另加 `ingress`。后者仅含 `bridge`（`br` 加 1 到 4 位数字）及 `id`（12 位十六进制标识）。宿主仍须核对授权网桥、实际占用和进程归属。可用 `--bin-dir`、`--dat-dir` 指定本机工具与规则目录。

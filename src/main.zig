@@ -14,8 +14,9 @@ const shunt_ondemand = @import("shunt_ondemand.zig");
 const shunt_preview = @import("shunt_preview.zig");
 const ip_address = @import("ip_address.zig");
 
-const app_version = "0.1.53";
+const app_version = "0.1.54";
 const webtest_cache_gen_rev = "20261216_no_global_tfo";
+const shunt_cache_gen_rev = "20261221_tuic_eager";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
 const skipd_header_prefix = 16;
@@ -502,6 +503,7 @@ const WebtestRuntimeConfig = struct {
     resolv_mode: []u8,
     resolver: []u8,
     capture: ?*ShuntMaterial = null,
+    profile: RuntimeArtifactProfile = .webtest,
 
     fn emit(self: WebtestRuntimeConfig, a: std.mem.Allocator, path: []const u8, bytes: []const u8) !void {
         const sink = self.capture orelse return writeFileAtomic(path, bytes);
@@ -2257,6 +2259,8 @@ fn runBuildConfig(allocator: std.mem.Allocator, query: QueryOptions) !void {
     else
         null;
 
+    // A single-node chain can itself use a TUIC relay.
+    if (query.chain_dir != null) runtime_cfg.profile = .shunt;
     var result = buildSingleXrayConfigAlloc(
         allocator,
         target_node,
@@ -5764,6 +5768,7 @@ fn materializeRuntimeArtifactsFresh(allocator: std.mem.Allocator, socket_path: [
 
     var runtime_cfg = try loadWebtestRuntimeConfig(allocator, socket_path);
     defer runtime_cfg.deinit(allocator);
+    runtime_cfg.profile = profile;
     var obfs_start_ports = try buildWebtestObfsStartPortMap(allocator, ids_file, all_nodes, paths.index_file);
     defer obfs_start_ports.deinit();
     try buildWebtestNodeArtifactsWithShell(allocator, ids_file, all_nodes, paths.root_dir, paths.node_dir, paths.meta_dir, runtime_cfg, &obfs_start_ports);
@@ -6084,7 +6089,7 @@ pub fn shuntLeaf(a: std.mem.Allocator, raw: std.json.Value, port: ?u16) !ShuntMa
     defer ports.deinit();
     if (port) |p| try ports.put(node.id, p);
     var result = ShuntMaterial{};
-    const cfg = WebtestRuntimeConfig{ .linux_ver = &.{}, .resolv_mode = &.{}, .resolver = &.{}, .capture = &result };
+    const cfg = WebtestRuntimeConfig{ .linux_ver = &.{}, .resolv_mode = &.{}, .resolver = &.{}, .capture = &result, .profile = .shunt };
     if (node.retired_transport or node.server.len == 0 or node.port.len == 0 or
         !try buildWebtestLeafNodeArtifactNative(a, node, "", "", cfg, &ports)) return error.InvalidMaterial;
     if (result.outbound == null or (result.helper != null) != (port != null)) return error.InvalidMaterial;
@@ -6198,7 +6203,7 @@ fn webtestNativeFallbackReason(allocator: std.mem.Allocator, node: NodeRecord, a
         if (obfs_start_port == null) return "tuic_port_unavailable";
         const listen_probe = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{obfs_start_port.?});
         defer allocator.free(listen_probe);
-        const normalized = buildTuicShuntRuntimeJsonAlloc(allocator, tuic_raw.?, listen_probe) catch return "tuic_json_invalid";
+        const normalized = buildTuicRuntimeJsonAlloc(allocator, tuic_raw.?, listen_probe, .webtest) catch return "tuic_json_invalid";
         if (normalized == null) return "tuic_json_invalid";
         allocator.free(normalized.?);
         return "native_supported";
@@ -7423,7 +7428,7 @@ fn extractTuicConfigJsonAlloc(allocator: std.mem.Allocator, raw_json: []const u8
     }
 }
 
-fn buildTuicShuntRuntimeJsonAlloc(allocator: std.mem.Allocator, tuic_raw: []const u8, listen_addr: []const u8) !?[]u8 {
+fn buildTuicRuntimeJsonAlloc(allocator: std.mem.Allocator, tuic_raw: []const u8, listen_addr: []const u8, profile: RuntimeArtifactProfile) !?[]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -7483,7 +7488,9 @@ fn buildTuicShuntRuntimeJsonAlloc(allocator: std.mem.Allocator, tuic_raw: []cons
     try local_obj.put("server", .{ .string = try arena.dupe(u8, listen_addr) });
     try out_obj.put("local", .{ .object = local_obj });
     try out_obj.put("log_level", .{ .string = "warn" });
-    try out_obj.put("lazy", .{ .bool = true });
+    // Persistent sidecars must finish initial connection setup before the
+    // host publishes their SOCKS listener. Batch probes stay demand-driven.
+    try out_obj.put("lazy", .{ .bool = profile == .webtest });
 
     const compact = try renderCompactJsonAlloc(allocator, .{ .object = out_obj });
     return compact;
@@ -7500,7 +7507,7 @@ fn buildWebtestTuicNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
     const listen_addr = try std.fmt.allocPrint(allocator, "127.0.0.1:{s}", .{port_text});
     defer allocator.free(listen_addr);
 
-    const tuic_conf = (try buildTuicShuntRuntimeJsonAlloc(allocator, tuic_raw.?, listen_addr)) orelse return false;
+    const tuic_conf = (try buildTuicRuntimeJsonAlloc(allocator, tuic_raw.?, listen_addr, runtime_cfg.profile)) orelse return false;
     defer allocator.free(tuic_conf);
 
     const out_path = try std.fmt.allocPrint(allocator, "{s}/{s}_outbounds.json", .{ node_dir, node.id });
@@ -7925,7 +7932,7 @@ fn writeWebtestGlobalMeta(allocator: std.mem.Allocator, socket_path: []const u8,
     defer allocator.free(linux_ver);
 
     const content = try std.fmt.allocPrint(allocator, "cache_rev=1\n" ++
-        "gen_rev=" ++ webtest_cache_gen_rev ++ "\n" ++
+        "gen_rev={s}\n" ++
         "profile={s}\n" ++
         "linux_ver={s}\n" ++
         "server_resolv_mode={s}\n" ++
@@ -7934,6 +7941,7 @@ fn writeWebtestGlobalMeta(allocator: std.mem.Allocator, socket_path: []const u8,
         "xray_count={d}\n" ++
         "xray_ids_md5={s}\n" ++
         "built_at={d}\n", .{
+        if (std.mem.eql(u8, profile, "shunt")) shunt_cache_gen_rev else webtest_cache_gen_rev,
         profile,
         linux_ver,
         if (std.mem.eql(u8, resolv_mode_raw, "2")) "2" else "1",
@@ -10102,18 +10110,18 @@ test "SS HTTP obfs emits the simple-obfs upgrade headers with optional Host" {
     }
 }
 
-test "TUIC shunt runtime JSON normalizes legacy relay and 2.x configs with lazy listen" {
+test "TUIC shunt connects eagerly while webtest keeps lazy startup for both input formats" {
     const a = std.testing.allocator;
     const legacy =
         \\{"relay":{"server":"dc9.sadog.me:28443","uuid":"u","password":"p","skip_cert_verify":"true","startup_mode":"eager","ip":""},"extra":"drop"}
     ;
-    const out1 = (try buildTuicShuntRuntimeJsonAlloc(a, legacy, "127.0.0.1:24567")).?;
+    const out1 = (try buildTuicRuntimeJsonAlloc(a, legacy, "127.0.0.1:24567", .shunt)).?;
     defer a.free(out1);
     const p1 = try std.json.parseFromSlice(std.json.Value, a, out1, .{});
     defer p1.deinit();
     try std.testing.expect(p1.value.object.get("extra") == null);
     try std.testing.expectEqualStrings("127.0.0.1:24567", p1.value.object.get("local").?.object.get("server").?.string);
-    try std.testing.expect(p1.value.object.get("lazy").?.bool);
+    try std.testing.expect(!p1.value.object.get("lazy").?.bool);
     const r1 = p1.value.object.get("relay").?.object;
     try std.testing.expect(r1.get("skip_cert_verify").?.bool);
     try std.testing.expect(r1.get("startup_mode") == null);
@@ -10122,13 +10130,20 @@ test "TUIC shunt runtime JSON normalizes legacy relay and 2.x configs with lazy 
     const native =
         \\{"server":"dc9.sadog.me:28443","uuid":"u","password":"p","ip":"","tls":{"sni":"dc9.sadog.me","alpn":["h3"]},"backend":{"mode":"quinn"}}
     ;
-    const out2 = (try buildTuicShuntRuntimeJsonAlloc(a, native, "127.0.0.1:24568")).?;
+    const out2 = (try buildTuicRuntimeJsonAlloc(a, native, "127.0.0.1:24568", .shunt)).?;
     defer a.free(out2);
     const p2 = try std.json.parseFromSlice(std.json.Value, a, out2, .{});
     defer p2.deinit();
     try std.testing.expect(p2.value.object.get("ip") == null);
     try std.testing.expectEqualStrings("127.0.0.1:24568", p2.value.object.get("local").?.object.get("server").?.string);
-    try std.testing.expect(p2.value.object.get("lazy").?.bool);
+    try std.testing.expect(!p2.value.object.get("lazy").?.bool);
+    for ([_][]const u8{ legacy, native }) |raw| {
+        const webtest = (try buildTuicRuntimeJsonAlloc(a, raw, "127.0.0.1:24569", .webtest)).?;
+        defer a.free(webtest);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, webtest, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("lazy").?.bool);
+    }
 }
 
 test "Hysteria2 finalmask emits modern udphop and merges optional hy2_fm overlay" {
@@ -13701,7 +13716,7 @@ fn shuntArtifactsReadyForIds(allocator: std.mem.Allocator, artifact_dir: []const
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (std.mem.startsWith(u8, line, "gen_rev=")) {
-            if (std.mem.eql(u8, line["gen_rev=".len..], webtest_cache_gen_rev)) rev_ok = true;
+            if (std.mem.eql(u8, line["gen_rev=".len..], shunt_cache_gen_rev)) rev_ok = true;
         } else if (!ts_ok and std.mem.startsWith(u8, line, "node_config_ts=")) {
             if (std.mem.eql(u8, line["node_config_ts=".len..], expected_config_ts)) ts_ok = true;
         }
@@ -14647,7 +14662,7 @@ test "build-shunt-config assembles valid shunt xray.json, sidecars and hot_reloa
 
     const gmeta = try std.fmt.allocPrint(allocator, "{s}/runtime_artifacts/cache.meta", .{rt_dir});
     defer allocator.free(gmeta);
-    const gmeta_body = try std.fmt.allocPrint(allocator, "gen_rev={s}\n", .{webtest_cache_gen_rev});
+    const gmeta_body = try std.fmt.allocPrint(allocator, "gen_rev={s}\n", .{shunt_cache_gen_rev});
     defer allocator.free(gmeta_body);
     try writeFileAtomic(gmeta, gmeta_body);
 

@@ -107,7 +107,10 @@ fn fingerprint(a: Allocator, g: Group, nodes: std.StringHashMapUnmanaged(*Value)
         for ([_]Text{ "configDigest", "name", "icon", "mode", "_rev", "_updated_at" }) |k| _ = cfg.object.orderedRemove(k);
         try parts.append(a, try migration.canonicalDigest(a, cfg));
     }
-    return auth.hash(a, .{ "shunt-helper-v1", g.key, parts.items });
+    // A lease issued for a listener that could still be cold is not proof
+    // of readiness under the new policy. Leave unrelated leases reusable.
+    const version: Text = if (eq(g.protocol, "tuic")) "shunt-tuic-eager-v2" else "shunt-helper-v1";
+    return auth.hash(a, .{ version, g.key, parts.items });
 }
 
 fn reuse(pool: *Pool, g: *Group, leases: Value) !void {
