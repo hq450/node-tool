@@ -205,15 +205,52 @@ pub fn reflect(s: Store, h: j.Head) !void {
     var r = (try load(s, root)) orelse return error.Uninitialized;
     try project(s, root, &r, h);
 }
+// Legacy evidence is immutable. Re-run the conversion from the original
+// source, never from the form or from post-install defaults. Only the exact
+// regenerated result may become an editable native v2 profile. An unknown
+// historical IPv6 state requires explicit acknowledgement, not an invented
+// observation. The report and original are retained after attachment.
+fn nativeCandidate(s: Store, r: Archive, lists: Value) !Value {
+    if (!eq(r.origin, "dbus") or r.savedKey != null or r.appliedProfiles != null) return error.InvalidSnapshot;
+    const original = try readBackup(s, "source", r.sourceKey);
+    const converted = try migration.forArchive(s.a, try required(original, "source"));
+    if (!try same(s.a, converted.saved, r.profiles) or
+        !try same(s.a, converted.custom orelse return error.InvalidSnapshot, r.customPresets))
+        return error.RevisionConflict;
+    const issues = try required(converted.report, "issues");
+    for (issues.array.items) |risk| {
+        if (!try ctx.flag(risk, "blocking", true)) continue;
+        const code = try ctx.read(risk, "code", "");
+        if (eq(code, "ipv6_state_unknown")) continue;
+        if (!eq(code, "black_before_white")) return error.InvalidSnapshot;
+        // A priority difference cannot affect an empty pair of user lists.
+        // Do not extend this exception to non-empty or missing lists.
+        for ([_]Text{ "whiteDomains", "whiteCidrs", "blackDomains", "blackCidrs" }) |key| {
+            const items = try required(lists, key);
+            if (items != .array or items.array.items.len != 0) return error.InvalidSnapshot;
+        }
+    }
+    var doc = converted.saved;
+    try doc.object.put("migration_meta", .null);
+    return doc;
+}
+
 pub fn guard(s: Store, state: ?j.Head, op: Text, in: Value) !void {
     var root = try parent(s);
     defer root.dir.close();
     var r = (try load(s, root)) orelse return error.Uninitialized;
     if (state) |h| try project(s, root, &r, h);
-    if (eq(op, "begin") and r.report != null and eq(try ctx.read(r.report.?, "status", ""), "review")) return error.ReviewRequired;
+    if (eq(op, "begin") and r.savedKey == null and r.report != null and eq(try ctx.read(r.report.?, "status", ""), "review")) return error.ReviewRequired;
     if (eq(op, "init")) {
         if (r.savedKey != null) return error.RevisionConflict;
-        if (!try same(s.a, try required(try required(in, "snapshot"), "profiles"), r.appliedProfiles orelse r.profiles)) return error.RevisionConflict;
+        const snap = try required(in, "snapshot");
+        const supplied = try required(snap, "profiles");
+        if (eq(r.origin, "dbus") and r.appliedProfiles == null) {
+            if (!try same(s.a, supplied, try nativeCandidate(s, r, try required(snap, "xrayLists"))) or
+                !try same(s.a, try required(snap, "customPresets"), r.customPresets)) return error.RevisionConflict;
+            return;
+        }
+        if (!try same(s.a, supplied, r.appliedProfiles orelse r.profiles)) return error.RevisionConflict;
         if (r.report) |report| if (eq(try ctx.read(report, "status", ""), "review")) return error.ReviewRequired;
     }
 }
@@ -492,6 +529,10 @@ fn execute(s: Store, in: Value, op: Text, w: *Writer) !void {
     const source = try required(in, "source");
     const db = try dbDigest(a, source);
     const binding = try digest(a, source);
+    if (eq(op, "candidate")) {
+        if (head != null or !matches(r.baseline, db)) return error.RevisionConflict;
+        return j.reply(w, .{ .ok = true, .profiles = try nativeCandidate(s, r, try required(in, "xrayLists")) });
+    }
     if (eq(op, "seal")) {
         try checkBase(in, r);
         if (r.sealed or !eq(try ctx.read(in, "sourceKey", ""), r.sourceKey)) return error.RevisionConflict;

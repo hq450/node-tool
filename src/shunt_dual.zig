@@ -1,4 +1,4 @@
-//! B15: both families of one verified plan, restricted to a private lab link.
+//! Project both families for a confirmed bridge or an isolated B15 scope.
 //! Do not use the IPv4 source selector for IPv6, including legacy IP+MAC.
 const std = @import("std");
 const ctx = @import("shunt_plan_context.zig");
@@ -55,7 +55,8 @@ fn tcpBranch(a: Allocator, policy: *udp.Policy, table: *tcp.Table, row: Row, e: 
 
 fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, s: tcp.Scope, six: bool, sources: []const Text, target: Text, ports: []const u16) !Family {
     const family: Text = if (six) "6" else "4";
-    const base = try fmt(a, "F15{s}_{s}", .{ family, s.id });
+    const managed = sources.len == 0;
+    const base = try fmt(a, "{s}{s}_{s}", .{ if (managed) @as(Text, "FSH") else "F15", family, s.id });
     var policy = udp.Policy{ .prefix = base, .six = six };
     var n = tcp.Table{ .a = a, .table = "nat" };
     var m = tcp.Table{ .a = a, .table = "mangle" };
@@ -85,6 +86,29 @@ fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, s: tcp.Scop
         try n.rule(nc, try fmt(a, "{s}-j {s}", .{ src, r.nat }), false);
         try m.rule(mc, try fmt(a, "{s}-j {s}", .{ src, r.mangle }), false);
         try f.rule(fc, try fmt(a, "{s}-g {s}", .{ src, r.filter }), false);
+    }
+    if (managed) {
+        // DNS classification uses these sets even if a gate omits them.
+        for ([_]Text{ "gfwlist", "white_list", "black_list" }) |logical| {
+            const item = try policy.sets.getOrPut(a, logical);
+            if (!item.found_existing) item.value_ptr.* = try fmt(a, "{s}_s{d}", .{ base, item.index });
+        }
+        // An explicit ingress bridge is mandatory. Never intercept router
+        // OUTPUT, DHCP, NTP, or management connections to the router itself.
+        const origin = try fmt(a, "-i {s}", .{s.interface});
+        try n.rule("PREROUTING", try fmt(a, "{s} -p tcp ! --dport 53 -j {s}", .{ origin, nc }), true);
+        try m.rule("PREROUTING", try fmt(a, "{s} -p udp -m multiport ! --dports 53,67,68,123,546,547 -j {s}", .{ origin, mc }), true);
+        if (plan.needsQuicFilter) try f.rule("FORWARD", try fmt(a, "{s} -p udp --dport 443 -j {s}", .{ origin, fc }), true);
+        if (plan.requiresUdpRoute) try f.rule("INPUT", try fmt(a, "{s} -p udp -m mark --mark 0x07 -j ACCEPT", .{origin}), true);
+        try protect.rule(guard, try fmt(a, "{s} -p tcp -m conntrack --ctstate DNAT -j ACCEPT", .{origin}), false);
+        if (plan.requiresUdpRoute) try protect.rule(guard, try fmt(a, "{s} -p udp -m mark --mark 0x07 -j ACCEPT", .{origin}), false);
+        if (!six) {
+            // Resolver listens on the bridge address, never a WAN address.
+            for ([_]Text{ "tcp", "udp" }) |proto| {
+                try n.rule("PREROUTING", try fmt(a, "{s} -p {s} --dport 53 -j REDIRECT --to-ports 1053", .{ origin, proto }), true);
+                try protect.rule("INPUT", try fmt(a, "{s} -p {s} --dport 1053 -m conntrack --ctstate DNAT -j ACCEPT", .{ origin, proto }), true);
+            }
+        }
     }
     const list = try tcp.numbers(a, s.ports);
     for (sources) |src| {
@@ -116,7 +140,40 @@ fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, s: tcp.Scop
     return .{ .prefix = base, .target = target, .sources = sources, .udpRoute = plan.requiresUdpRoute, .rows = rows, .sets = .{ .object = sets } };
 }
 
+pub fn validBridge(name: Text) bool {
+    if (name.len < 3 or name.len > 6 or !std.mem.startsWith(u8, name, "br")) return false;
+    for (name[2..]) |b| if (!std.ascii.isDigit(b)) return false;
+    return true;
+}
+
+// Separate envelope: the existing trial contract never accepts wildcards.
+fn bridgeTables(a: Allocator, input: Value, dir: Text, out: *std.Io.Writer) !bool {
+    if (input.object.count() != 3) return error.InvalidScope;
+    const entry = try ctx.required(input, "ingress");
+    if (entry != .object or entry.object.count() != 2) return error.InvalidScope;
+    const id = try ctx.read(entry, "id", "");
+    const iface = try ctx.read(entry, "bridge", "");
+    if (!validBridge(iface) or id.len != 12) return error.InvalidScope;
+    for (id) |b| if (!std.ascii.isHex(b)) return error.InvalidScope;
+    const scope = tcp.Scope{ .id = id, .interface = iface, .source = "", .target = "", .first = 0, .last = 0, .ports = &.{} };
+    const snap = try token.snapshot(a, try ctx.required(input, "snapshot"));
+    if (snap != .object or !snap.object.contains("xrayLists")) return error.InvalidGate;
+    const checked = try xray.verifyMode(a, snap, try ctx.required(input, "plan"), out, true) orelse return false;
+    const p = checked.plan;
+    var ports: std.ArrayList(u16) = .empty;
+    for (p.listeners) |l| try ports.append(a, l.port);
+    var artifacts: Artifacts = .empty;
+    const four = try project(a, &artifacts, p.ipv4, scope, false, &.{}, "", ports.items);
+    const six = if (p.ipv6.enabled) try project(a, &artifacts, p.ipv6, scope, true, &.{}, "", ports.items) else null;
+    const data = try std.json.Stringify.valueAlloc(a, .{ .ok = true, .applied = false, .planDigest = checked.plan_digest, .ingress = entry, .filterAAAA = p.dnsFilterAAAA, .listeners = ports.items, .v4 = four, .v6 = six }, .{});
+    try artifacts.append(a, .{ .name = "dual.json", .bytes = data });
+    try files.publishCandidate(dir, artifacts.items);
+    try out.writeAll(data);
+    try out.writeByte('\n');
+    return true;
+}
 fn render(a: Allocator, input: Value, dir: Text, out: *std.Io.Writer) !bool {
+    if (input == .object and input.object.contains("ingress")) return bridgeTables(a, input, dir, out);
     if (input != .object or input.object.count() != (if (input.object.contains("secondSource")) @as(usize, 5) else 4)) return error.InvalidScope;
     const s = try tcp.Scope.parse(a, try ctx.required(input, "scope"));
     const v = try V6.parse(a, try ctx.required(input, "v6"));
