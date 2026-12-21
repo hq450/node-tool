@@ -44,6 +44,7 @@ pub const DeviceChange = struct {
 pub const Actions = struct {
     main: bool = false,
     listeners: bool = false,
+    setLayout: bool = false,
     endpoints: bool = false,
     replaced: bool = false,
     sidecars: bool = false,
@@ -56,7 +57,7 @@ pub const Actions = struct {
     dns: bool = false,
 
     fn tier(self: Actions) u8 {
-        if (self.main or self.listeners or self.replaced or self.sidecars or self.chains) return 4;
+        if (self.main or self.listeners or self.setLayout or self.replaced or self.sidecars or self.chains) return 4;
         if (self.dns) return 3;
         if (self.firewall or self.staticSets or self.endpoints) return 2;
         return if (self.routing) 1 else 0;
@@ -293,6 +294,15 @@ fn compareRow(a: Allocator, id: Text, old: ?Row, next: ?Row, actions: *Actions) 
     return .{ .id = id, .name = (next orelse old.?).name, .before = if (old) |r| r.scope else null, .after = if (next) |r| r.scope else null, .changes = notes.items, .ruleIds = try changedRules(a, old, next) };
 }
 
+fn sameLayout(a: Allocator, before: kernel.Family, after: kernel.Family, six: bool) !bool {
+    const layout = @import("shunt_dual.zig").managedLayout;
+    const old = try layout(a, before, six);
+    const new = try layout(a, after, six);
+    if (old.len != new.len) return false;
+    for (old, new) |l, r| if (!eq(l, r)) return false;
+    return true;
+}
+
 pub fn compare(a: Allocator, running: *const compiled.Compiled, candidate: *const compiled.Compiled, prev: auth.Stamp, next: auth.Stamp) !Change {
     const l = try Projection.init(a, running, prev);
     const r = try Projection.init(a, candidate, next);
@@ -301,6 +311,7 @@ pub fn compare(a: Allocator, running: *const compiled.Compiled, candidate: *cons
     var actions = Actions{
         .main = left.mainMode != right.mainMode or !eq(left.mainId, right.mainId),
         .listeners = !sameMap(l.listeners, r.listeners),
+        .setLayout = !try sameLayout(a, left.ipv4, right.ipv4, false) or !try sameLayout(a, left.ipv6, right.ipv6, true),
         .endpoints = !sameMap(l.endpoints, r.endpoints),
         .sidecars = !sameMap(l.helpers, r.helpers),
         .chains = !sameMap(l.chains, r.chains),
@@ -342,12 +353,12 @@ pub fn compare(a: Allocator, running: *const compiled.Compiled, candidate: *cons
         .ruleIds = &.{},
     });
     var services: std.ArrayList(Text) = .empty;
-    if (actions.dns) {
+    if (actions.dns or actions.setLayout) {
         if (!eq(left.capabilities.dnsPlan, right.capabilities.dnsPlan)) try services.append(a, resolverName(left.capabilities.dnsPlan));
         try services.append(a, resolverName(right.capabilities.dnsPlan));
     }
-    if (actions.firewall or actions.staticSets or !sameMap(l.dynamic, r.dynamic)) try services.append(a, "防火墙与地址集合");
-    if (actions.main or actions.listeners or actions.endpoints or actions.routing) try services.append(a, "代理核心");
+    if (actions.firewall or actions.setLayout or actions.staticSets or !sameMap(l.dynamic, r.dynamic)) try services.append(a, "防火墙与地址集合");
+    if (actions.main or actions.listeners or actions.setLayout or actions.endpoints or actions.routing) try services.append(a, "代理核心");
     if (actions.sidecars) try services.append(a, "旁路进程");
     return .{ .tier = tier, .changedServices = services.items, .actions = actions, .affectedDevices = devices.items, .changedRuleCount = changed, .hasAnyDiff = tier > 0 or !eq(prev.document, next.document) };
 }

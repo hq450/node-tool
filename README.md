@@ -346,6 +346,8 @@ jq '{snapshot:.candidate, queries}' "$work/preview-input.json" | "$work/node-too
 
 `runningPlan`、`candidatePlan` 为两份独立计划。`affectedDevices` 含设备 ID、名称、前后顺位、两族优先级、入口、门闸、有效出口、变化原因和逻辑规则 ID。`actions` 和 `changedServices` 保留各项工作，`tier` 取最高目标等级。0 表示没有运行产物变化，1 为仅 Xray 路由，2 为防火墙、静态集合或增量出站，3 为 DNS 投射或策略，4 为主模式、监听、出站替换或旁路等需要受控重启的变化。`hotReloadVerified=false`。Tier 1–3 仍可能需要降级重启，不能承诺不断流。诊断回包须先检查 `ok`、`errors` 和 `conflict`。成功退出 0，失败、过期或被阻止退出非零。
 
+从 0.1.55 起，`actions.setLayout` 比较双栈网桥使用的集合及其物理槽位。首次启用按需引流、移除最后一个按需入口或改变集合编号时，预览会明确要求 Tier 4，待确认后重建。已有集合增删网段仍走 Tier 2。IPv6 不可用时，`dual.json` 的 `requested`、`reason` 和 `filterAAAA` 分别记录请求、降级原因与过滤策略。仅改变未接管的 IPv6 网段时，如果 Xray 路由有变化且其他资源不变，走 Tier 1。
+
 ### 流量试算
 
 `shunt-trace` 输入 `{snapshot,queries}`。预览可选 `queries`，共用同一请求时直接给出请求对象。两时点证据不同时，单项为 `{running:请求对象,candidate:请求对象}`。上限 256 项。试算请求本身不改变配置确认。

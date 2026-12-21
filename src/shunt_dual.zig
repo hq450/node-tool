@@ -53,11 +53,37 @@ fn tcpBranch(a: Allocator, policy: *udp.Policy, table: *tcp.Table, row: Row, e: 
     try policy.apply(table, row.nat, e, redirect, "ACCEPT");
 }
 
+// In the bridge host the physical suffix is the insertion index. Share the
+// actual allocation order with preview, including resolver-only dependencies.
+// A CIDR edit leaves these slots intact, while enabling the first on-demand
+// gate changes the leases and requires an explicitly confirmed replacement.
+pub fn managedLayout(a: Allocator, plan: kernel.Family, six: bool) ![]const Text {
+    var names: std.StringArrayHashMapUnmanaged(void) = .empty;
+    if (!plan.enabled) return &.{};
+    try names.put(a, plan.bypassSet, {});
+    for (plan.entries) |e| {
+        for (e.policy) |step| {
+            if (eq(step.set, "all")) break;
+            if (eq(step.set, "ondemand")) {
+                try names.put(a, if (six) "shunt_od_static6" else "shunt_od_static", {});
+                try names.put(a, if (six) "shunt_od_dyn6" else "shunt_od_dyn", {});
+            } else try names.put(a, step.set, {});
+        }
+    }
+    for ([_]Text{ "gfwlist", "white_list", "black_list" }) |logical| try names.put(a, logical, {});
+    return names.keys();
+}
+
 fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, s: tcp.Scope, six: bool, sources: []const Text, target: Text, ports: []const u16) !Family {
     const family: Text = if (six) "6" else "4";
     const managed = sources.len == 0;
     const base = try fmt(a, "{s}{s}_{s}", .{ if (managed) @as(Text, "FSH") else "F15", family, s.id });
     var policy = udp.Policy{ .prefix = base, .six = six };
+    if (managed) {
+        for (try managedLayout(a, plan, six), 0..) |logical, index| {
+            try policy.sets.put(a, logical, try fmt(a, "{s}_s{d}", .{ base, index }));
+        }
+    }
     var n = tcp.Table{ .a = a, .table = "nat" };
     var m = tcp.Table{ .a = a, .table = "mangle" };
     var f = tcp.Table{ .a = a, .table = "filter" };
@@ -88,11 +114,6 @@ fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, s: tcp.Scop
         try f.rule(fc, try fmt(a, "{s}-g {s}", .{ src, r.filter }), false);
     }
     if (managed) {
-        // DNS classification uses these sets even if a gate omits them.
-        for ([_]Text{ "gfwlist", "white_list", "black_list" }) |logical| {
-            const item = try policy.sets.getOrPut(a, logical);
-            if (!item.found_existing) item.value_ptr.* = try fmt(a, "{s}_s{d}", .{ base, item.index });
-        }
         // An explicit ingress bridge is mandatory. Never intercept router
         // OUTPUT, DHCP, NTP, or management connections to the router itself.
         const origin = try fmt(a, "-i {s}", .{s.interface});
@@ -173,7 +194,7 @@ pub fn appendIngress(a: Allocator, checked: xray.Verified, entry: Value, artifac
     for (p.listeners) |l| try ports.append(a, l.port);
     const four = try project(a, artifacts, p.ipv4, scope, false, &.{}, "", ports.items);
     const six = if (p.ipv6.enabled) try project(a, artifacts, p.ipv6, scope, true, &.{}, "", ports.items) else null;
-    const data = try std.json.Stringify.valueAlloc(a, .{ .ok = true, .applied = false, .planDigest = checked.plan_digest, .ingress = entry, .filterAAAA = p.dnsFilterAAAA, .listeners = ports.items, .v4 = four, .v6 = six }, .{});
+    const data = try std.json.Stringify.valueAlloc(a, .{ .ok = true, .applied = false, .planDigest = checked.plan_digest, .ingress = entry, .requested = p.proxyIpv6, .reason = p.ipv6.reason, .filterAAAA = p.dnsFilterAAAA, .listeners = ports.items, .v4 = four, .v6 = six }, .{});
     try artifacts.append(a, .{ .name = "dual.json", .bytes = data });
 }
 fn render(a: Allocator, input: Value, dir: Text, out: *std.Io.Writer) !bool {
