@@ -14,7 +14,7 @@ const shunt_ondemand = @import("shunt_ondemand.zig");
 const shunt_preview = @import("shunt_preview.zig");
 const ip_address = @import("ip_address.zig");
 
-const app_version = "0.1.52";
+const app_version = "0.1.53";
 const webtest_cache_gen_rev = "20261216_no_global_tfo";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -63,6 +63,7 @@ const Command = enum {
     shunt_xray,
     shunt_cold,
     shunt_runtime,
+    shunt_bundle,
     shunt_tcp,
     shunt_udp,
     shunt_dual,
@@ -813,7 +814,7 @@ fn run() !void {
         .airport_dns_runtime => {
             try runAirportDnsRuntime(allocator, options.query);
         },
-        .shunt_profile_validate, .shunt_profile_resolve, .shunt_legacy_acl, .shunt_profile_migrate, .shunt_plan, .shunt_xray, .shunt_cold, .shunt_runtime, .shunt_tcp, .shunt_udp, .shunt_dual, .shunt_ondemand, .shunt_journal, .shunt_request, .shunt_digest, .shunt_preview, .shunt_confirm, .shunt_trace => try runShuntProfile(allocator, options.query, options.command),
+        .shunt_profile_validate, .shunt_profile_resolve, .shunt_legacy_acl, .shunt_profile_migrate, .shunt_plan, .shunt_xray, .shunt_cold, .shunt_runtime, .shunt_bundle, .shunt_tcp, .shunt_udp, .shunt_dual, .shunt_ondemand, .shunt_journal, .shunt_request, .shunt_digest, .shunt_preview, .shunt_confirm, .shunt_trace => try runShuntProfile(allocator, options.query, options.command),
         .build_shunt_config => {
             try runBuildShuntConfig(allocator, options.query);
         },
@@ -960,6 +961,7 @@ fn parseArgs(args: []const []const u8) !Options {
         if (std.mem.eql(u8, args[1], "shunt-digest")) break :blk Command.shunt_digest;
         if (std.mem.eql(u8, args[1], "shunt-journal")) break :blk Command.shunt_journal;
         if (std.mem.eql(u8, args[1], "shunt-ondemand")) break :blk Command.shunt_ondemand;
+        if (std.mem.eql(u8, args[1], "shunt-bundle")) break :blk Command.shunt_bundle;
         if (std.mem.eql(u8, args[1], "shunt-runtime")) break :blk Command.shunt_runtime;
         if (std.mem.eql(u8, args[1], "shunt-xray")) break :blk Command.shunt_xray;
         if (std.mem.eql(u8, args[1], "shunt-cold")) break :blk Command.shunt_cold;
@@ -976,7 +978,7 @@ fn parseArgs(args: []const []const u8) !Options {
     var query = QueryOptions{};
     // These offline commands have no socket or live output path. Only the
     // migrator and candidate compiler accept a private export directory.
-    const exporting = command == .shunt_profile_migrate or command == .shunt_xray or command == .shunt_cold or command == .shunt_runtime or command == .shunt_tcp or command == .shunt_udp or command == .shunt_dual or command == .shunt_ondemand or command == .shunt_journal;
+    const exporting = command == .shunt_profile_migrate or command == .shunt_xray or command == .shunt_cold or command == .shunt_runtime or command == .shunt_bundle or command == .shunt_tcp or command == .shunt_udp or command == .shunt_dual or command == .shunt_ondemand or command == .shunt_journal;
     if (command == .shunt_profile_validate or command == .shunt_profile_resolve or
         command == .shunt_legacy_acl or exporting or command == .shunt_plan or
         command == .shunt_preview or command == .shunt_confirm or command == .shunt_trace or command == .shunt_request or command == .shunt_digest)
@@ -988,13 +990,13 @@ fn parseArgs(args: []const []const u8) !Options {
         var pos: usize = 2;
         while (pos < args.len) : (pos += 1) {
             const option = args[pos];
-            if (command == .shunt_ondemand and std.mem.eql(u8, option, "--dat-dir")) {
+            if ((command == .shunt_ondemand or command == .shunt_bundle) and std.mem.eql(u8, option, "--dat-dir")) {
                 pos += 1;
                 if (pos == args.len or query.dat_dir != null or !std.fs.path.isAbsolute(args[pos])) return error.InvalidArguments;
                 query.dat_dir = args[pos];
                 continue;
             }
-            if ((command == .shunt_runtime or command == .shunt_ondemand) and std.mem.eql(u8, option, "--bin-dir")) {
+            if ((command == .shunt_runtime or command == .shunt_bundle or command == .shunt_ondemand) and std.mem.eql(u8, option, "--bin-dir")) {
                 pos += 1;
                 if (pos == args.len or query.bin_dir != null or !std.fs.path.isAbsolute(args[pos])) return error.InvalidArguments;
                 query.bin_dir = args[pos];
@@ -3291,8 +3293,8 @@ fn runShuntProfile(allocator: std.mem.Allocator, query: QueryOptions, command: C
         if (!ok) return error.ProfileRejected;
         return;
     }
-    if (command == .shunt_runtime and document == .value) {
-        const ok = try shunt_runtime.run(arena.allocator(), document.value, query.output_dir.?, query.bin_dir orelse "/koolshare/bin", &output.interface);
+    if ((command == .shunt_runtime or command == .shunt_bundle) and document == .value) {
+        const ok = try shunt_runtime.run(arena.allocator(), document.value, query.output_dir.?, query.bin_dir orelse "/koolshare/bin", if (command == .shunt_bundle) query.dat_dir orelse "/koolshare/ss/rules_ng2/dat" else null, &output.interface);
         try output.interface.flush();
         if (!ok) return error.ProfileRejected;
         return;
@@ -9767,6 +9769,7 @@ fn printUsage(writer: anytype) !void {
             "  node-tool shunt-udp4 --output-dir /tmp/private/udp4 [--file path | --stdin]\n" ++
             "  node-tool shunt-dual --output-dir /tmp/private/dual [--file path | --stdin]\n" ++
             "  node-tool shunt-ondemand --output-dir /tmp/private/ondemand [--bin-dir dir] [--dat-dir dir] [--file path | --stdin]\n" ++
+            "  node-tool shunt-bundle --output-dir /tmp/private/material [--bin-dir path] [--dat-dir path] [--file path | --stdin]\n" ++
             "  node-tool shunt-runtime --output-dir /tmp/private/runtime [--bin-dir path] [--file path | --stdin]\n" ++
             "  node-tool shunt-xray --output-dir /tmp/private/candidate [--file path | --stdin]\n" ++
             "  node-tool shunt-cold --output-dir /tmp/private/candidate [--file path | --stdin]\n" ++
@@ -9821,6 +9824,7 @@ fn printCommandUsage(command: Command, writer: anytype) !void {
         .shunt_digest => try writer.writeAll("Usage: node-tool shunt-digest --stdin\n"),
         .shunt_journal => try writer.writeAll("Usage: node-tool shunt-journal --output-dir <private>/shunt-ledger --stdin\nArchive operations: archive-install, archive-info, archive-load, archive-boot, archive-save, archive-discard, archive-diff, archive-keep, archive-remigrate, archive-seal, archive-export, archive-restore\n"),
         .shunt_ondemand => try writer.writeAll("Usage: node-tool shunt-ondemand --output-dir /tmp/private/ondemand [--bin-dir dir] [--dat-dir dir] [--file path | --stdin]\n"),
+        .shunt_bundle => try writer.writeAll("Usage: node-tool shunt-bundle --output-dir /tmp/private/material [--bin-dir dir] [--dat-dir dir] [--file path | --stdin]\n"),
         .shunt_runtime => try writer.writeAll("Usage: node-tool shunt-runtime --output-dir /tmp/private/runtime [--bin-dir path] [--file path | --stdin]\n"),
         .shunt_xray => try writer.writeAll("Usage: node-tool shunt-xray --output-dir /tmp/private/candidate [--file path | --input path | --stdin]\n"),
         .shunt_cold => try writer.writeAll("Usage: node-tool shunt-cold --output-dir /tmp/private/candidate [--file path | --input path | --stdin]\n"),

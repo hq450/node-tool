@@ -61,6 +61,7 @@ node-tool shunt-udp4 --file udp4-request.json --output-dir /tmp/private/udp4
 node-tool shunt-dual --file dual-request.json --output-dir /tmp/private/dual
 node-tool shunt-ondemand --file snapshot.json --output-dir /tmp/private/ondemand
 node-tool shunt-runtime --file runtime-request.json --output-dir /tmp/private/material
+node-tool shunt-bundle --file host-request.json --output-dir /tmp/private/host-material
 node-tool shunt-preview --file comparison.json
 node-tool shunt-trace --file probes.json
 node-tool shunt-confirm --file confirmation_input.json
@@ -511,6 +512,14 @@ Ubuntu 可运行 `python3 -BS scripts/tests/shunt-tcp4.py "$NODE_TOOL" "$XRAY"`�
 - 默认在 `/koolshare/bin` 检查所需程序。测试可指定绝对 `--bin-dir`。核对 ELF 位宽、机器类型和 ARM 浮点 ABI 的明显冲突。动态依赖及实际运行能力仍须现场核对。
 
 沿用 B11 的 0700 父目录规则。输出 `helper-N.json`、`xray-request.json` 及最后的 `runtime.json`。前两类含私有节点配置和凭据，禁止公开、打印或加入分发。标准输出仅含运行摘要。将 `xray-request.json` 交给 `shunt-xray`，宿主核对核心、旁路监听和实际连接后再提交。
+
+## 正式宿主合并生成（B33）
+
+`shunt-bundle` 供持有写锁的宿主使用。输入为 `shunt-runtime` 使用的 `snapshot`、`leases`、`availablePorts`，另加 `ingress`。后者仅含 `bridge`（`br` 加 1 到 4 位数字）及 `id`（12 位十六进制标识）。宿主仍须核对授权网桥、实际占用和进程归属。可用 `--bin-dir`、`--dat-dir` 指定本机工具与规则目录。
+
+工具在同一进程中严格读取快照，校验配额和引用，生成出站并绑定实际摘要。Xray、入站防火墙、DNS 使用同一份经核验的计划。包含旧迁移凭据时仍重放原始证据。外部传入的 `plan` 和 `outbounds` 不能代替这条路径。各独立命令保留原有输入协议与校验。
+
+私有输出目录一并包含旁路材料、`xray.json`、`rules.json`、`cold.receipt`、`dual.json`、各表增删文件、按需列表及 `ondemand.receipt`，最后写入 `runtime.json`。不保存重复的 `xray-request.json`。宿主应核对三份回执的 `planDigest`、网桥及集合映射，并在启动前用随包核心自检。文件包含私有配置，不得作为 Web 返回值或公开日志。主仓测试 `scripts/tests/shunt-bundle.py` 可与旧工具逐文件对照。
 
 ## Xray 冷启动候选（B11）
 

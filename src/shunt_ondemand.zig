@@ -195,9 +195,17 @@ fn render(a: Allocator, input: Value, dir: Text, bins: Text, dat: Text, writer: 
         try writer.writeByte('\n');
         return false;
     }
-    const dns = p.routing.dns;
     const plan = try std.json.Stringify.valueAlloc(a, p.*, .{});
     const digest = try migration.canonicalDigest(a, try std.json.parseFromSliceLeaky(Value, a, plan, .{}));
+    const product = try renderPlan(a, p, digest, bins, dat);
+    try files.publishCandidate(dir, &product);
+    try writer.writeAll(product[7].bytes);
+    try writer.writeByte('\n');
+    return true;
+}
+
+pub fn renderPlan(a: Allocator, p: *const planner.Plan, digest: Text, bins: Text, dat: Text) ![8]files.Artifact {
+    const dns = p.routing.dns;
     var b = Builder{ .a = a, .bins = bins, .dat = dat };
     defer for ([_]*List{ &b.ordinary, &b.suffix, &b.full, &b.v4, &b.v6 }) |items| items.deinit(std.heap.c_allocator);
     // The B17 ordinary audit includes every proxy source. Only promote a
@@ -235,7 +243,7 @@ fn render(a: Allocator, input: Value, dir: Text, bins: Text, dat: Text, writer: 
         .counts = .{ .ordinary = b.ordinary.items.len, .suffix = b.suffix.items.len, .full = b.full.items.len, .ipv4 = b.v4.items.len, .ipv6 = b.v6.items.len, .unprojectable = dns.unprojectable.len, .excludedDatPatterns = b.ignored, .assets = b.cache.count() },
         .digests = .{ .regular = try listDigest(a, regular), .ordinary = try listDigest(a, ordinary), .suffix = try listDigest(a, suffix), .full = try listDigest(a, full), .ipv4 = try listDigest(a, v4), .ipv6 = try listDigest(a, v6) },
     }, .{});
-    try files.publishCandidate(dir, &.{
+    return .{
         .{ .name = "regular.tokens", .bytes = regular },
         .{ .name = "ordinary.tokens", .bytes = ordinary },
         .{ .name = "shunt_ondemand_domains.txt", .bytes = suffix },
@@ -244,10 +252,7 @@ fn render(a: Allocator, input: Value, dir: Text, bins: Text, dat: Text, writer: 
         .{ .name = "shunt_od_static6.txt", .bytes = v6 },
         .{ .name = "sources.json", .bytes = try std.json.Stringify.valueAlloc(a, dns, .{}) },
         .{ .name = "receipt.json", .bytes = receipt },
-    });
-    try writer.writeAll(receipt);
-    try writer.writeByte('\n');
-    return true;
+    };
 }
 
 pub fn run(a: Allocator, input: Value, dir: Text, bins: Text, dat: Text, writer: *std.Io.Writer) !bool {

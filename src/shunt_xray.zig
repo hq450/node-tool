@@ -226,6 +226,14 @@ pub fn verifyMode(a: Allocator, snapshot: Value, expected: Value, writer: *std.I
         },
         .compiled => |c| c,
     };
+    const checked = try verifyCompiled(a, snapshot, &compiled, writer, cold) orelse return null;
+    if (!eq(checked.plan_digest, try migration.canonicalDigest(a, expected))) return error.PlanMismatch;
+    return checked;
+}
+
+// Only callers holding a freshly compiled in-process plan use this path.
+// The independent file/CLI path above always authenticates the supplied plan.
+pub fn verifyCompiled(a: Allocator, snapshot: Value, compiled: *const planner.Compiled, writer: *std.Io.Writer, cold: bool) !?Verified {
     const p = &compiled.plan;
     if (!p.ok or !p.routingCompiled) {
         try std.json.Stringify.value(.{ .ok = false, .status = "blocked", .errors = p.errors }, .{}, writer);
@@ -234,11 +242,16 @@ pub fn verifyMode(a: Allocator, snapshot: Value, expected: Value, writer: *std.I
     }
     if (p.mainMode != 7 and !(cold and p.mainMode == 2 and p.outbounds.len == 1 and
         eq(p.outbounds[0].nodeId, p.mainId) and ctx.includes(&.{ "ss", "v2ray", "xray", "trojan", "hysteria2" }, p.outbounds[0].protocol) and p.sidecars.len == 0)) return error.Inactive;
-    const plan_digest = try migration.canonicalDigest(a, try valueOf(a, p.*));
-    if (!eq(plan_digest, try migration.canonicalDigest(a, expected))) return error.PlanMismatch;
-    const stamp = try token.stamp(a, snapshot, &compiled);
+    // Release the canonical JSON scratch before rendering the three outputs.
+    const plan_digest = blk: {
+        var temp = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        defer temp.deinit();
+        const scratch = temp.allocator();
+        break :blk try a.dupe(u8, try migration.canonicalDigest(scratch, try valueOf(scratch, p.*)));
+    };
+    const stamp = try token.stamp(a, snapshot, compiled);
     var log = ctx.Log{ .arena = a };
-    const risks = try token.risks(a, &compiled, snapshot, stamp, &log);
+    const risks = try token.risks(a, compiled, snapshot, stamp, &log);
     if (log.errors.items.len > 0) {
         try std.json.Stringify.value(.{ .ok = false, .status = "blocked", .errors = log.errors.items, .risks = risks }, .{}, writer);
         try writer.writeByte('\n');
@@ -254,6 +267,14 @@ fn compileCandidate(a: Allocator, input: Value, dir: Text, writer: *std.Io.Write
     const lists = snapshot.object.get("xrayLists") orelse return error.InvalidLists;
     const artifacts = try ctx.required(input, "outbounds");
     const verified = try verifyMode(a, snapshot, expected, writer, cold) orelse return false;
+    const product = try renderVerified(a, verified, lists, artifacts);
+    try files.publishCandidate(dir, &product);
+    try writer.writeAll(product[2].bytes);
+    try writer.writeByte('\n');
+    return true;
+}
+
+pub fn renderVerified(a: Allocator, verified: Verified, lists: Value, artifacts: Value) ![3]files.Artifact {
     const p = &verified.plan;
     const plan_digest = verified.plan_digest;
     const stamp = verified.stamp;
@@ -286,14 +307,11 @@ fn compileCandidate(a: Allocator, input: Value, dir: Text, writer: *std.Io.Write
         .logicalRules = p.routing.logicalRules,
         .proxyOutbounds = p.outbounds.len,
     }, .{});
-    try files.publishCandidate(dir, &.{
+    return .{
         .{ .name = "xray.json", .bytes = config },
         .{ .name = "rules.json", .bytes = index },
         .{ .name = "receipt.json", .bytes = receipt },
-    });
-    try writer.writeAll(receipt);
-    try writer.writeByte('\n');
-    return true;
+    };
 }
 
 pub fn run(a: Allocator, input: Value, dir: Text, writer: *std.Io.Writer, cold: bool) !bool {

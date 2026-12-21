@@ -150,27 +150,31 @@ pub fn validBridge(name: Text) bool {
 fn bridgeTables(a: Allocator, input: Value, dir: Text, out: *std.Io.Writer) !bool {
     if (input.object.count() != 3) return error.InvalidScope;
     const entry = try ctx.required(input, "ingress");
+    const snap = try token.snapshot(a, try ctx.required(input, "snapshot"));
+    if (snap != .object or !snap.object.contains("xrayLists")) return error.InvalidGate;
+    const checked = try xray.verifyMode(a, snap, try ctx.required(input, "plan"), out, true) orelse return false;
+    var artifacts: Artifacts = .empty;
+    try appendIngress(a, checked, entry, &artifacts);
+    try files.publishCandidate(dir, artifacts.items);
+    try out.writeAll(artifacts.items[artifacts.items.len - 1].bytes);
+    try out.writeByte('\n');
+    return true;
+}
+
+pub fn appendIngress(a: Allocator, checked: xray.Verified, entry: Value, artifacts: *Artifacts) !void {
     if (entry != .object or entry.object.count() != 2) return error.InvalidScope;
     const id = try ctx.read(entry, "id", "");
     const iface = try ctx.read(entry, "bridge", "");
     if (!validBridge(iface) or id.len != 12) return error.InvalidScope;
     for (id) |b| if (!std.ascii.isHex(b)) return error.InvalidScope;
     const scope = tcp.Scope{ .id = id, .interface = iface, .source = "", .target = "", .first = 0, .last = 0, .ports = &.{} };
-    const snap = try token.snapshot(a, try ctx.required(input, "snapshot"));
-    if (snap != .object or !snap.object.contains("xrayLists")) return error.InvalidGate;
-    const checked = try xray.verifyMode(a, snap, try ctx.required(input, "plan"), out, true) orelse return false;
     const p = checked.plan;
     var ports: std.ArrayList(u16) = .empty;
     for (p.listeners) |l| try ports.append(a, l.port);
-    var artifacts: Artifacts = .empty;
-    const four = try project(a, &artifacts, p.ipv4, scope, false, &.{}, "", ports.items);
-    const six = if (p.ipv6.enabled) try project(a, &artifacts, p.ipv6, scope, true, &.{}, "", ports.items) else null;
+    const four = try project(a, artifacts, p.ipv4, scope, false, &.{}, "", ports.items);
+    const six = if (p.ipv6.enabled) try project(a, artifacts, p.ipv6, scope, true, &.{}, "", ports.items) else null;
     const data = try std.json.Stringify.valueAlloc(a, .{ .ok = true, .applied = false, .planDigest = checked.plan_digest, .ingress = entry, .filterAAAA = p.dnsFilterAAAA, .listeners = ports.items, .v4 = four, .v6 = six }, .{});
     try artifacts.append(a, .{ .name = "dual.json", .bytes = data });
-    try files.publishCandidate(dir, artifacts.items);
-    try out.writeAll(data);
-    try out.writeByte('\n');
-    return true;
 }
 fn render(a: Allocator, input: Value, dir: Text, out: *std.Io.Writer) !bool {
     if (input == .object and input.object.contains("ingress")) return bridgeTables(a, input, dir, out);

@@ -8,6 +8,9 @@ const profile = @import("shunt_profile.zig");
 const planner = @import("shunt_plan.zig");
 const migration = @import("shunt_migration.zig");
 const files = @import("shunt_migration_files.zig");
+const xray = @import("shunt_xray.zig");
+const dual = @import("shunt_dual.zig");
+const ondemand = @import("shunt_ondemand.zig");
 const auth = @import("shunt_confirmation.zig");
 const Text = ctx.Text;
 const Allocator = ctx.Allocator;
@@ -122,11 +125,11 @@ fn reuse(pool: *Pool, g: *Group, leases: Value) !void {
     }
 }
 
-fn compile(a: Allocator, input: Value, output: Text, bins: Text, writer: *std.Io.Writer) !bool {
+fn compile(a: Allocator, input: Value, output: Text, bins: Text, dat: ?Text, writer: *std.Io.Writer) !bool {
     const snap = try ctx.required(input, "snapshot");
     const free = try ctx.required(input, "availablePorts");
     const leases = try ctx.required(input, "leases");
-    if (input.object.count() != 3 or free != .array or leases != .array or leases.array.items.len > 64) return error.InvalidLease;
+    if (input.object.count() != @as(usize, if (dat == null) 3 else 4) or free != .array or leases != .array or leases.array.items.len > 64) return error.InvalidLease;
     const c = switch (try planner.build(a, snap)) {
         .failure => |issue| {
             try issue.write(writer);
@@ -188,7 +191,8 @@ fn compile(a: Allocator, input: Value, output: Text, bins: Text, writer: *std.Io
         try exports.append(a, .{ .name = g.config, .bytes = config });
     }
     var rendered = std.json.Array.init(a);
-    for (p.outbounds) |o| {
+    const bound = try a.dupe(@import("shunt_plan_outbounds.zig").Outbound, p.outbounds);
+    for (bound) |*o| {
         const row = nodes.get(o.nodeId).?;
         const chain_node = eq(o.protocol, "chain");
         const id = if (chain_node) o.landingId else o.nodeId;
@@ -204,15 +208,43 @@ fn compile(a: Allocator, input: Value, output: Text, bins: Text, writer: *std.Io
         if (!leaf.found_existing) leaf.value_ptr.* = (try main.shuntLeaf(a, record.*, null)).outbound.?;
         const item = if (chain_node) try chain(a, leaf.value_ptr.*, o.tag, o.relayId) else leaf.value_ptr.*;
         if (!eq(try ctx.read(item, "tag", ""), o.tag)) return error.InvalidMaterial;
-        try row.object.put("configDigest", .{ .string = try migration.canonicalDigest(a, item) });
+        o.configDigest = try migration.canonicalDigest(a, item);
+        try row.object.put("configDigest", .{ .string = o.configDigest });
         try rendered.append(item);
     }
-    const final = switch (try planner.build(a, snap)) {
-        .failure => return error.InvalidMaterial,
-        .compiled => |next| next.plan,
-    };
+    // configDigest is an output of leaf materialization. Its only field
+    // in a native plan is Outbound.configDigest. Migration evidence also
+    // binds the original catalog, so replay that exceptional case in full.
+    var compiled = c;
+    compiled.plan.outbounds = bound;
+    if (dat == null or snap.object.contains("migration")) {
+        compiled = switch (try planner.build(a, snap)) {
+            .failure => return error.InvalidMaterial,
+            .compiled => |next| next,
+        };
+    }
+    const final = compiled.plan;
     if (!final.ok or !final.routingCompiled) return error.InvalidMaterial;
-    const packet = try json(a, .{ .snapshot = snap, .plan = final, .outbounds = rendered.items });
+    const packet = .{ .snapshot = snap, .plan = final, .outbounds = rendered.items };
+    // Only the standalone command needs a serialized graph for a later
+    // reader. The bundle accepts no client-provided plan or fragments.
+    const request_digest = if (dat) |assets| blk: {
+        const ingress = try ctx.required(input, "ingress");
+        const verified = try xray.verifyCompiled(a, snap, &compiled, writer, true) orelse return false;
+        var cold = try xray.renderVerified(a, verified, try ctx.required(snap, "xrayLists"), .{ .array = rendered });
+        cold[2].name = "cold.receipt";
+        try exports.appendSlice(a, &cold);
+        try dual.appendIngress(a, verified, ingress, &exports);
+        var od = try ondemand.renderPlan(a, &final, verified.plan_digest, bins, assets);
+        od[7].name = "ondemand.receipt";
+        try exports.appendSlice(a, &od);
+        // Hash the same material as shunt-runtime without retaining its JSON.
+        break :blk try auth.hash(a, packet);
+    } else blk: {
+        const bytes = try json(a, packet);
+        try exports.append(a, .{ .name = "xray-request.json", .bytes = bytes });
+        break :blk try migration.digest(a, bytes);
+    };
     const summary = try json(a, .{
         .ok = true,
         .version = 1,
@@ -221,9 +253,8 @@ fn compile(a: Allocator, input: Value, output: Text, bins: Text, writer: *std.Io
         .processes = final.resources.sidecarProcesses,
         .endpoints = final.resources.sidecars,
         .limits = final.resources.limits,
-        .requestDigest = try migration.digest(a, packet),
+        .requestDigest = request_digest,
     });
-    try exports.append(a, .{ .name = "xray-request.json", .bytes = packet });
     try exports.append(a, .{ .name = "runtime.json", .bytes = summary });
     try files.publishCandidate(output, exports.items);
     try writer.writeAll(summary);
@@ -231,14 +262,15 @@ fn compile(a: Allocator, input: Value, output: Text, bins: Text, writer: *std.Io
     return true;
 }
 
-pub fn run(a: Allocator, input: Value, output: Text, bins: Text, writer: *std.Io.Writer) !bool {
-    return compile(a, input, output, bins, writer) catch |err| {
+pub fn run(a: Allocator, input: Value, output: Text, bins: Text, dat: ?Text, writer: *std.Io.Writer) !bool {
+    return compile(a, input, output, bins, dat, writer) catch |err| {
         const result = switch (err) {
             error.MissingBinary => profile.Result.failure(.corrupted, "missing_binary", "缺少可执行的 Xray 或旁路程序。"),
             error.InvalidAbi => profile.Result.failure(.corrupted, "invalid_abi", "旁路程序与目标 ABI 不兼容。"),
             error.AbiQuota => profile.Result.failure(.corrupted, "abi_quota", "旁路数量超过当前程序位宽上限。"),
             error.InvalidPort => profile.Result.failure(.corrupted, "invalid_port", "旁路端口无效、重复或不足。"),
             error.InvalidLease => profile.Result.failure(.corrupted, "invalid_lease", "旁路复用凭据无效。"),
+            error.InvalidScope => profile.Result.failure(.corrupted, "invalid_scope", "接管网桥或代际标识无效。"),
             error.InvalidChain => profile.Result.failure(.corrupted, "invalid_chain", "链式端点身份或地址无法核实。"),
             error.OutputConflict => profile.Result.failure(.corrupted, "output_conflict", "已有候选内容不同，未覆盖。"),
             else => profile.Result.failure(.corrupted, "invalid_material", "无法生成完整出站材料，旧出口保持不变。"),
