@@ -1,0 +1,194 @@
+//! Shared input boundary and diagnostics for the read-only v2 plan.
+const std = @import("std");
+const profile = @import("shunt_profile.zig");
+pub const Text = []const u8;
+pub const Value = std.json.Value;
+pub const Allocator = std.mem.Allocator;
+
+pub fn eq(a: Text, b: Text) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+pub fn get(obj: Value, name: Text) Text {
+    return obj.object.get(name).?.string;
+}
+
+pub fn required(obj: Value, name: Text) !Value {
+    if (obj != .object) return error.InvalidContext;
+    return obj.object.get(name) orelse error.InvalidContext;
+}
+
+pub fn read(obj: Value, name: Text, fallback: Text) !Text {
+    const v = obj.object.get(name) orelse return fallback;
+    if (v != .string or !profile.singleLine(v.string)) return error.InvalidContext;
+    return v.string;
+}
+
+pub fn flag(obj: Value, name: Text, fallback: bool) !bool {
+    const v = obj.object.get(name) orelse return fallback;
+    if (v != .bool) return error.InvalidContext;
+    return v.bool;
+}
+
+pub fn count(v: Value) !u32 {
+    const n = profile.number(v) orelse return error.InvalidContext;
+    if (n > std.math.maxInt(u32)) return error.InvalidContext;
+    return @intCast(n);
+}
+
+pub fn includes(values: []const Text, key: Text) bool {
+    for (values) |name| if (std.ascii.eqlIgnoreCase(name, key)) return true;
+    return false;
+}
+
+pub const Diagnostic = struct {
+    code: Text,
+    message: Text,
+    deviceId: Text = "",
+    ruleId: Text = "",
+    nodeId: Text = "",
+    field: Text = "",
+    used: ?usize = null,
+    limit: ?usize = null,
+};
+
+pub const Log = struct {
+    arena: Allocator,
+    errors: std.ArrayList(Diagnostic) = .empty,
+    warnings: std.ArrayList(Diagnostic) = .empty,
+
+    pub fn fail(self: *Log, d: Diagnostic) !void {
+        try self.errors.append(self.arena, d);
+    }
+
+    pub fn warn(self: *Log, d: Diagnostic) !void {
+        try self.warnings.append(self.arena, d);
+    }
+
+    pub fn quota(self: *Log, field: Text, used: usize, limit: ?u32) !void {
+        if (limit) |max| {
+            if (used > max) try self.fail(.{
+                .code = "quota_exceeded",
+                .field = field,
+                .used = used,
+                .limit = max,
+                .message = "超过有效资源上限，计划保留全部需求，不能裁剪后应用。",
+            });
+        }
+    }
+};
+
+pub const Capabilities = struct {
+    arch: Text = "unknown",
+    isLite: bool,
+    ipv6Ready: bool,
+    ipv6Deferred: bool,
+    xtMacV4: bool,
+    xtMacV6: bool,
+    ipsetV6: bool,
+    ip6tables: bool = true,
+    // Older snapshots predate the distinct userspace REDIRECT probe.
+    redirectV6: bool = true,
+    policyRoutingV6: bool = true,
+    tproxyV6: bool = true,
+    tproxyV4: bool = true,
+    policyRoutingV4: bool = true,
+    dnsPlan: Text,
+    dnsGroupsUsed: u32,
+    dnsGroupsMax: u32,
+    supportedSidecars: []const Text,
+    unsupportedProtocols: []const Text,
+
+    pub fn parse(a: Allocator, v: Value) !Capabilities {
+        if (v != .object) return error.InvalidContext;
+        // Reject numeric strings and non-string protocol names. Extra host
+        // metadata can be present but must not alter effective limits.
+        _ = try count(try required(v, "dnsGroupsUsed"));
+        _ = try count(try required(v, "dnsGroupsMax"));
+        _ = try read(v, "arch", "unknown");
+        _ = try read(v, "dnsPlan", "");
+        const caps = std.json.parseFromValueLeaky(Capabilities, a, v, .{ .ignore_unknown_fields = true }) catch return error.InvalidContext;
+        if (!eq(caps.dnsPlan, "chinadns-ng") and !eq(caps.dnsPlan, "smartdns")) return error.InvalidContext;
+        if (!profile.singleLine(caps.arch) or caps.arch.len == 0) return error.InvalidContext;
+        for ([_]Text{ "supportedSidecars", "unsupportedProtocols" }) |field| {
+            const list = try required(v, field);
+            if (list != .array) return error.InvalidContext;
+            for (list.array.items) |s| if (s != .string or !profile.singleLine(s.string) or s.string.len == 0) return error.InvalidContext;
+        }
+        return caps;
+    }
+
+    pub fn v6Reason(self: Capabilities, requested: bool) Text {
+        if (!requested) return "disabled";
+        if (self.ipv6Deferred) return "deferred";
+        if (!self.ipv6Ready) return "wan_not_ready";
+        if (!self.ip6tables) return "ip6tables_unavailable";
+        if (!self.ipsetV6) return "ipset6_unavailable";
+        if (!self.policyRoutingV6) return "policy_routing6_unavailable";
+        if (!self.redirectV6) return "redirect6_unavailable";
+        if (!self.tproxyV6) return "tproxy6_unavailable";
+        return "";
+    }
+};
+
+pub const Limits = struct {
+    maxDevices: u32 = 56,
+    maxKernelCards: u32 = 32,
+    maxXrayCards: u32 = 24,
+    maxRules: u32 = 64,
+    maxPhysicalRules: ?u32 = null,
+    maxTargets: u32 = 16,
+    maxSidecars: u32 = 4,
+    maxSidecarProcesses: ?u32 = null,
+    maxTuic: u32 = 1,
+    maxSsr: u32 = 2,
+    maxAnytls: ?u32 = null,
+    maxListenerFds: ?u32 = null,
+    isLite: bool = false,
+
+    pub fn parse(raw: ?Value, caps: Capabilities) !Limits {
+        const is64 = includes(&.{ "aarch64", "arm64", "hnd_v8", "ipq64", "mtk", "x86_64", "amd64" }, caps.arch);
+        const tuic: u32 = if (is64) 2 else 1;
+        const ssr: u32 = if (is64) 3 else 2;
+        var limits = Limits{ .maxTuic = tuic, .maxSsr = ssr, .isLite = caps.isLite };
+        if (raw) |v| {
+            if (v != .object) return error.InvalidContext;
+            for (v.object.keys(), v.object.values()) |key, value| {
+                var known = false;
+                inline for (std.meta.fields(Limits)) |field| {
+                    if (eq(key, field.name)) {
+                        known = true;
+                        if (comptime field.type == bool) {
+                            if (value != .bool or value.bool != caps.isLite) return error.InvalidContext;
+                        } else @field(limits, field.name) = try count(value);
+                    }
+                }
+                if (!known) return error.InvalidContext;
+            }
+        }
+        // Current sidecar executables impose a ceiling even if a host
+        // supplies a more generous software quota. Never infer Lite support.
+        limits.maxTuic = if (includes(caps.supportedSidecars, "tuic")) @min(tuic, limits.maxTuic) else 0;
+        limits.maxSsr = if (includes(caps.supportedSidecars, "ssr")) @min(ssr, limits.maxSsr) else 0;
+        if (!includes(caps.supportedSidecars, "anytls")) limits.maxAnytls = 0;
+        return limits;
+    }
+};
+
+// Same protected domains as the single-tree runtime builder.
+pub const direct_204 = [_][]const u8{
+    "full:connectivitycheck.platform.hicloud.com",
+    "full:connectivitycheck.platform.hihonorcloud.com",
+    "full:connectivitycheck.cbg-app.huawei.com",
+    "full:connect.rom.miui.com",
+    "full:wifi.vivo.com.cn",
+    "full:conn1.oppomobile.com",
+    "full:conn2.oppomobile.com",
+    "full:connectivity.samsung.com.cn",
+    "full:www.qualcomm.cn",
+};
+
+// Static ignlist entries from ssconfig.sh. Dynamic entries require evidence.
+pub const guardAddresses = [_]Text{
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "192.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4", "223.5.5.5", "223.6.6.6", "114.114.114.114", "114.114.115.115", "1.2.4.8", "210.2.4.8", "117.50.11.11", "117.50.22.22", "180.76.76.76", "119.29.29.29", "::1/128", "fe80::/10",
+};

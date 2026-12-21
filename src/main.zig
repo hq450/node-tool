@@ -1,6 +1,20 @@
 const std = @import("std");
+const shunt_profile = @import("shunt_profile.zig");
+const shunt_resolver = @import("shunt_resolver.zig");
+const shunt_legacy_acl = @import("shunt_legacy_acl.zig");
+const shunt_migration = @import("shunt_migration.zig");
+const shunt_journal = @import("shunt_journal.zig");
+const shunt_plan = @import("shunt_plan.zig");
+const shunt_xray = @import("shunt_xray.zig");
+const shunt_runtime = @import("shunt_runtime.zig");
+const shunt_tcp = @import("shunt_tcp.zig");
+const shunt_udp = @import("shunt_udp.zig");
+const shunt_dual = @import("shunt_dual.zig");
+const shunt_ondemand = @import("shunt_ondemand.zig");
+const shunt_preview = @import("shunt_preview.zig");
+const ip_address = @import("ip_address.zig");
 
-const app_version = "0.1.50";
+const app_version = "0.1.51";
 const webtest_cache_gen_rev = "20261216_no_global_tfo";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -41,6 +55,24 @@ const Command = enum {
     node_stamp,
     airport_dns_runtime,
     build_shunt_config,
+    shunt_profile_validate,
+    shunt_profile_resolve,
+    shunt_legacy_acl,
+    shunt_profile_migrate,
+    shunt_plan,
+    shunt_xray,
+    shunt_cold,
+    shunt_runtime,
+    shunt_tcp,
+    shunt_udp,
+    shunt_dual,
+    shunt_ondemand,
+    shunt_journal,
+    shunt_request,
+    shunt_digest,
+    shunt_preview,
+    shunt_confirm,
+    shunt_trace,
     version,
 };
 
@@ -84,6 +116,8 @@ const QueryOptions = struct {
     input: ?[]const u8 = null,
     ids_file: ?[]const u8 = null,
     output_dir: ?[]const u8 = null,
+    bin_dir: ?[]const u8 = null,
+    dat_dir: ?[]const u8 = null,
     profile: ?[]const u8 = null,
     meta_path: ?[]const u8 = null,
     accounts_path: ?[]const u8 = null,
@@ -273,6 +307,12 @@ const SkipdClient = struct {
         allocator.free(body);
     }
 
+    fn setChanged(self: *SkipdClient, allocator: std.mem.Allocator, key: []const u8, value: []const u8) !void {
+        const before = try self.getAlloc(allocator, key);
+        defer if (before) |v| allocator.free(v);
+        if (!std.mem.eql(u8, before orelse "", value)) try self.setValue(allocator, key, value);
+    }
+
     fn setValue(self: *SkipdClient, allocator: std.mem.Allocator, key: []const u8, value: []const u8) !void {
         if (value.len == 0) {
             try self.removeKey(allocator, key);
@@ -449,10 +489,25 @@ const WebtestGroupBucket = struct {
     }
 };
 
+pub const ShuntMaterial = struct {
+    outbound: ?std.json.Value = null,
+    helper: ?std.json.Value = null,
+};
+
 const WebtestRuntimeConfig = struct {
+    // When producing a B12 candidate the existing native leaf renderers
+    // return JSON in memory. Never write/execute their legacy helper scripts.
     linux_ver: []u8,
     resolv_mode: []u8,
     resolver: []u8,
+    capture: ?*ShuntMaterial = null,
+
+    fn emit(self: WebtestRuntimeConfig, a: std.mem.Allocator, path: []const u8, bytes: []const u8) !void {
+        const sink = self.capture orelse return writeFileAtomic(path, bytes);
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{ .allocate = .alloc_always });
+        if (value != .object) return error.InvalidMaterial;
+        if (std.mem.endsWith(u8, path, "_outbounds.json")) sink.outbound = value else sink.helper = value;
+    }
 
     fn deinit(self: *WebtestRuntimeConfig, allocator: std.mem.Allocator) void {
         allocator.free(self.linux_ver);
@@ -698,6 +753,7 @@ pub fn main() void {
                 printUsage(std.fs.File.stdout().deprecatedWriter()) catch {};
                 std.process.exit(0);
             },
+            error.ProfileRejected => std.process.exit(1),
             error.InvalidArguments => {
                 printUsage(stderr) catch {};
             },
@@ -757,6 +813,7 @@ fn run() !void {
         .airport_dns_runtime => {
             try runAirportDnsRuntime(allocator, options.query);
         },
+        .shunt_profile_validate, .shunt_profile_resolve, .shunt_legacy_acl, .shunt_profile_migrate, .shunt_plan, .shunt_xray, .shunt_cold, .shunt_runtime, .shunt_tcp, .shunt_udp, .shunt_dual, .shunt_ondemand, .shunt_journal, .shunt_request, .shunt_digest, .shunt_preview, .shunt_confirm, .shunt_trace => try runShuntProfile(allocator, options.query, options.command),
         .build_shunt_config => {
             try runBuildShuntConfig(allocator, options.query);
         },
@@ -893,12 +950,77 @@ fn parseArgs(args: []const []const u8) !Options {
         if (std.mem.eql(u8, args[1], "normalize-secrets")) break :blk Command.normalize_secrets;
         if (std.mem.eql(u8, args[1], "node-stamp")) break :blk Command.node_stamp;
         if (std.mem.eql(u8, args[1], "airport-dns-runtime")) break :blk Command.airport_dns_runtime;
+        if (std.mem.eql(u8, args[1], "shunt-profile-validate")) break :blk Command.shunt_profile_validate;
+        if (std.mem.eql(u8, args[1], "shunt-profile-resolve")) break :blk Command.shunt_profile_resolve;
+        if (std.mem.eql(u8, args[1], "shunt-legacy-acl")) break :blk Command.shunt_legacy_acl;
+        if (std.mem.eql(u8, args[1], "shunt-tcp4")) break :blk Command.shunt_tcp;
+        if (std.mem.eql(u8, args[1], "shunt-udp4")) break :blk Command.shunt_udp;
+        if (std.mem.eql(u8, args[1], "shunt-dual")) break :blk Command.shunt_dual;
+        if (std.mem.eql(u8, args[1], "shunt-request")) break :blk Command.shunt_request;
+        if (std.mem.eql(u8, args[1], "shunt-digest")) break :blk Command.shunt_digest;
+        if (std.mem.eql(u8, args[1], "shunt-journal")) break :blk Command.shunt_journal;
+        if (std.mem.eql(u8, args[1], "shunt-ondemand")) break :blk Command.shunt_ondemand;
+        if (std.mem.eql(u8, args[1], "shunt-runtime")) break :blk Command.shunt_runtime;
+        if (std.mem.eql(u8, args[1], "shunt-xray")) break :blk Command.shunt_xray;
+        if (std.mem.eql(u8, args[1], "shunt-cold")) break :blk Command.shunt_cold;
+        if (std.mem.eql(u8, args[1], "shunt-plan")) break :blk Command.shunt_plan;
+        if (std.mem.eql(u8, args[1], "shunt-preview")) break :blk Command.shunt_preview;
+        if (std.mem.eql(u8, args[1], "shunt-confirm")) break :blk Command.shunt_confirm;
+        if (std.mem.eql(u8, args[1], "shunt-trace")) break :blk Command.shunt_trace;
+        if (std.mem.eql(u8, args[1], "shunt-profile-migrate")) break :blk Command.shunt_profile_migrate;
         if (std.mem.eql(u8, args[1], "build-shunt-config")) break :blk Command.build_shunt_config;
         if (std.mem.eql(u8, args[1], "version")) break :blk Command.version;
         return error.InvalidArguments;
     };
 
     var query = QueryOptions{};
+    // These offline commands have no socket or live output path. Only the
+    // migrator and candidate compiler accept a private export directory.
+    const exporting = command == .shunt_profile_migrate or command == .shunt_xray or command == .shunt_cold or command == .shunt_runtime or command == .shunt_tcp or command == .shunt_udp or command == .shunt_dual or command == .shunt_ondemand or command == .shunt_journal;
+    if (command == .shunt_profile_validate or command == .shunt_profile_resolve or
+        command == .shunt_legacy_acl or exporting or command == .shunt_plan or
+        command == .shunt_preview or command == .shunt_confirm or command == .shunt_trace or command == .shunt_request or command == .shunt_digest)
+    {
+        if (args.len == 3 and (std.mem.eql(u8, args[2], "--help") or std.mem.eql(u8, args[2], "-h"))) {
+            try printCommandUsage(command, std.fs.File.stdout().deprecatedWriter());
+            std.process.exit(0);
+        }
+        var pos: usize = 2;
+        while (pos < args.len) : (pos += 1) {
+            const option = args[pos];
+            if (command == .shunt_ondemand and std.mem.eql(u8, option, "--dat-dir")) {
+                pos += 1;
+                if (pos == args.len or query.dat_dir != null or !std.fs.path.isAbsolute(args[pos])) return error.InvalidArguments;
+                query.dat_dir = args[pos];
+                continue;
+            }
+            if ((command == .shunt_runtime or command == .shunt_ondemand) and std.mem.eql(u8, option, "--bin-dir")) {
+                pos += 1;
+                if (pos == args.len or query.bin_dir != null or !std.fs.path.isAbsolute(args[pos])) return error.InvalidArguments;
+                query.bin_dir = args[pos];
+                continue;
+            }
+            if (exporting and std.mem.eql(u8, option, "--output-dir")) {
+                pos += 1;
+                if (pos == args.len or query.output_dir != null or args[pos].len == 0 or
+                    std.mem.startsWith(u8, args[pos], "--")) return error.InvalidArguments;
+                query.output_dir = args[pos];
+                continue;
+            }
+            if (query.stdin_input or query.input != null) return error.InvalidArguments;
+            if (std.mem.eql(u8, option, "--stdin") or std.mem.eql(u8, option, "-")) {
+                query.stdin_input = true;
+            } else if (std.mem.eql(u8, option, "--file") or std.mem.eql(u8, option, "--input")) {
+                pos += 1;
+                if (pos == args.len or args[pos].len == 0 or std.mem.startsWith(u8, args[pos], "--"))
+                    return error.InvalidArguments;
+                if (std.mem.eql(u8, args[pos], "-")) query.stdin_input = true else query.input = args[pos];
+            } else return error.InvalidArguments;
+        }
+        if (exporting and query.output_dir == null) return error.InvalidArguments;
+        if (query.input == null) query.stdin_input = true;
+        return .{ .command = command, .query = query };
+    }
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -1647,7 +1769,7 @@ fn runJson2Node(allocator: std.mem.Allocator, state: *SchemaState, query: QueryO
         }
     }
 
-    try reconcileReferenceState(allocator, state);
+    try reconcileReferenceState(allocator, state, old_nodes);
     var plan = try buildPlanSummary(allocator, &old_state, old_nodes, state, state.nodes);
     defer plan.deinit(allocator);
 
@@ -1767,8 +1889,8 @@ fn runSyncSource(allocator: std.mem.Allocator, state: *SchemaState, query: Query
     state.nodes = try final_nodes.toOwnedSlice(allocator);
     state.next_id = source_state.next_id;
 
-    try reconcileReferenceState(allocator, state);
-    var plan = try buildPlanSummary(allocator, state, old_nodes, state, state.nodes);
+    try reconcileReferenceState(allocator, state, old_nodes);
+    var plan = try buildPlanSummary(allocator, &old_state, old_nodes, state, state.nodes);
     defer plan.deinit(allocator);
 
     if (query.plan_output) |plan_output| {
@@ -1845,6 +1967,34 @@ fn rewriteNodeIdAlloc(allocator: std.mem.Allocator, raw_json: []const u8, new_id
     return try renderCompactJsonAlloc(allocator, root.*);
 }
 
+fn remapChainAfterCompaction(allocator: std.mem.Allocator, node: *NodeRecord, old: []const NodeRecord, next: []const NodeRecord) !void {
+    if (!std.mem.eql(u8, node.type_id, "10")) return;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var doc = try std.json.parseFromSliceLeaky(std.json.Value, a, node.raw_json, .{});
+    var dirty = false;
+    for ([_][]const u8{ "chain_relay_id", "chain_landing_id" }, [_][]const u8{ "chain_relay_identity", "chain_landing_identity" }) |key, proof| {
+        const id = jsonObjStrField(doc.object, key);
+        const identity = jsonObjStrField(doc.object, proof);
+        const idx = boundIndex(old, id, identity) orelse {
+            if (id.len != 0 and identity.len == 0) return error.InvalidChain;
+            continue;
+        };
+        if (old[idx].identity.len == 0) return error.InvalidChain;
+        if (!std.mem.eql(u8, next[idx].id, id) or identity.len == 0) {
+            try jsonPutString(a, &doc.object, key, next[idx].id);
+            try jsonPutString(a, &doc.object, proof, old[idx].identity);
+            dirty = true;
+        }
+    }
+    if (dirty) {
+        const json = try renderCompactJsonAlloc(allocator, doc);
+        allocator.free(node.raw_json);
+        node.raw_json = json;
+    }
+}
+
 fn runCompactIds(allocator: std.mem.Allocator, state: *SchemaState, query: QueryOptions) !void {
     const old_nodes = try cloneNodeSlice(allocator, state.nodes);
     defer freeNodeSlice(allocator, old_nodes);
@@ -1865,8 +2015,31 @@ fn runCompactIds(allocator: std.mem.Allocator, state: *SchemaState, query: Query
 
     state.next_id = state.nodes.len + 1;
     if (!query.dry_run and changed > 0) {
+        try anchorSelection(allocator, old_nodes, state.current_id, &state.current_identity);
+        try anchorSelection(allocator, old_nodes, state.failover_id, &state.failover_identity);
+        // This operation knows the positional mapping; a duplicate identity
+        // alone could not establish the destination after renumbering.
+        if (boundIndex(old_nodes, state.current_id, state.current_identity)) |idx|
+            try replaceOwnedString(allocator, &state.current_id, state.nodes[idx].id);
+        if (boundIndex(old_nodes, state.failover_id, state.failover_identity)) |idx|
+            try replaceOwnedString(allocator, &state.failover_id, state.nodes[idx].id);
+        for (state.nodes) |*node| try remapChainAfterCompaction(allocator, node, old_nodes, state.nodes);
         try writeSchema2State(allocator, query.socket_path, old_nodes, state);
-        clearNodeIdBoundCaches();
+        const installed = std.mem.eql(u8, query.socket_path, skipd_socket_path_default);
+        if (installed) clearNodeIdBoundCaches();
+        // Schema-v2 profiles use the journal. Never rewrite their archived
+        // legacy fallback in the middle of a catalog operation.
+        if (!managedShunt(query.socket_path)) {
+            var refs = ParsedPlanRefs{};
+            defer refs.maps.deinit(allocator); // borrowed strings from the two snapshots
+            for (old_nodes, state.nodes) |old, new| try refs.maps.append(allocator, .{
+                .same_endpoint = true, .old_id = old.id, .old_identity = old.identity,
+                .new_id = new.id, .new_identity = new.identity,
+            });
+            var client = try SkipdClient.connect(query.socket_path);
+            defer client.deinit();
+            try runSyncRefsCore(allocator, &client, state, &refs, query, std.io.null_writer);
+        }
     }
 
     const stdout = std.fs.File.stdout().deprecatedWriter();
@@ -1938,7 +2111,7 @@ fn runPlan(allocator: std.mem.Allocator, state: *SchemaState, query: QueryOption
             .skipped => {},
         }
     }
-    try reconcileReferenceState(allocator, &draft);
+    try reconcileReferenceState(allocator, &draft, old_nodes);
 
     var plan = try buildPlanSummary(allocator, state, old_nodes, &draft, draft.nodes);
     defer plan.deinit(allocator);
@@ -3056,13 +3229,190 @@ fn readInputCompatAlloc(allocator: std.mem.Allocator, input_path: ?[]const u8, u
     return try readStreamCompatAlloc(allocator, file, max_bytes);
 }
 
+fn runShuntProfile(allocator: std.mem.Allocator, query: QueryOptions, command: Command) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const data = readInputCompatAlloc(allocator, query.input, query.stdin_input, shunt_profile.max_input);
+    defer if (data) |bytes| allocator.free(bytes) else |_| {};
+    if (command == .shunt_digest) {
+        const hash = try @import("shunt_migration.zig").digest(arena.allocator(), try data);
+        return std.fs.File.stdout().deprecatedWriter().print("{s}\n", .{hash[7..]});
+    }
+    const document: shunt_profile.Document = if (data) |bytes|
+        shunt_profile.readDocument(arena.allocator(), bytes) catch
+            .{ .failure = shunt_profile.Result.failure(.@"error", "memory", "读取资源不足") }
+    else |err|
+        .{ .failure = switch (err) {
+            error.FileNotFound => shunt_profile.Result.failure(.not_initialized, "missing_file", "档案尚未初始化"),
+            error.FileTooBig => shunt_profile.Result.failure(.@"error", "too_large", "档案超出读取上限"),
+            else => shunt_profile.Result.failure(.@"error", "read_error", "无法读取档案"),
+        } };
+
+    var buffer: [4096]u8 = undefined;
+    var output = std.fs.File.stdout().writerStreaming(&buffer);
+    if ((command == .shunt_preview or command == .shunt_confirm or command == .shunt_trace) and document == .value) {
+        const ok = try shunt_preview.run(arena.allocator(), document.value, &output.interface, switch (command) {
+            .shunt_preview => .preview,
+            .shunt_confirm => .confirm,
+            .shunt_trace => .trace,
+            else => unreachable,
+        });
+        try output.interface.flush();
+        if (!ok) return error.ProfileRejected;
+        return;
+    }
+    if ((command == .shunt_tcp or command == .shunt_udp or command == .shunt_dual) and document == .value) {
+        const render = switch (command) {
+            .shunt_tcp => &shunt_tcp.run,
+            .shunt_udp => &shunt_udp.run,
+            .shunt_dual => &shunt_dual.run,
+            else => unreachable,
+        };
+        const ok = try render(arena.allocator(), document.value, query.output_dir.?, &output.interface);
+        try output.interface.flush();
+        if (!ok) return error.ProfileRejected;
+        return;
+    }
+    if (command == .shunt_request) {
+        if (document != .value) return error.InvalidRequest;
+        try @import("shunt_request.zig").check(arena.allocator(), try data, document.value, &output.interface);
+        try output.interface.flush();
+        return;
+    }
+    if (command == .shunt_journal) {
+        if (document != .value) return error.ProfileRejected;
+        try shunt_journal.run(arena.allocator(), document.value, query.output_dir.?, &output.interface);
+        try output.interface.flush();
+        return;
+    }
+    if (command == .shunt_ondemand and document == .value) {
+        const ok = try shunt_ondemand.run(arena.allocator(), document.value, query.output_dir.?, query.bin_dir orelse "/koolshare/bin", query.dat_dir orelse "/koolshare/ss/rules_ng2/dat", &output.interface);
+        try output.interface.flush();
+        if (!ok) return error.ProfileRejected;
+        return;
+    }
+    if (command == .shunt_runtime and document == .value) {
+        const ok = try shunt_runtime.run(arena.allocator(), document.value, query.output_dir.?, query.bin_dir orelse "/koolshare/bin", &output.interface);
+        try output.interface.flush();
+        if (!ok) return error.ProfileRejected;
+        return;
+    }
+    if ((command == .shunt_xray or command == .shunt_cold) and document == .value) {
+        const ok = try shunt_xray.run(arena.allocator(), document.value, query.output_dir.?, &output.interface, command == .shunt_cold);
+        try output.interface.flush();
+        if (!ok) return error.ProfileRejected;
+        return;
+    }
+    if (command == .shunt_plan and document == .value) {
+        const ok = try shunt_plan.run(arena.allocator(), document.value, &output.interface);
+        try output.interface.flush();
+        if (!ok) return error.ProfileRejected;
+        return;
+    }
+    if (command == .shunt_profile_migrate and document == .value) {
+        const ok = try shunt_migration.run(arena.allocator(), try data, document.value, query.output_dir.?, &output.interface);
+        try output.interface.flush();
+        if (!ok) return error.ProfileRejected;
+        return;
+    }
+    if (command == .shunt_legacy_acl) {
+        const rejected = switch (document) {
+            .failure => |failure| failure,
+            .value => |value| if (shunt_legacy_acl.inspect(arena.allocator(), value)) |acl| {
+                try std.json.Stringify.value(acl, .{}, &output.interface);
+                try output.interface.writeByte('\n');
+                try output.interface.flush();
+                return;
+            } else |err| shunt_legacy_acl.failure(err),
+        };
+        try rejected.write(&output.interface);
+        try output.interface.flush();
+        return error.ProfileRejected;
+    }
+    const result: shunt_resolver.Result = switch (document) {
+        .failure => |failure| .{ .validation = failure },
+        .value => |value| if (command == .shunt_profile_validate)
+            .{ .validation = shunt_profile.validateValue(arena.allocator(), value) catch
+                shunt_profile.Result.failure(.@"error", "memory", "校验资源不足") }
+        else
+            shunt_resolver.resolve(arena.allocator(), value) catch |err| .{ .validation = switch (err) {
+                error.OutOfMemory => shunt_profile.Result.failure(.@"error", "memory", "解析资源不足"),
+                error.TooLarge => shunt_profile.Result.failure(.@"error", "too_large", "引用结果超过容量限制"),
+                else => shunt_profile.Result.failure(.corrupted, "invalid_catalog", "节点、预设目录或解析上下文无效"),
+            } },
+    };
+    const ok = try result.write(&output.interface);
+    try output.interface.flush();
+    if (!ok) return error.ProfileRejected;
+}
+
+test "preview, confirmation and trace accept snapshot input only" {
+    for ([_][]const u8{ "shunt-preview", "shunt-confirm", "shunt-trace" }) |cmd| {
+        try std.testing.expect((try parseArgs(&.{ "node-tool", cmd, "--stdin" })).query.stdin_input);
+        try std.testing.expectEqualStrings("draft 2.json", (try parseArgs(&.{ "node-tool", cmd, "--file", "draft 2.json" })).query.input.?);
+        for ([_][]const u8{ "--socket", "--output", "--output-dir", "--plan", "--source" }) |option|
+            try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "node-tool", cmd, option, "unused" }));
+        try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "node-tool", cmd, "--file", "file", "--stdin" }));
+    }
+}
+
+test "shunt-plan accepts only snapshot input" {
+    const cmd = "shunt-plan";
+    try std.testing.expect((try parseArgs(&.{ "node-tool", cmd })).query.stdin_input);
+    try std.testing.expectEqualStrings("x y", (try parseArgs(&.{ "node-tool", cmd, "--file", "x y" })).query.input.?);
+    for ([_][]const u8{ "--output-dir", "--output", "--socket", "--plan" }) |option| {
+        try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "node-tool", cmd, option, "/tmp/not-used" }));
+    }
+    try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "node-tool", cmd, "--stdin", "--file", "test" }));
+}
+
+test "migration accepts exactly one temporary destination and has no live options" {
+    const cmd = "shunt-profile-migrate";
+    const args = (try parseArgs(&.{ "node-tool", cmd, "--output-dir", "/tmp/new", "--file", "test input" })).query;
+    try std.testing.expectEqualStrings("/tmp/new", args.output_dir.?);
+    try std.testing.expectEqualStrings("test input", args.input.?);
+    try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "node-tool", cmd, "--stdin" }));
+    try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "node-tool", cmd, "--output-dir", "/tmp/a", "--output-dir", "/tmp/b" }));
+    try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "node-tool", cmd, "--output-dir", "/tmp/a", "--socket", "skipd" }));
+    try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "node-tool", cmd, "--file", "a", "--output-dir", "/tmp/a", "--stdin" }));
+}
+
+test "shunt-profile-validate input is unambiguous" {
+    try std.testing.expect((try parseArgs(&.{ "node-tool", "shunt-profile-resolve" })).query.stdin_input);
+    try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "node-tool", "shunt-profile-resolve", "--socket", "bad" }));
+    try std.testing.expect((try parseArgs(&.{ "node-tool", "shunt-profile-validate" })).query.stdin_input);
+    try std.testing.expectEqualStrings("a b", (try parseArgs(&.{ "node-tool", "shunt-profile-validate", "--file", "a b" })).query.input.?);
+    try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "node-tool", "shunt-profile-validate", "--stdin", "--file", "a" }));
+    try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "node-tool", "shunt-profile-validate", "--output", "a" }));
+}
+
+test {
+    _ = shunt_profile;
+    _ = shunt_resolver;
+    _ = shunt_legacy_acl;
+    _ = shunt_migration;
+    _ = shunt_plan;
+    _ = shunt_xray;
+    _ = shunt_runtime;
+    _ = shunt_tcp;
+    _ = shunt_udp;
+    _ = shunt_dual;
+    _ = shunt_ondemand;
+    _ = shunt_journal;
+    _ = shunt_preview;
+    _ = @import("shunt_migration_files.zig");
+    _ = @import("shunt_migrate_demo.zig");
+    _ = @import("shunt_migrate_rules.zig");
+    _ = @import("shunt_presets.zig");
+}
+
 fn writeSchema2State(allocator: std.mem.Allocator, socket_path: []const u8, old_nodes: []const NodeRecord, state: *SchemaState) !void {
     var client = try SkipdClient.connect(socket_path);
     defer client.deinit();
 
     const old_order_csv = try joinNodeOrderCsvAlloc(allocator, old_nodes);
     defer allocator.free(old_order_csv);
-    try reconcileReferenceState(allocator, state);
+    try reconcileReferenceState(allocator, state, old_nodes);
     const new_order_csv = try joinNodeOrderCsvAlloc(allocator, state.nodes);
     defer allocator.free(new_order_csv);
 
@@ -3108,7 +3458,7 @@ fn writeSchema2State(allocator: std.mem.Allocator, socket_path: []const u8, old_
         try client.setValue(allocator, "fss_node_next_id", next_id_str);
     }
     state.next_id = new_next_id;
-    try client.setValue(allocator, "fss_data_schema", "2");
+    try client.setChanged(allocator, "fss_data_schema", "2");
 
     if (node_data_changed or order_changed) {
         const ts = nowMs();
@@ -3118,84 +3468,67 @@ fn writeSchema2State(allocator: std.mem.Allocator, socket_path: []const u8, old_
         try client.setValue(allocator, "fss_node_config_ts", ts_str);
     }
 
-    const current_before_id = try dupOrEmpty(allocator, try client.getAlloc(allocator, "fss_node_current"));
-    defer allocator.free(current_before_id);
-    const current_before_identity = try dupOrEmpty(allocator, try client.getAlloc(allocator, "fss_node_current_identity"));
-    defer allocator.free(current_before_identity);
-    if (!std.mem.eql(u8, current_before_id, state.current_id) or !std.mem.eql(u8, current_before_identity, state.current_identity)) {
-        if (state.current_id.len > 0) {
-            try client.setValue(allocator, "fss_node_current", state.current_id);
-            try client.setValue(allocator, "fss_node_current_identity", state.current_identity);
-        } else {
-            try client.removeKey(allocator, "fss_node_current");
-            try client.removeKey(allocator, "fss_node_current_identity");
-        }
-    }
-    if (state.current_id.len > 0) {
-        try client.setValue(allocator, "ssconf_basic_node", state.current_id);
-    } else {
-        try client.removeKey(allocator, "ssconf_basic_node");
-    }
-
-    const failover_before_id = try dupOrEmpty(allocator, try client.getAlloc(allocator, "fss_node_failover_backup"));
-    defer allocator.free(failover_before_id);
-    const failover_before_identity = try dupOrEmpty(allocator, try client.getAlloc(allocator, "fss_node_failover_identity"));
-    defer allocator.free(failover_before_identity);
-    if (!std.mem.eql(u8, failover_before_id, state.failover_id) or !std.mem.eql(u8, failover_before_identity, state.failover_identity)) {
-        if (state.failover_id.len > 0) {
-            try client.setValue(allocator, "fss_node_failover_backup", state.failover_id);
-            try client.setValue(allocator, "fss_node_failover_identity", state.failover_identity);
-        } else {
-            try client.removeKey(allocator, "fss_node_failover_backup");
-            try client.removeKey(allocator, "fss_node_failover_identity");
-        }
-    }
-    if (state.failover_id.len > 0) {
-        try client.setValue(allocator, "ss_failover_s4_3", state.failover_id);
-    } else {
-        try client.removeKey(allocator, "ss_failover_s4_3");
-    }
+    try client.setChanged(allocator, "fss_node_current_identity", state.current_identity);
+    try client.setChanged(allocator, "fss_node_current", state.current_id);
+    try client.setChanged(allocator, "ssconf_basic_node", state.current_id);
+    try client.setChanged(allocator, "fss_node_failover_identity", state.failover_identity);
+    try client.setChanged(allocator, "fss_node_failover_backup", state.failover_id);
+    try client.setChanged(allocator, "ss_failover_s4_3", state.failover_id);
 }
 
-fn reconcileReferenceState(allocator: std.mem.Allocator, state: *SchemaState) !void {
-    var current_idx: ?usize = null;
-    if (state.current_identity.len > 0) {
-        current_idx = findNodeIndexByIdentity(state.nodes, state.current_identity);
+// Numeric IDs can be reused during an import or compaction. A recorded
+// identity is authoritative; never pick the first of several candidates.
+fn boundIndex(nodes: []const NodeRecord, id: []const u8, identity: []const u8) ?usize {
+    const pair = if (id.len > 0) findNodeIndexById(nodes, id) else null;
+    if (identity.len == 0) return pair;
+    if (pair) |idx| if (std.mem.eql(u8, nodes[idx].identity, identity)) return idx;
+    var match: ?usize = null;
+    for (nodes, 0..) |n, idx| {
+        if (!std.mem.eql(u8, n.identity, identity)) continue;
+        if (match != null) return null;
+        match = idx;
     }
-    if (current_idx == null and state.current_id.len > 0) {
-        current_idx = findNodeIndexById(state.nodes, state.current_id);
-    }
+    return match;
+}
 
-    if (state.nodes.len == 0) {
-        allocator.free(state.current_id);
-        allocator.free(state.current_identity);
-        allocator.free(state.failover_id);
-        allocator.free(state.failover_identity);
-        state.current_id = try allocator.dupe(u8, "");
-        state.current_identity = try allocator.dupe(u8, "");
-        state.failover_id = try allocator.dupe(u8, "");
-        state.failover_identity = try allocator.dupe(u8, "");
-        return;
-    }
+fn selectionIndex(allocator: std.mem.Allocator, old: []const NodeRecord, nodes: []const NodeRecord, id: []const u8, identity: []const u8) !?usize {
+    if (boundIndex(nodes, id, identity)) |idx| return idx;
+    if (identity.len == 0 or findNodeIndexByIdentity(nodes, identity) != null) return null;
+    const from = boundIndex(old, "", identity) orelse return null;
+    const to = findNodeIndexById(nodes, id) orelse return null;
+    if (!std.mem.eql(u8, old[from].id, id) or nodes[to].identity.len == 0 or
+        boundIndex(nodes, "", nodes[to].identity) == null or findNodeIndexByIdentity(old, nodes[to].identity) != null) return null;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const before = try std.json.parseFromSliceLeaky(std.json.Value, a, old[from].raw_json, .{});
+    const after = try std.json.parseFromSliceLeaky(std.json.Value, a, nodes[to].raw_json, .{});
+    return if (try @import("shunt_catalog.zig").sniOnly(a, before, after)) to else null;
+}
 
-    const resolved_current = current_idx orelse 0;
-    try replaceOwnedString(allocator, &state.current_id, state.nodes[resolved_current].id);
-    try replaceOwnedString(allocator, &state.current_identity, state.nodes[resolved_current].identity);
+fn anchorSelection(a: std.mem.Allocator, old: []const NodeRecord, id: []const u8, identity: *[]u8) !void {
+    if (id.len == 0 or identity.*.len != 0) return;
+    const idx = findNodeIndexById(old, id) orelse return;
+    try replaceOwnedString(a, identity, old[idx].identity);
+}
 
-    var failover_idx: ?usize = null;
-    if (state.failover_identity.len > 0) {
-        failover_idx = findNodeIndexByIdentity(state.nodes, state.failover_identity);
+fn reconcileReferenceState(allocator: std.mem.Allocator, state: *SchemaState, old_nodes: []const NodeRecord) !void {
+    try anchorSelection(allocator, old_nodes, state.current_id, &state.current_identity);
+    try anchorSelection(allocator, old_nodes, state.failover_id, &state.failover_identity);
+    const first_install = state.current_id.len == 0 and state.current_identity.len == 0 and state.nodes.len > 0;
+    const current = if (first_install) @as(?usize, 0) else try selectionIndex(allocator, old_nodes, state.nodes, state.current_id, state.current_identity);
+    if (current) |idx| {
+        try replaceOwnedString(allocator, &state.current_id, state.nodes[idx].id);
+        try replaceOwnedString(allocator, &state.current_identity, state.nodes[idx].identity);
+    } else {
+        // Keep the proof for a later recovery; old clients must not use the number.
+        try replaceOwnedString(allocator, &state.current_id, "");
     }
-    if (failover_idx == null and state.failover_id.len > 0) {
-        failover_idx = findNodeIndexById(state.nodes, state.failover_id);
-    }
-
-    if (failover_idx) |idx| {
+    if (try selectionIndex(allocator, old_nodes, state.nodes, state.failover_id, state.failover_identity)) |idx| {
         try replaceOwnedString(allocator, &state.failover_id, state.nodes[idx].id);
         try replaceOwnedString(allocator, &state.failover_identity, state.nodes[idx].identity);
     } else {
         try replaceOwnedString(allocator, &state.failover_id, "");
-        try replaceOwnedString(allocator, &state.failover_identity, "");
     }
 }
 
@@ -3374,7 +3707,7 @@ fn putXrayFormObject(arena: std.mem.Allocator, parent: *std.json.Value, key: []c
     try parent.object.put(key, value);
 }
 
-fn writePrettyJsonStripNullsFile(allocator: std.mem.Allocator, path: []const u8, content: []const u8) !void {
+fn writePrettyJsonStripNullsFile(runtime_cfg: WebtestRuntimeConfig, allocator: std.mem.Allocator, path: []const u8, content: []const u8) !void {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, content, .{});
     defer parsed.deinit();
     try stripNullJsonValue(allocator, &parsed.value);
@@ -3383,7 +3716,7 @@ fn writePrettyJsonStripNullsFile(allocator: std.mem.Allocator, path: []const u8,
     defer allocator.free(pretty);
     const with_newline = try std.fmt.allocPrint(allocator, "{s}\n", .{pretty});
     defer allocator.free(with_newline);
-    try writeFileAtomic(path, with_newline);
+    try runtime_cfg.emit(allocator, path, with_newline);
 }
 
 fn wrapUserOutboundJsonAlloc(allocator: std.mem.Allocator, user_json: []const u8, target_addr: []const u8, tag_name: []const u8) !?[]u8 {
@@ -5728,6 +6061,34 @@ fn buildWebtestLeafNodeArtifactNative(allocator: std.mem.Allocator, node: NodeRe
     return false;
 }
 
+pub fn shuntLeaf(a: std.mem.Allocator, raw: std.json.Value, port: ?u16) !ShuntMaterial {
+    var row = try raw.object.cloneWithAllocator(a);
+    const kind = shunt_profile.number(raw.object.get("type").?).?;
+    // The compact plan catalog can also carry the canonical endpoint.
+    // Prefer protocol-specific fields already present in a Schema 2 record.
+    if (kind == 8 or kind == 9) {
+        const prefix: []const u8 = if (kind == 8) "hy2_" else "anytls_";
+        for ([_][]const u8{ "server", "port" }) |field| {
+            const name = try std.mem.concat(a, u8, &.{ prefix, field });
+            if (!row.contains(name)) try row.put(name, row.get(field) orelse return error.InvalidMaterial);
+        }
+    }
+    try row.put("_id", raw.object.get("id").?);
+    try row.put("_identity", raw.object.get("identity") orelse .{ .string = "" });
+    try row.put("type", .{ .string = try std.fmt.allocPrint(a, "{d}", .{kind}) });
+    var node = try parseNodeRecordFromRawJson(a, try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = row }, .{}));
+    defer node.deinit(a);
+    var ports = std.StringHashMap(u16).init(a);
+    defer ports.deinit();
+    if (port) |p| try ports.put(node.id, p);
+    var result = ShuntMaterial{};
+    const cfg = WebtestRuntimeConfig{ .linux_ver = &.{}, .resolv_mode = &.{}, .resolver = &.{}, .capture = &result };
+    if (node.retired_transport or node.server.len == 0 or node.port.len == 0 or
+        !try buildWebtestLeafNodeArtifactNative(a, node, "", "", cfg, &ports)) return error.InvalidMaterial;
+    if (result.outbound == null or (result.helper != null) != (port != null)) return error.InvalidMaterial;
+    return result;
+}
+
 fn buildWebtestNodeArtifactNative(allocator: std.mem.Allocator, node: NodeRecord, all_nodes: []const NodeRecord, node_dir: []const u8, meta_dir: []const u8, runtime_cfg: WebtestRuntimeConfig, obfs_start_ports: *const std.StringHashMap(u16)) !bool {
     if (std.mem.eql(u8, node.type_id, "10")) {
         return try buildWebtestChainNative(allocator, node, all_nodes, node_dir, meta_dir, runtime_cfg, obfs_start_ports);
@@ -5937,7 +6298,8 @@ fn buildWebtestSsNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir
         tcp_settings_line,
     });
     defer allocator.free(out_json);
-    try writeFileAtomic(out_path, out_json);
+    try runtime_cfg.emit(allocator, out_path, out_json);
+    if (runtime_cfg.capture != null) return true;
 
     if (obfs_is_tls) {
         const value = obfs_mode.?;
@@ -6039,7 +6401,8 @@ fn buildWebtestVmessNative(allocator: std.mem.Allocator, node: NodeRecord, node_
         const wrapped = try wrapUserOutboundJsonAlloc(allocator, user_json.?, node.server, tag_name);
         if (wrapped == null) return false;
         defer allocator.free(wrapped.?);
-        try writeFileAtomic(out_path, wrapped.?);
+        try runtime_cfg.emit(allocator, out_path, wrapped.?);
+        if (runtime_cfg.capture != null) return true;
 
         const meta = try std.fmt.allocPrint(
             allocator,
@@ -6244,7 +6607,8 @@ fn buildWebtestVmessNative(allocator: std.mem.Allocator, node: NodeRecord, node_
         },
     );
     defer allocator.free(out_json);
-    try writePrettyJsonStripNullsFile(allocator, out_path, out_json);
+    try writePrettyJsonStripNullsFile(runtime_cfg, allocator, out_path, out_json);
+    if (runtime_cfg.capture != null) return true;
 
     const meta = try std.fmt.allocPrint(
         allocator,
@@ -6274,7 +6638,8 @@ fn buildWebtestXrayNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
         const wrapped = try wrapUserOutboundJsonAlloc(allocator, user_json.?, node.server, tag_name);
         if (wrapped == null) return false;
         defer allocator.free(wrapped.?);
-        try writeFileAtomic(out_path, wrapped.?);
+        try runtime_cfg.emit(allocator, out_path, wrapped.?);
+        if (runtime_cfg.capture != null) return true;
 
         const meta = try std.fmt.allocPrint(
             allocator,
@@ -6511,7 +6876,8 @@ fn buildWebtestXrayNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
     const fm = try extractStringFieldAlloc(allocator, node.raw_json, "xray_fm");
     defer if (fm) |v| allocator.free(v);
     if ((extra orelse "").len == 0 and (fm orelse "").len == 0) {
-        try writePrettyJsonStripNullsFile(allocator, out_path, out_json);
+        try writePrettyJsonStripNullsFile(runtime_cfg, allocator, out_path, out_json);
+        if (runtime_cfg.capture != null) return true;
     } else {
         var arena_state = std.heap.ArenaAllocator.init(allocator);
         defer arena_state.deinit();
@@ -6523,7 +6889,8 @@ fn buildWebtestXrayNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
             try putXrayFormObject(arena, settings, "extra", extra);
         }
         try putXrayFormObject(arena, stream, "finalmask", fm);
-        try writeFileAtomic(out_path, try std.json.Stringify.valueAlloc(arena, doc, .{ .whitespace = .indent_2 }));
+        try runtime_cfg.emit(allocator, out_path, try std.json.Stringify.valueAlloc(arena, doc, .{ .whitespace = .indent_2 }));
+        if (runtime_cfg.capture != null) return true;
     }
 
     const meta = try std.fmt.allocPrint(
@@ -6612,7 +6979,8 @@ fn buildWebtestTrojanNative(allocator: std.mem.Allocator, node: NodeRecord, node
         },
     );
     defer allocator.free(out_json);
-    try writePrettyJsonStripNullsFile(allocator, out_path, out_json);
+    try writePrettyJsonStripNullsFile(runtime_cfg, allocator, out_path, out_json);
+    if (runtime_cfg.capture != null) return true;
 
     const meta = try std.fmt.allocPrint(
         allocator,
@@ -6737,7 +7105,8 @@ fn buildWebtestHy2Native(allocator: std.mem.Allocator, node: NodeRecord, node_di
         },
     );
     defer allocator.free(out_json);
-    try writeFileAtomic(out_path, out_json);
+    try runtime_cfg.emit(allocator, out_path, out_json);
+    if (runtime_cfg.capture != null) return true;
 
     const meta = try std.fmt.allocPrint(
         allocator,
@@ -6843,8 +7212,8 @@ fn buildWebtestAnyTlsNative(allocator: std.mem.Allocator, node: NodeRecord, node
         .{ node.id, port_text },
     );
     defer allocator.free(out_json);
-    try writeFileAtomic(out_path, out_json);
-    try writeFileAtomic(pass_path, anytls_pass.?);
+    try runtime_cfg.emit(allocator, out_path, out_json);
+    if (runtime_cfg.capture == null) try writeFileAtomic(pass_path, anytls_pass.?);
 
     const endpoint_path = try std.fmt.allocPrint(allocator, "{s}/{s}_anytls_endpoint.json", .{ node_dir, node.id });
     defer allocator.free(endpoint_path);
@@ -6878,7 +7247,8 @@ fn buildWebtestAnyTlsNative(allocator: std.mem.Allocator, node: NodeRecord, node
         .{ listen_json, server_json, pass_json, sni_json, insecure_bool, reuse_bool, dial_to, idle_to, idle_chk, min_idle },
     );
     defer allocator.free(endpoint_json);
-    try writeFileAtomic(endpoint_path, endpoint_json);
+    try runtime_cfg.emit(allocator, endpoint_path, endpoint_json);
+    if (runtime_cfg.capture != null) return true;
 
     const extra_args = try anytlsExtraArgs(allocator, node.raw_json);
     defer allocator.free(extra_args);
@@ -6959,7 +7329,7 @@ fn buildWebtestSsrNative(allocator: std.mem.Allocator, node: NodeRecord, node_di
         .{ node.id, port_text },
     );
     defer allocator.free(out_json);
-    try writeFileAtomic(out_path, out_json);
+    try runtime_cfg.emit(allocator, out_path, out_json);
 
     const server_json = try allocJsonStringOrEmpty(allocator, node.server);
     defer allocator.free(server_json);
@@ -6996,7 +7366,8 @@ fn buildWebtestSsrNative(allocator: std.mem.Allocator, node: NodeRecord, node_di
         .{ server_json, server_port_num, start_port, pass_json, proto_json, proto_param_json, obfs_json, obfs_param_json, method_json },
     );
     defer allocator.free(ssr_conf);
-    try writeFileAtomic(conf_path, ssr_conf);
+    try runtime_cfg.emit(allocator, conf_path, ssr_conf);
+    if (runtime_cfg.capture != null) return true;
 
     const conf_q = try shellQuoteAlloc(allocator, conf_path);
     defer allocator.free(conf_q);
@@ -7153,8 +7524,9 @@ fn buildWebtestTuicNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
         .{ node.id, port_text },
     );
     defer allocator.free(out_json);
-    try writeFileAtomic(out_path, out_json);
-    try writeFileAtomic(conf_path, tuic_conf);
+    try runtime_cfg.emit(allocator, out_path, out_json);
+    try runtime_cfg.emit(allocator, conf_path, tuic_conf);
+    if (runtime_cfg.capture != null) return true;
 
     const conf_q = try shellQuoteAlloc(allocator, conf_path);
     defer allocator.free(conf_q);
@@ -7197,62 +7569,8 @@ const ChainEndpointPair = struct {
     landing: NodeRecord,
 };
 
-fn normalizeHostAlloc(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
-    var s = std.mem.trim(u8, raw, " \t\r\n");
-    if (s.len >= 2 and s[0] == '[' and s[s.len - 1] == ']') {
-        s = s[1 .. s.len - 1];
-    }
-    while (s.len > 0 and s[s.len - 1] == '.') {
-        s = s[0 .. s.len - 1];
-    }
-    const out = try allocator.alloc(u8, s.len);
-    for (s, 0..) |ch, i| {
-        out[i] = std.ascii.toLower(ch);
-    }
-    return out;
-}
-
-fn isNonEmptyAirportKey(val: []const u8) bool {
-    const trimmed = std.mem.trim(u8, val, " \t\r\n");
-    if (trimmed.len == 0) return false;
-    if (std.ascii.eqlIgnoreCase(trimmed, "local")) return false;
-    if (std.ascii.eqlIgnoreCase(trimmed, "sub")) return false;
-    return true;
-}
-
-fn isSubscribeNodeRecord(node: NodeRecord) bool {
-    if (std.ascii.eqlIgnoreCase(node.source, "subscribe")) return true;
-    if (std.mem.trim(u8, node.profile_id, " \t\r\n").len > 0) return true;
-    if (isNonEmptyAirportKey(node.airport_identity)) return true;
-    if (isNonEmptyAirportKey(node.source_scope)) return true;
-    if (std.mem.trim(u8, node.source_url_hash, " \t\r\n").len > 0) return true;
-    if (std.mem.trim(u8, node.group, " \t\r\n").len > 0) return true;
-    return false;
-}
-
-fn sameNonEmptyIgnoreCase(a: []const u8, b: []const u8) bool {
-    const ta = std.mem.trim(u8, a, " \t\r\n");
-    const tb = std.mem.trim(u8, b, " \t\r\n");
-    return ta.len > 0 and tb.len > 0 and std.ascii.eqlIgnoreCase(ta, tb);
-}
-
-fn sameAirportNodes(a: NodeRecord, b: NodeRecord) bool {
-    if (!isSubscribeNodeRecord(a) or !isSubscribeNodeRecord(b)) return false;
-    if (sameNonEmptyIgnoreCase(a.profile_id, b.profile_id)) return true;
-    if (isNonEmptyAirportKey(a.airport_identity) and isNonEmptyAirportKey(b.airport_identity) and
-        std.ascii.eqlIgnoreCase(std.mem.trim(u8, a.airport_identity, " \t\r\n"), std.mem.trim(u8, b.airport_identity, " \t\r\n")))
-    {
-        return true;
-    }
-    if (isNonEmptyAirportKey(a.source_scope) and isNonEmptyAirportKey(b.source_scope) and
-        std.ascii.eqlIgnoreCase(std.mem.trim(u8, a.source_scope, " \t\r\n"), std.mem.trim(u8, b.source_scope, " \t\r\n")))
-    {
-        return true;
-    }
-    if (sameNonEmptyIgnoreCase(a.source_url_hash, b.source_url_hash)) return true;
-    if (sameNonEmptyIgnoreCase(a.group, b.group)) return true;
-    return false;
-}
+const normalizeHostAlloc = @import("chain_source.zig").normalizeHostAlloc;
+const sameAirportNodes = @import("chain_source.zig").sameAirportNodes;
 
 fn isChainRelayTypeAllowed(node: NodeRecord, require_bins: bool) bool {
     if (node.retired_transport) return false;
@@ -7384,24 +7702,8 @@ fn validateChainPairAlloc(allocator: std.mem.Allocator, relay: NodeRecord, landi
 }
 
 fn findNodeByIdOrIdentity(all_nodes: []const NodeRecord, target_id: ?[]const u8, target_identity: ?[]const u8) ?NodeRecord {
-    if (target_id) |tid| {
-        if (tid.len > 0) {
-            if (findNodeIndexById(all_nodes, tid)) |idx| {
-                const candidate = all_nodes[idx];
-                if (target_identity == null or target_identity.?.len == 0 or candidate.identity.len == 0 or std.mem.eql(u8, candidate.identity, target_identity.?)) {
-                    return candidate;
-                }
-            }
-        }
-    }
-    if (target_identity) |ident| {
-        if (ident.len > 0) {
-            for (all_nodes) |candidate| {
-                if (std.mem.eql(u8, candidate.identity, ident)) return candidate;
-            }
-        }
-    }
-    return null;
+    const idx = boundIndex(all_nodes, target_id orelse "", target_identity orelse "") orelse return null;
+    return all_nodes[idx];
 }
 
 fn resolveChainEndpoints(allocator: std.mem.Allocator, chain_node: NodeRecord, all_nodes: []const NodeRecord) !?ChainEndpointPair {
@@ -9456,6 +9758,22 @@ fn printUsage(writer: anytype) !void {
             "  node-tool node-stamp [options]\n" ++
             "  node-tool airport-dns-runtime [options]\n" ++
             "  node-tool build-shunt-config [options]\n" ++
+            "  node-tool shunt-profile-validate [--file path | --stdin]\n" ++
+            "  node-tool shunt-profile-resolve [--file path | --stdin]\n" ++
+            "  node-tool shunt-legacy-acl [--file path | --stdin]\n" ++
+            "  node-tool shunt-journal --output-dir <private>/shunt-ledger --stdin\n" ++
+            "  node-tool shunt-plan [--file path | --stdin]\n" ++
+            "  node-tool shunt-tcp4 --output-dir /tmp/private/tcp4 [--file path | --stdin]\n" ++
+            "  node-tool shunt-udp4 --output-dir /tmp/private/udp4 [--file path | --stdin]\n" ++
+            "  node-tool shunt-dual --output-dir /tmp/private/dual [--file path | --stdin]\n" ++
+            "  node-tool shunt-ondemand --output-dir /tmp/private/ondemand [--bin-dir dir] [--dat-dir dir] [--file path | --stdin]\n" ++
+            "  node-tool shunt-runtime --output-dir /tmp/private/runtime [--bin-dir path] [--file path | --stdin]\n" ++
+            "  node-tool shunt-xray --output-dir /tmp/private/candidate [--file path | --stdin]\n" ++
+            "  node-tool shunt-cold --output-dir /tmp/private/candidate [--file path | --stdin]\n" ++
+            "  node-tool shunt-preview [--file path | --stdin]\n" ++
+            "  node-tool shunt-confirm [--file path | --stdin]\n" ++
+            "  node-tool shunt-trace [--file path | --stdin]\n" ++
+            "  node-tool shunt-profile-migrate --output-dir /tmp/directory [--file path | --stdin]\n" ++
             "  node-tool version\n",
     );
 }
@@ -9493,6 +9811,24 @@ fn printCommandUsage(command: Command, writer: anytype) !void {
         .normalize_secrets => try writer.writeAll("Usage: node-tool normalize-secrets [--force] [--anytls-only] [--dry-run] [--socket path]\n"),
         .node_stamp => try writer.writeAll("Usage: node-tool node-stamp [--id <id> | --ids 1,2,3] [--socket path]\n"),
         .airport_dns_runtime => try writer.writeAll("Usage: node-tool airport-dns-runtime [--conf-dir /koolshare/configs/fancyss] [--airport-domains path] [--output-dir /tmp] [--current-airport id]\n"),
+        .shunt_profile_validate => try writer.writeAll("Usage: node-tool shunt-profile-validate [--file path | --input path | --stdin] (default: stdin)\n"),
+        .shunt_profile_resolve => try writer.writeAll("Usage: node-tool shunt-profile-resolve [--file path | --input path | --stdin] (default: stdin)\n"),
+        .shunt_legacy_acl => try writer.writeAll("Usage: node-tool shunt-legacy-acl [--file path | --input path | --stdin] (default: stdin)\n"),
+        .shunt_tcp => try writer.writeAll("Usage: node-tool shunt-tcp4 --output-dir /tmp/private/tcp4 [--file path | --stdin]\n"),
+        .shunt_udp => try writer.writeAll("Usage: node-tool shunt-udp4 --output-dir /tmp/private/udp4 [--file path | --stdin]\n"),
+        .shunt_dual => try writer.writeAll("Usage: node-tool shunt-dual --output-dir /tmp/private/dual [--file path | --stdin]\n"),
+        .shunt_request => try writer.writeAll("Usage: node-tool shunt-request --stdin\n"),
+        .shunt_digest => try writer.writeAll("Usage: node-tool shunt-digest --stdin\n"),
+        .shunt_journal => try writer.writeAll("Usage: node-tool shunt-journal --output-dir <private>/shunt-ledger --stdin\nArchive operations: archive-install, archive-info, archive-load, archive-boot, archive-save, archive-discard, archive-diff, archive-keep, archive-remigrate, archive-seal, archive-export, archive-restore\n"),
+        .shunt_ondemand => try writer.writeAll("Usage: node-tool shunt-ondemand --output-dir /tmp/private/ondemand [--bin-dir dir] [--dat-dir dir] [--file path | --stdin]\n"),
+        .shunt_runtime => try writer.writeAll("Usage: node-tool shunt-runtime --output-dir /tmp/private/runtime [--bin-dir path] [--file path | --stdin]\n"),
+        .shunt_xray => try writer.writeAll("Usage: node-tool shunt-xray --output-dir /tmp/private/candidate [--file path | --input path | --stdin]\n"),
+        .shunt_cold => try writer.writeAll("Usage: node-tool shunt-cold --output-dir /tmp/private/candidate [--file path | --input path | --stdin]\n"),
+        .shunt_plan => try writer.writeAll("Usage: node-tool shunt-plan [--file path | --input path | --stdin] (default: stdin)\n"),
+        .shunt_preview => try writer.writeAll("Usage: node-tool shunt-preview [--file path | --input path | --stdin] (default: stdin)\n"),
+        .shunt_confirm => try writer.writeAll("Usage: node-tool shunt-confirm [--file path | --input path | --stdin] (default: stdin)\n"),
+        .shunt_trace => try writer.writeAll("Usage: node-tool shunt-trace [--file path | --input path | --stdin] (default: stdin)\n"),
+        .shunt_profile_migrate => try writer.writeAll("Usage: node-tool shunt-profile-migrate --output-dir /tmp/directory [--file path | --input path | --stdin] (default: stdin)\n"),
         .build_shunt_config => try writer.writeAll("Usage: node-tool build-shunt-config --id <node_id> --output /koolshare/ss/xray.json [--default-target id|DIRECT] [--runtime-dir /tmp/fancyss_shunt] [--backend geodata|plain] [--presets-file path] [--anytls-conf path] [--tuic-limit n] [--ssr-limit n] [--arch-label str] [--node-json-file path] [--socket path]\n"),
         .version => try writer.writeAll("Usage: node-tool version\n"),
     }
@@ -10831,10 +11167,16 @@ fn runExportSourcesWithAccountList(
 // ============================================================================
 
 const PlanMapRow = struct {
+    same_endpoint: bool,
     old_id: []u8,
     old_identity: []u8,
     new_id: []u8,
     new_identity: []u8,
+
+    fn matchesEndpoint(reason: []const u8) bool {
+        // "primary" only hashes the source scope and display name.
+        return std.mem.eql(u8, reason, "scope_secondary") or std.mem.eql(u8, reason, "profile_secondary");
+    }
 
     fn deinit(self: *PlanMapRow, allocator: std.mem.Allocator) void {
         allocator.free(self.old_id);
@@ -10880,6 +11222,7 @@ fn parsePlanRefsFileAlloc(allocator: std.mem.Allocator, plan_path: []const u8) !
         if (std.mem.eql(u8, cols[0], "map")) {
             // map \t kind \t old_id \t old_identity \t new_id \t new_identity
             try result.maps.append(allocator, .{
+                .same_endpoint = PlanMapRow.matchesEndpoint(cols[1]),
                 .old_id = try allocator.dupe(u8, cols[2]),
                 .old_identity = try allocator.dupe(u8, cols[3]),
                 .new_id = try allocator.dupe(u8, cols[4]),
@@ -10903,51 +11246,61 @@ const ResolvedRef = struct {
     identity: []const u8,
 };
 
+// Never attach a fixed reference to the current owner of a recycled number.
+// A map can prove the *old* identity, not the existence of its destination.
+// Matches by display name or scope alone must not rotate a stable identity.
 fn resolveReferenceTarget(
     nodes: []const NodeRecord,
     plan: *const ParsedPlanRefs,
     current_id: []const u8,
     current_identity: []const u8,
 ) ?ResolvedRef {
-    // 1. Match plan map by identity
-    if (current_identity.len > 0) {
-        for (plan.maps.items) |row| {
-            if (row.old_identity.len > 0 and std.mem.eql(u8, row.old_identity, current_identity) and row.new_id.len > 0) {
-                if (findNodeByIdOrIdentity(nodes, row.new_id, null)) |n| {
-                    return .{ .id = n.id, .identity = if (row.new_identity.len > 0) row.new_identity else n.identity };
-                }
-                return .{ .id = row.new_id, .identity = row.new_identity };
-            }
-        }
+    const eql = std.mem.eql;
+    var source: ?PlanMapRow = null;
+    var conflicting = false;
+    for (plan.maps.items) |row| {
+        if (current_id.len == 0 or !eql(u8, row.old_id, current_id)) continue;
+        if (source != null) conflicting = true;
+        source = row;
     }
-    // 2. Match plan map by old_id
-    if (current_id.len > 0) {
-        for (plan.maps.items) |row| {
-            if (row.old_id.len > 0 and std.mem.eql(u8, row.old_id, current_id) and row.new_id.len > 0) {
-                if (findNodeByIdOrIdentity(nodes, row.new_id, null)) |n| {
-                    return .{ .id = n.id, .identity = if (row.new_identity.len > 0) row.new_identity else n.identity };
-                }
-                return .{ .id = row.new_id, .identity = row.new_identity };
-            }
-        }
+    const identity = if (current_identity.len != 0) current_identity else blk: {
+        if (conflicting) return null;
+        break :blk (source orelse return null).old_identity;
+    };
+    if (identity.len == 0) return null;
+
+    var matches: usize = 0;
+    var candidate: ?ResolvedRef = null;
+    var exact = false;
+    for (nodes) |n| {
+        if (!eql(u8, n.identity, identity)) continue;
+        matches += 1;
+        if (eql(u8, n.id, current_id)) exact = true;
+        if (exact or matches == 1) candidate = .{ .id = n.id, .identity = n.identity };
+        if (exact) break;
     }
-    // 3. Match live nodes by identity
-    if (current_identity.len > 0) {
-        for (nodes) |n| {
-            if (n.identity.len > 0 and std.mem.eql(u8, n.identity, current_identity)) {
-                return .{ .id = n.id, .identity = n.identity };
-            }
-        }
+    switch (shunt_resolver.fixedStatus(exact, matches)) {
+        .exact, .rebound => return candidate,
+        .ambiguous => return null,
+        .missing => {},
+        else => unreachable,
     }
-    // 4. Match live nodes by id
-    if (current_id.len > 0) {
-        for (nodes) |n| {
-            if (std.mem.eql(u8, n.id, current_id)) {
-                return .{ .id = n.id, .identity = n.identity };
-            }
-        }
+
+    // The legacy format can explicitly record an identity rotation when a
+    // unique endpoint survives a rename. Check both pairs against their
+    // respective snapshots; never trust a stale or name-only plan entry.
+    const row = source orelse return null;
+    if (conflicting or !row.same_endpoint or !eql(u8, row.old_identity, identity) or
+        row.new_id.len == 0 or row.new_identity.len == 0) return null;
+    const old_sep = std.mem.indexOfScalar(u8, identity, '_') orelse return null;
+    const new_sep = std.mem.indexOfScalar(u8, row.new_identity, '_') orelse return null;
+    if (identity.len == old_sep + 1 or !eql(u8, identity[old_sep + 1 ..], row.new_identity[new_sep + 1 ..])) return null;
+    for (nodes) |n| {
+        if (!eql(u8, n.identity, row.new_identity)) continue;
+        if (candidate != null or !eql(u8, n.id, row.new_id)) return null;
+        candidate = .{ .id = n.id, .identity = n.identity };
     }
-    return null;
+    return candidate;
 }
 
 const RefNoticeItem = struct {
@@ -11107,7 +11460,14 @@ fn findNodeNameById(nodes: []const NodeRecord, id: []const u8) ?[]const u8 {
     return null;
 }
 
+fn managedShunt(socket: []const u8) bool {
+    if (!std.mem.eql(u8, socket, skipd_socket_path_default)) return false;
+    std.fs.accessAbsolute("/koolshare/configs/fancyss/shunt-ledger/state.json", .{}) catch |err| return err != error.FileNotFound;
+    return true;
+}
+
 fn runSyncRefs(allocator: std.mem.Allocator, state: *SchemaState, query: QueryOptions) !void {
+    if (managedShunt(query.socket_path)) return std.fs.File.stdout().writeAll("skipped\n");
     var plan = if (query.plan_input) |p| try parsePlanRefsFileAlloc(allocator, p) else ParsedPlanRefs{};
     defer plan.deinit(allocator);
 
@@ -11292,6 +11652,7 @@ fn parsedPlanRefsFromSummaryAlloc(allocator: std.mem.Allocator, summary: *const 
 
     for (summary.mappings.items) |m| {
         try out.maps.append(allocator, .{
+            .same_endpoint = PlanMapRow.matchesEndpoint(m.match_reason),
             .old_id = try allocator.dupe(u8, m.old_id),
             .old_identity = try allocator.dupe(u8, m.old_identity),
             .new_id = try allocator.dupe(u8, m.new_id),
@@ -11380,7 +11741,7 @@ fn runInlineSyncRefsAfterWrite(
         need_sync = planSummaryAffectsShuntTargets(allocator, summary, def_target, rules_json);
     }
 
-    if (!need_sync) {
+    if (!need_sync or managedShunt(query.socket_path)) {
         try out_w.writeAll("skipped\n");
     } else {
         var parsed_plan = try parsedPlanRefsFromSummaryAlloc(allocator, summary);
@@ -11848,6 +12209,46 @@ test "export-sources account bucketing matches nodes2files rules" {
     try std.testing.expectEqualStrings("sub.example.com", l3);
 }
 
+test "sync-refs never guesses from a reused ID, catalog order or stale mapping" {
+    const a = std.testing.allocator;
+    var n3 = try parseNodeRecordFromRawJson(a, "{\"_id\":\"3\",\"type\":\"4\",\"_identity\":\"reused\"}");
+    defer n3.deinit(a);
+    var n6 = try parseNodeRecordFromRawJson(a, "{\"_id\":\"6\",\"type\":\"5\",\"_identity\":\"ambiguous\"}");
+    defer n6.deinit(a);
+    var n7 = try parseNodeRecordFromRawJson(a, "{\"_id\":\"7\",\"type\":\"4\",\"_identity\":\"moved\"}");
+    defer n7.deinit(a);
+    var n8 = try parseNodeRecordFromRawJson(a, "{\"_id\":\"8\",\"type\":\"4\",\"_identity\":\"ambiguous\"}");
+    defer n8.deinit(a);
+    const nodes = [_]NodeRecord{ n3, n6, n7, n8 };
+    var plan = ParsedPlanRefs{};
+    defer plan.deinit(a);
+    try std.testing.expect(resolveReferenceTarget(&nodes, &plan, "3", "gone") == null);
+    try std.testing.expect(resolveReferenceTarget(&nodes, &plan, "3", "") == null);
+    try std.testing.expect(resolveReferenceTarget(&nodes, &plan, "3", "ambiguous") == null);
+    try std.testing.expectEqualStrings("8", resolveReferenceTarget(&nodes, &plan, "8", "ambiguous").?.id);
+    try std.testing.expectEqualStrings("7", resolveReferenceTarget(&nodes, &plan, "3", "moved").?.id);
+    try plan.maps.append(a, .{
+        .same_endpoint = false,
+        .old_id = try a.dupe(u8, "3"),
+        .old_identity = try a.dupe(u8, "moved"),
+        .new_id = try a.dupe(u8, "7"),
+        .new_identity = try a.dupe(u8, "moved"),
+    });
+    try std.testing.expectEqualStrings("7", resolveReferenceTarget(&nodes, &plan, "3", "").?.id);
+    try std.testing.expect(resolveReferenceTarget(&nodes, &plan, "3", "gone") == null);
+    try std.testing.expect(resolveReferenceTarget(nodes[0..2], &plan, "3", "moved") == null);
+    // Mapping points at a different owner or collides with a second source.
+    try plan.maps.append(a, .{
+        .same_endpoint = false,
+        .old_id = try a.dupe(u8, "3"),
+        .old_identity = try a.dupe(u8, "gone"),
+        .new_id = try a.dupe(u8, "3"),
+        .new_identity = try a.dupe(u8, "moved"),
+    });
+    try std.testing.expect(resolveReferenceTarget(&nodes, &plan, "3", "") == null);
+    try std.testing.expect(resolveReferenceTarget(&nodes, &plan, "3", "gone") == null);
+}
+
 test "sync-refs rewrites shunt rules and collects notices" {
     const a = std.testing.allocator;
     var n1 = try parseNodeRecordFromRawJson(a, "{\"_id\":\"20\",\"name\":\"HK-01\",\"type\":\"4\",\"_identity\":\"aaa_111\"}");
@@ -11857,11 +12258,20 @@ test "sync-refs rewrites shunt rules and collects notices" {
     var plan = ParsedPlanRefs{};
     defer plan.deinit(a);
     try plan.maps.append(a, .{
+        .same_endpoint = true,
         .old_id = try a.dupe(u8, "10"),
         .old_identity = try a.dupe(u8, "old_111"),
         .new_id = try a.dupe(u8, "20"),
         .new_identity = try a.dupe(u8, "aaa_111"),
     });
+
+    const rotation = &plan.maps.items[0];
+    rotation.same_endpoint = PlanMapRow.matchesEndpoint("primary");
+    try std.testing.expect(resolveReferenceTarget(&nodes, &plan, "10", "old_111") == null);
+    rotation.same_endpoint = PlanMapRow.matchesEndpoint("profile_name");
+    try std.testing.expect(resolveReferenceTarget(&nodes, &plan, "10", "old_111") == null);
+    rotation.same_endpoint = PlanMapRow.matchesEndpoint("profile_secondary");
+    try std.testing.expect(resolveReferenceTarget(&nodes, &plan, "11", "old_111") == null);
 
     const rules_in =
         \\[{"id":"r1","remark":"AI","target_node_id":"10","target_node_identity":"old_111","extra":true},
@@ -11904,6 +12314,26 @@ test "sync-refs rewrites shunt rules and collects notices" {
     try std.testing.expect(std.mem.indexOf(u8, rewritten, "\"target_node_id\":\"20\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, rewritten, "\"target_node_identity\":\"aaa_111\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, rewritten, "\"extra\":true") != null);
+
+    // A second sync sees the already-moved reference and the same orphan.
+    // The orphan stays discoverable; neither condition justifies a DBus SET.
+    const again = try rewriteShuntRulesJsonAlloc(
+        a,
+        rewritten,
+        &nodes,
+        &plan,
+        &notices,
+        &unresolved_labels,
+        &changed_rules,
+        &synced_identities,
+        &unresolved,
+    );
+    defer if (again) |bytes| a.free(bytes);
+    try std.testing.expect(again == null);
+    try std.testing.expectEqual(@as(usize, 1), changed_rules);
+    try std.testing.expectEqual(@as(usize, 2), synced_identities);
+    try std.testing.expectEqual(@as(usize, 2), unresolved);
+    try std.testing.expectEqualStrings("Missing", unresolved_labels.items[1]);
 }
 
 test "importNodeDocument skips existing node IDs when next_id is stale" {
@@ -12028,6 +12458,27 @@ test "collectNodeDirectDomains extracts xray_xhttp_extra downloadSettings.addres
     try std.testing.expectEqualStrings("dl.special.example", out.items[1]);
 }
 
+test "single-node tags use the stored _id, not id or the position in the list" {
+    const allocator = std.testing.allocator;
+    var rec = try parseNodeRecordFromRawJson(allocator,
+        \\{"_id":"19","id":"1","type":"0","server":"node.example","port":"8388","method":"aes-256-gcm","password":"secret"}
+    );
+    defer rec.deinit(allocator);
+    try std.testing.expectEqualStrings("19", rec.id);
+    const cfg = WebtestRuntimeConfig{
+        .linux_ver = @constCast("41"),
+        .resolv_mode = @constCast("2"),
+        .resolver = @constCast(""),
+    };
+    var result = try buildSingleXrayConfigAlloc(allocator, rec, &.{rec}, cfg, null, null);
+    defer result.deinit(allocator);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, result.config_json, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings("proxy19", root.get("outbounds").?.array.items[0].object.get("tag").?.string);
+    try std.testing.expectEqualStrings("proxy19", root.get("routing").?.object.get("rules").?.array.items[1].object.get("outboundTag").?.string);
+}
+
 test "buildSingleXrayConfigAlloc covers SS, VMess, VLESS, Trojan, Hysteria2, and Chain" {
     const allocator = std.testing.allocator;
     const runtime_cfg = WebtestRuntimeConfig{
@@ -12038,7 +12489,7 @@ test "buildSingleXrayConfigAlloc covers SS, VMess, VLESS, Trojan, Hysteria2, and
 
     // 1. Shadowsocks plain + TLS obfs
     {
-        var ss = try parseNodeRecordFromRawJson(allocator, "{\"id\":\"1\",\"type\":\"0\",\"server\":\"ss.example.com\",\"port\":\"8388\",\"method\":\"aes-256-gcm\",\"password\":\"secret\",\"ss_obfs\":\"tls\",\"ss_obfs_host\":\"cdn.example.com\"}");
+        var ss = try parseNodeRecordFromRawJson(allocator, "{\"_id\":\"1\",\"type\":\"0\",\"server\":\"ss.example.com\",\"port\":\"8388\",\"method\":\"aes-256-gcm\",\"password\":\"secret\",\"ss_obfs\":\"tls\",\"ss_obfs_host\":\"cdn.example.com\"}");
         defer ss.deinit(allocator);
         var res = try buildSingleXrayConfigAlloc(allocator, ss, &.{ss}, runtime_cfg, 23555, null);
         defer res.deinit(allocator);
@@ -12061,7 +12512,7 @@ test "buildSingleXrayConfigAlloc covers SS, VMess, VLESS, Trojan, Hysteria2, and
 
     // 2. VMess TCP HTTP header disguise
     {
-        var vm = try parseNodeRecordFromRawJson(allocator, "{\"id\":\"2\",\"type\":\"3\",\"server\":\"vm.example.com\",\"port\":\"80\",\"v2ray_uuid\":\"11111111-1111-1111-1111-111111111111\",\"v2ray_network\":\"tcp\",\"v2ray_headtype_tcp\":\"http\",\"v2ray_network_host\":\"a.example.com,b.example.com\",\"v2ray_network_path\":\"/p1\"}");
+        var vm = try parseNodeRecordFromRawJson(allocator, "{\"_id\":\"2\",\"type\":\"3\",\"server\":\"vm.example.com\",\"port\":\"80\",\"v2ray_uuid\":\"11111111-1111-1111-1111-111111111111\",\"v2ray_network\":\"tcp\",\"v2ray_headtype_tcp\":\"http\",\"v2ray_network_host\":\"a.example.com,b.example.com\",\"v2ray_network_path\":\"/p1\"}");
         defer vm.deinit(allocator);
         var res = try buildSingleXrayConfigAlloc(allocator, vm, &.{vm}, runtime_cfg, null, null);
         defer res.deinit(allocator);
@@ -12075,7 +12526,7 @@ test "buildSingleXrayConfigAlloc covers SS, VMess, VLESS, Trojan, Hysteria2, and
 
     // 3. VLESS Reality + XHTTP extra + finalmask
     {
-        var vl = try parseNodeRecordFromRawJson(allocator, "{\"id\":\"3\",\"type\":\"4\",\"server\":\"vl.example.com\",\"port\":\"443\",\"xray_prot\":\"vless\",\"xray_uuid\":\"22222222-2222-2222-2222-222222222222\",\"xray_network\":\"xhttp\",\"xray_network_path\":\"/xh\",\"xray_network_security\":\"reality\",\"xray_network_security_sni\":\"www.microsoft.com\",\"xray_publickey\":\"pubkey123\",\"xray_shortid\":\"abcd\",\"xray_xhttp_extra\":\"{\\\"noGRPCHeader\\\":true}\"}");
+        var vl = try parseNodeRecordFromRawJson(allocator, "{\"_id\":\"3\",\"type\":\"4\",\"server\":\"vl.example.com\",\"port\":\"443\",\"xray_prot\":\"vless\",\"xray_uuid\":\"22222222-2222-2222-2222-222222222222\",\"xray_network\":\"xhttp\",\"xray_network_path\":\"/xh\",\"xray_network_security\":\"reality\",\"xray_network_security_sni\":\"www.microsoft.com\",\"xray_publickey\":\"pubkey123\",\"xray_shortid\":\"abcd\",\"xray_xhttp_extra\":\"{\\\"noGRPCHeader\\\":true}\"}");
         defer vl.deinit(allocator);
         var res = try buildSingleXrayConfigAlloc(allocator, vl, &.{vl}, runtime_cfg, null, null);
         defer res.deinit(allocator);
@@ -12089,7 +12540,7 @@ test "buildSingleXrayConfigAlloc covers SS, VMess, VLESS, Trojan, Hysteria2, and
 
     // 4. Trojan WS
     {
-        var tr = try parseNodeRecordFromRawJson(allocator, "{\"id\":\"4\",\"type\":\"5\",\"server\":\"tr.example.com\",\"port\":\"443\",\"trojan_uuid\":\"pw123\",\"trojan_sni\":\"tr.example.com\",\"trojan_plugin\":\"obfs-local\",\"trojan_obfs\":\"websocket\",\"trojan_obfsuri\":\"/ws\",\"trojan_obfshost\":\"tr.example.com\"}");
+        var tr = try parseNodeRecordFromRawJson(allocator, "{\"_id\":\"4\",\"type\":\"5\",\"server\":\"tr.example.com\",\"port\":\"443\",\"trojan_uuid\":\"pw123\",\"trojan_sni\":\"tr.example.com\",\"trojan_plugin\":\"obfs-local\",\"trojan_obfs\":\"websocket\",\"trojan_obfsuri\":\"/ws\",\"trojan_obfshost\":\"tr.example.com\"}");
         defer tr.deinit(allocator);
         var res = try buildSingleXrayConfigAlloc(allocator, tr, &.{tr}, runtime_cfg, null, null);
         defer res.deinit(allocator);
@@ -12102,7 +12553,7 @@ test "buildSingleXrayConfigAlloc covers SS, VMess, VLESS, Trojan, Hysteria2, and
 
     // 5. Hysteria2 IP literal server (empty SNI) + port hopping
     {
-        var hy = try parseNodeRecordFromRawJson(allocator, "{\"id\":\"5\",\"type\":\"8\",\"server\":\"1.2.3.4\",\"port\":\"443\",\"hy2_port\":\"20000-20010\",\"hy2_pass\":\"hy2pw\",\"hy2_up\":\"50\",\"hy2_dl\":\"200\"}");
+        var hy = try parseNodeRecordFromRawJson(allocator, "{\"_id\":\"5\",\"type\":\"8\",\"server\":\"1.2.3.4\",\"port\":\"443\",\"hy2_port\":\"20000-20010\",\"hy2_pass\":\"hy2pw\",\"hy2_up\":\"50\",\"hy2_dl\":\"200\"}");
         defer hy.deinit(allocator);
         var res = try buildSingleXrayConfigAlloc(allocator, hy, &.{hy}, runtime_cfg, null, null);
         defer res.deinit(allocator);
@@ -12119,11 +12570,11 @@ test "buildSingleXrayConfigAlloc covers SS, VMess, VLESS, Trojan, Hysteria2, and
 
     // 6. Chain (relay + landing)
     {
-        var r = try parseNodeRecordFromRawJson(allocator, "{\"id\":\"10\",\"type\":\"5\",\"server\":\"relay.example.com\",\"port\":\"443\",\"trojan_uuid\":\"rpw\",\"trojan_sni\":\"relay.example.com\"}");
+        var r = try parseNodeRecordFromRawJson(allocator, "{\"_id\":\"10\",\"type\":\"5\",\"server\":\"relay.example.com\",\"port\":\"443\",\"trojan_uuid\":\"rpw\",\"trojan_sni\":\"relay.example.com\"}");
         defer r.deinit(allocator);
-        var l = try parseNodeRecordFromRawJson(allocator, "{\"id\":\"11\",\"type\":\"4\",\"server\":\"land.example.com\",\"port\":\"443\",\"xray_prot\":\"vless\",\"xray_uuid\":\"33333333-3333-3333-3333-333333333333\",\"xray_network\":\"tcp\",\"xray_network_security\":\"tls\",\"xray_network_security_sni\":\"land.example.com\"}");
+        var l = try parseNodeRecordFromRawJson(allocator, "{\"_id\":\"11\",\"type\":\"4\",\"server\":\"land.example.com\",\"port\":\"443\",\"xray_prot\":\"vless\",\"xray_uuid\":\"33333333-3333-3333-3333-333333333333\",\"xray_network\":\"tcp\",\"xray_network_security\":\"tls\",\"xray_network_security_sni\":\"land.example.com\"}");
         defer l.deinit(allocator);
-        var ch = try parseNodeRecordFromRawJson(allocator, "{\"id\":\"12\",\"type\":\"10\",\"chain_relay_id\":\"10\",\"chain_landing_id\":\"11\"}");
+        var ch = try parseNodeRecordFromRawJson(allocator, "{\"_id\":\"12\",\"type\":\"10\",\"chain_relay_id\":\"10\",\"chain_landing_id\":\"11\"}");
         defer ch.deinit(allocator);
         var res = try buildSingleXrayConfigAlloc(allocator, ch, &.{ r, l, ch }, runtime_cfg, null, null);
         defer res.deinit(allocator);
@@ -12434,9 +12885,9 @@ test "normalizeNodeSecretsJsonAlloc decodes legacy base64 password and anytls UU
 
 test "computeNodeStampAlloc ignores _-prefixed and runtime fields and tracks chain endpoints" {
     const allocator = std.testing.allocator;
-    var a1 = try parseNodeRecordFromRawJson(allocator, "{\"id\":\"1\",\"type\":\"5\",\"server\":\"a.test\",\"port\":\"443\",\"_rev\":1,\"latency\":\"50\"}");
+    var a1 = try parseNodeRecordFromRawJson(allocator, "{\"_id\":\"1\",\"type\":\"5\",\"server\":\"a.test\",\"port\":\"443\",\"_rev\":1,\"latency\":\"50\"}");
     defer a1.deinit(allocator);
-    var a2 = try parseNodeRecordFromRawJson(allocator, "{\"port\":\"443\",\"server\":\"a.test\",\"type\":\"5\",\"id\":\"1\",\"_rev\":9,\"ping\":\"12\"}");
+    var a2 = try parseNodeRecordFromRawJson(allocator, "{\"port\":\"443\",\"server\":\"a.test\",\"type\":\"5\",\"_id\":\"1\",\"_rev\":9,\"ping\":\"12\"}");
     defer a2.deinit(allocator);
     const s1 = try computeNodeStampAlloc(allocator, a1, &.{a1});
     defer allocator.free(s1);
@@ -13135,58 +13586,6 @@ fn isValidWblistDomain(d: []const u8) bool {
     return dots >= 1 and label_len > 0;
 }
 
-fn isValidIpv4Strict(ip: []const u8) bool {
-    var parts: usize = 0;
-    var it = std.mem.splitScalar(u8, ip, '.');
-    while (it.next()) |seg| {
-        if (seg.len == 0 or seg.len > 3) return false;
-        if (seg.len > 1 and seg[0] == '0') return false;
-        const v = std.fmt.parseUnsigned(u16, seg, 10) catch return false;
-        if (v > 255) return false;
-        parts += 1;
-    }
-    return parts == 4;
-}
-
-fn parseIpv6Side(side: []const u8, allow_v4_tail: bool) ?usize {
-    if (side.len == 0) return 0;
-    var count: usize = 0;
-    var it = std.mem.splitScalar(u8, side, ':');
-    while (it.next()) |seg| {
-        if (seg.len == 0) return null;
-        if (std.mem.indexOfScalar(u8, seg, '.') != null) {
-            if (!allow_v4_tail or it.peek() != null) return null;
-            if (!isValidIpv4Strict(seg)) return null;
-            count += 2;
-        } else {
-            if (seg.len > 4) return null;
-            for (seg) |c| {
-                const is_hex = (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F');
-                if (!is_hex) return null;
-            }
-            count += 1;
-        }
-    }
-    return count;
-}
-
-fn isValidIpv6Strict(addr: []const u8) bool {
-    if (addr.len < 2 or std.mem.indexOfScalar(u8, addr, ':') == null) return false;
-    if (std.mem.indexOf(u8, addr, ":::") != null) return false;
-    if (addr[0] == ':' and addr[1] != ':') return false;
-    if (addr[addr.len - 1] == ':' and addr[addr.len - 2] != ':') return false;
-    if (std.mem.indexOf(u8, addr, "::")) |dc| {
-        const left = addr[0..dc];
-        const right = addr[dc + 2 ..];
-        if (std.mem.indexOf(u8, right, "::") != null) return false;
-        const lc = parseIpv6Side(left, false) orelse return false;
-        const rc = parseIpv6Side(right, true) orelse return false;
-        return (lc + rc) <= 7;
-    }
-    const cnt = parseIpv6Side(addr, true) orelse return false;
-    return cnt == 8;
-}
-
 fn isValidWblistIpEntry(tok: []const u8) bool {
     if (tok.len == 0) return false;
     if (std.mem.indexOfScalar(u8, tok, '/')) |slash| {
@@ -13196,14 +13595,14 @@ fn isValidWblistIpEntry(tok: []const u8) bool {
         if (mask_s.len == 0) return false;
         const mask = std.fmt.parseUnsigned(u16, mask_s, 10) catch return false;
         if (std.mem.indexOfScalar(u8, addr, ':') != null) {
-            return isValidIpv6Strict(addr) and mask >= 1 and mask <= 128;
+            return ip_address.isValidIpv6Strict(addr) and mask >= 1 and mask <= 128;
         }
-        return isValidIpv4Strict(addr) and mask >= 1 and mask <= 32;
+        return ip_address.isValidIpv4Strict(addr) and mask >= 1 and mask <= 32;
     }
     if (std.mem.indexOfScalar(u8, tok, ':') != null) {
-        return isValidIpv6Strict(tok);
+        return ip_address.isValidIpv6Strict(tok);
     }
-    return isValidIpv4Strict(tok);
+    return ip_address.isValidIpv4Strict(tok);
 }
 
 fn stripWblistIpBracketsAlloc(allocator: std.mem.Allocator, tok: []const u8) ![]u8 {
@@ -13958,17 +14357,7 @@ fn runBuildShuntConfig(allocator: std.mem.Allocator, query: QueryOptions) !void 
 
     // Internal policy rules (direct 204 + white domains/IPs + black domains/IPs)
     {
-        const builtin_direct_204 = [_][]const u8{
-            "full:connectivitycheck.platform.hicloud.com",
-            "full:connectivitycheck.platform.hihonorcloud.com",
-            "full:connectivitycheck.cbg-app.huawei.com",
-            "full:connect.rom.miui.com",
-            "full:wifi.vivo.com.cn",
-            "full:conn1.oppomobile.com",
-            "full:conn2.oppomobile.com",
-            "full:connectivity.samsung.com.cn",
-            "full:www.qualcomm.cn",
-        };
+        const builtin_direct_204 = @import("shunt_plan_context.zig").direct_204;
         var wd = std.ArrayList([]u8){};
         defer {
             for (wd.items) |s| allocator.free(s);

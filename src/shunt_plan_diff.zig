@@ -1,0 +1,357 @@
+//! Artifact comparison for two independently compiled B06 snapshots.
+//! Device priority is global. Xray rule order is local to an inbound.
+//! Sets, listeners and physical endpoints must not depend on traversal order.
+const std = @import("std");
+const ctx = @import("shunt_plan_context.zig");
+const compiled = @import("shunt_plan.zig");
+const kernel = @import("shunt_plan_kernel.zig");
+const routes = @import("shunt_plan_routes.zig");
+const auth = @import("shunt_confirmation.zig");
+const canonical = @import("shunt_migration.zig").canonicalDigest;
+const Text = ctx.Text;
+const Value = ctx.Value;
+const Allocator = ctx.Allocator;
+const eq = ctx.eq;
+const get = ctx.get;
+const remaining = "remaining_xray";
+
+const Target = struct {
+    ruleId: Text,
+    kind: Text,
+    nodeId: Text,
+    outboundTag: Text,
+};
+const Scope = struct {
+    position: ?usize,
+    ipv4Priority: ?usize = null,
+    ipv6Priority: ?usize = null,
+    mode: u8,
+    active: bool,
+    inboundTag: Text = "",
+    inboundPort: u16 = 0,
+    gate: ?Value = null,
+    defaultTag: Text = "",
+    targets: []const Target = &.{},
+};
+pub const DeviceChange = struct {
+    id: Text,
+    name: Text,
+    before: ?Scope,
+    after: ?Scope,
+    changes: []const Text,
+    ruleIds: []const Text,
+};
+pub const Actions = struct {
+    main: bool = false,
+    listeners: bool = false,
+    endpoints: bool = false,
+    replaced: bool = false,
+    sidecars: bool = false,
+    chains: bool = false,
+    demandPool: bool = false,
+    dnsPolicy: bool = false,
+    routing: bool = false,
+    firewall: bool = false,
+    staticSets: bool = false,
+    dns: bool = false,
+
+    fn tier(self: Actions) u8 {
+        if (self.main or self.listeners or self.replaced or self.sidecars or self.chains) return 4;
+        if (self.dns) return 3;
+        if (self.firewall or self.staticSets or self.endpoints) return 2;
+        return if (self.routing) 1 else 0;
+    }
+};
+pub const Change = struct {
+    tier: u8,
+    changedServices: []const Text,
+    actions: Actions,
+    affectedDevices: []const DeviceChange,
+    changedRuleCount: usize,
+    hasAnyDiff: bool,
+};
+
+const Row = struct {
+    name: Text,
+    scope: Scope,
+    body: Text,
+    rules: std.StringArrayHashMapUnmanaged(Text) = .empty,
+    targets: std.ArrayList(Target) = .empty,
+    kernel4: Text = "",
+    kernel6: Text = "",
+    routing: Text = "",
+    endpoints: Text = "",
+    projected: bool = false,
+    consumes_pool: bool = false,
+};
+
+const Index = std.StringHashMapUnmanaged(Text);
+
+fn sameMap(a: Index, b: Index) bool {
+    if (a.count() != b.count()) return false;
+    var it = a.iterator();
+    while (it.next()) |pair| if (!eq(pair.value_ptr.*, b.get(pair.key_ptr.*) orelse return false)) return false;
+    return true;
+}
+
+fn recordSet(a: Allocator, tokens: []const routes.Token, rev: Text, rows: *std.StringArrayHashMapUnmanaged(Row)) !Index {
+    var index: Index = .empty;
+    for (tokens) |t| {
+        const asset = std.mem.startsWith(u8, t.token, "geoip:") or std.mem.startsWith(u8, t.token, "geosite:");
+        const signature = try auth.hash(a, .{ t.ipv4, t.ipv6, if (asset) rev else "" });
+        try index.put(a, t.token, signature);
+        for (t.sources) |src| rows.getPtr(src.cardId).?.projected = true;
+    }
+    return index;
+}
+
+fn kernelSignature(a: Allocator, e: kernel.Entry) !Text {
+    // The direct gate and unused custom text remain editable preferences.
+    const port = get(e.gate, "ports");
+    const expression: Text = if (e.mode == 0) "" else if (eq(port, "custom")) get(e.gate, "custom_ports") else if (eq(port, "web")) "80,443" else if (eq(port, "common")) "22,80,443,8080,8443" else port;
+    return auth.hash(a, .{ e.source, e.policy, e.tcp, e.udp, e.udp443, e.inboundTag, e.port, expression });
+}
+
+const Projection = struct {
+    rows: std.StringArrayHashMapUnmanaged(Row) = .empty,
+    endpoints: Index = .empty,
+    listeners: Index = .empty,
+    trees: Index = .empty,
+    helpers: Index = .empty,
+    chains: Index = .empty,
+    ordinary: Index = .empty,
+    regular: Index = .empty,
+    dynamic: Index = .empty,
+    fixed: Index = .empty,
+
+    fn add(self: *Projection, a: Allocator, id: Text, name: Text, body: Value, scope: Scope) !void {
+        var row = Row{ .scope = scope, .name = name, .body = try canonical(a, body) };
+        const obj = if (eq(id, remaining)) body.object.get("remaining_xray").? else body;
+        for (obj.object.get("rules").?.array.items) |rule| {
+            try row.rules.put(a, get(rule, "id"), try canonical(a, rule));
+        }
+        try self.rows.put(a, id, row);
+    }
+
+    fn init(a: Allocator, c: *const compiled.Compiled, stamp: auth.Stamp) !Projection {
+        const p = &c.plan;
+        var result = Projection{};
+        for (c.document.object.get("devices").?.array.items, p.devices, 0..) |card, device, i| {
+            const name = get(card, "name");
+            try result.add(a, device.deviceId, if (name.len == 0) device.deviceId else name, card, .{
+                .position = i + 1,
+                .active = device.state == .active,
+                .mode = device.mode,
+            });
+        }
+        var def = std.json.ObjectMap.init(a);
+        inline for (.{ "default_acl_mode", "default_gate", "remaining_xray", "blacklist_policy" }) |key|
+            try def.put(key, c.document.object.get(key).?);
+        try result.add(a, remaining, "默认主机", .{ .object = def }, .{
+            .position = null,
+            .active = true,
+            .mode = if (p.defaultAclMode == .string) p.mainMode else 0,
+        });
+        for ([_]kernel.Family{ p.ipv4, p.ipv6 }, 0..) |family, i| {
+            for (family.entries, 0..) |e, pos| {
+                const row = result.rows.getPtr(e.deviceId).?;
+                if (i == 0) {
+                    row.scope.ipv4Priority = pos + 1;
+                    row.kernel4 = try kernelSignature(a, e);
+                } else {
+                    row.scope.ipv6Priority = pos + 1;
+                    row.kernel6 = try kernelSignature(a, e);
+                }
+                row.scope.gate = e.gate;
+                row.consumes_pool = e.mode == 7 and eq(get(e.gate, "ingress_mode"), "on_demand");
+                row.scope.inboundTag = e.inboundTag;
+                row.scope.inboundPort = e.port;
+            }
+        }
+        for (p.listeners) |l| try result.listeners.put(a, l.inboundTag, try auth.hash(a, .{ l.port, l.ipv4, l.ipv6, l.tcp, l.udp, l.protocol }));
+        for (p.outbounds) |n| {
+            const key = try auth.hash(a, .{
+                n.identity, n.protocol,                 n.configDigest, stamp.nodes.get(n.nodeId),
+                n.relayId,  stamp.nodes.get(n.relayId), n.landingId,    stamp.nodes.get(n.landingId),
+            });
+            try result.endpoints.put(a, n.tag, key);
+            if (eq(n.protocol, "chain")) try result.chains.put(a, n.tag, key);
+        }
+        for (p.sidecars) |h| try result.helpers.put(a, h.nodeId, result.endpoints.get(h.outboundTag).?);
+        for (p.references.references) |ref| {
+            if (ref.active) try result.rows.getPtr(ref.cardId).?.targets.append(a, .{
+                .ruleId = ref.ruleId,
+                .kind = ref.kind,
+                .nodeId = ref.nodeId,
+                .outboundTag = ref.outboundTag,
+            });
+        }
+        const main_tag = try std.mem.concat(a, u8, &.{ "proxy", p.mainId });
+        const endpoint = result.endpoints.get(main_tag) orelse "";
+        for (result.rows.values()) |*row| {
+            row.scope.targets = row.targets.items;
+            if (row.scope.mode == 0) row.scope.defaultTag = "direct";
+            if (eq(row.scope.inboundTag, "redir-in")) {
+                row.scope.defaultTag = main_tag;
+                row.endpoints = endpoint;
+            }
+        }
+        for (p.routing.trees) |tree| {
+            var endpoint_keys: std.ArrayList(Text) = .empty;
+            var dat = false;
+            for (tree.entries) |e| {
+                if (result.endpoints.get(e.outboundTag)) |key| try endpoint_keys.append(a, key);
+                var uses_dat = false;
+                for (e.domain) |d| if (std.mem.startsWith(u8, d, "geosite:")) {
+                    uses_dat = true;
+                };
+                for (e.ip) |ip| if (std.mem.startsWith(u8, ip, "geoip:")) {
+                    uses_dat = true;
+                };
+                dat = dat or uses_dat;
+                // Include preset expansion and both halves of an OR rule.
+                // Endpoint configuration changes alone do not rewrite rules.
+                if (result.rows.getPtr(tree.cardId)) |origin| {
+                    if (origin.rules.getPtr(e.ruleId)) |sig| {
+                        sig.* = try auth.hash(a, .{ sig.*, e, if (uses_dat) p.rulesetRev else "" });
+                    }
+                }
+            }
+            const key = try auth.hash(a, .{ tree.entries, if (dat) p.rulesetRev else "", p.xrayListsDigest });
+            const endpoint_key = try auth.hash(a, endpoint_keys.items);
+            try result.trees.put(a, tree.inboundTag, key);
+            // A direct default can still own the logical rules used by
+            // follow_shunt. Attribute rule changes without turning that
+            // default into an active listener or replacing its direct tag.
+            if (result.rows.getPtr(tree.cardId)) |origin| origin.routing = key;
+            for (tree.owners) |owner| {
+                const row = result.rows.getPtr(owner).?;
+                row.routing = key;
+                row.endpoints = endpoint_key;
+                row.scope.defaultTag = tree.entries[tree.entries.len - 1].outboundTag;
+            }
+        }
+        const dns = p.routing.dns;
+        result.ordinary = try recordSet(a, dns.ordinary, p.rulesetRev, &result.rows);
+        // B20 writes regular.tokens from non-OD sources only. Removing
+        // the last such owner can leave both ordinary and dynamic intact.
+        var od_cards: std.StringHashMapUnmanaged(void) = .empty;
+        for (dns.contributors) |id| try od_cards.put(a, id, {});
+        for (dns.ordinary) |item| {
+            for (item.sources) |source| {
+                if (!od_cards.contains(source.cardId)) {
+                    try result.regular.put(a, item.token, "");
+                    break;
+                }
+            }
+        }
+        result.dynamic = try recordSet(a, dns.dynamic, p.rulesetRev, &result.rows);
+        result.fixed = try recordSet(a, dns.static, p.rulesetRev, &result.rows);
+        return result;
+    }
+};
+
+fn changedRules(a: Allocator, old: ?Row, next: ?Row) ![]const Text {
+    var ids: std.ArrayList(Text) = .empty;
+    if (old) |before| {
+        for (before.rules.keys(), before.rules.values(), 0..) |id, value, i| {
+            const j = if (next) |after| after.rules.getIndex(id) else null;
+            if (j == null or i != j.? or !eq(value, next.?.rules.values()[j.?])) try ids.append(a, id);
+        }
+    }
+    if (next) |after| {
+        for (after.rules.keys()) |id| if (old == null or !old.?.rules.contains(id)) try ids.append(a, id);
+    }
+    return ids.items;
+}
+
+fn compareRow(a: Allocator, id: Text, old: ?Row, next: ?Row, actions: *Actions) !?DeviceChange {
+    var notes: std.ArrayList(Text) = .empty;
+    if (old != null and next != null) {
+        const l = old.?;
+        const r = next.?;
+        const shifted = l.scope.ipv4Priority != r.scope.ipv4Priority or l.scope.ipv6Priority != r.scope.ipv6Priority;
+        const gate_changed = !eq(l.kernel4, r.kernel4) or !eq(l.kernel6, r.kernel6);
+        if (shifted or gate_changed) actions.firewall = true;
+        if (shifted) try notes.append(a, "匹配优先级或生效地址族变化");
+        if (gate_changed) try notes.append(a, "来源、门闸或入口变化");
+        if (!eq(l.routing, r.routing)) try notes.append(a, "当前入站的有序路由变化");
+        if (!eq(l.endpoints, r.endpoints)) try notes.append(a, "出站绑定或节点配置变化");
+        if (actions.demandPool and (l.consumes_pool or r.consumes_pool))
+            try notes.append(a, "共享的按需候选集合变化");
+        if (actions.dns and (l.projected or r.projected) and
+            (actions.dnsPolicy or !eq(l.routing, r.routing)))
+            try notes.append(a, "域名投射或 DNS 策略变化");
+        if (l.scope.active != r.scope.active) try notes.append(a, if (r.scope.active) "启用" else "暂停或休眠");
+        if (notes.items.len == 0 and (!eq(l.body, r.body) or l.scope.position != r.scope.position))
+            try notes.append(a, "展示信息、确认状态或保留配置变化");
+    } else {
+        if ((next orelse old.?).scope.active) actions.firewall = true;
+        try notes.append(a, if (next == null) "删除设备" else "新增设备");
+    }
+    if (notes.items.len == 0) return null;
+    return .{ .id = id, .name = (next orelse old.?).name, .before = if (old) |r| r.scope else null, .after = if (next) |r| r.scope else null, .changes = notes.items, .ruleIds = try changedRules(a, old, next) };
+}
+
+pub fn compare(a: Allocator, running: *const compiled.Compiled, candidate: *const compiled.Compiled, prev: auth.Stamp, next: auth.Stamp) !Change {
+    const l = try Projection.init(a, running, prev);
+    const r = try Projection.init(a, candidate, next);
+    const left = &running.plan;
+    const right = &candidate.plan;
+    var actions = Actions{
+        .main = left.mainMode != right.mainMode or !eq(left.mainId, right.mainId),
+        .listeners = !sameMap(l.listeners, r.listeners),
+        .endpoints = !sameMap(l.endpoints, r.endpoints),
+        .sidecars = !sameMap(l.helpers, r.helpers),
+        .chains = !sameMap(l.chains, r.chains),
+        .dnsPolicy = !eq(left.capabilities.dnsPlan, right.capabilities.dnsPlan) or left.dnsFilterAAAA != right.dnsFilterAAAA,
+        .demandPool = !sameMap(l.dynamic, r.dynamic) or !sameMap(l.fixed, r.fixed),
+        .routing = !sameMap(l.trees, r.trees),
+        .staticSets = !sameMap(l.fixed, r.fixed),
+        .dns = !sameMap(l.dynamic, r.dynamic) or !sameMap(l.ordinary, r.ordinary) or !sameMap(l.regular, r.regular) or
+            !eq(left.capabilities.dnsPlan, right.capabilities.dnsPlan) or left.dnsFilterAAAA != right.dnsFilterAAAA or
+            left.routing.dns.filterOnDemandAAAA != right.routing.dns.filterOnDemandAAAA,
+    };
+    var it = l.endpoints.iterator();
+    while (it.next()) |entry| {
+        if (r.endpoints.get(entry.key_ptr.*)) |other| {
+            if (!eq(entry.value_ptr.*, other)) actions.replaced = true;
+        }
+    }
+    var devices: std.ArrayList(DeviceChange) = .empty;
+    var changed: usize = 0;
+    for (r.rows.keys(), r.rows.values()) |id, after| {
+        if (try compareRow(a, id, l.rows.get(id), after, &actions)) |d| {
+            changed += d.ruleIds.len;
+            try devices.append(a, d);
+        }
+    }
+    for (l.rows.keys(), l.rows.values()) |id, before| {
+        if (r.rows.contains(id)) continue;
+        const deleted = (try compareRow(a, id, before, null, &actions)).?;
+        changed += deleted.ruleIds.len;
+        try devices.append(a, deleted);
+    }
+    const tier = actions.tier();
+    if (tier != 0 and devices.items.len == 0) try devices.append(a, .{
+        .id = "__system__",
+        .name = "系统服务",
+        .before = null,
+        .after = null,
+        .changes = &.{"主模式、系统出口或解析服务变化"},
+        .ruleIds = &.{},
+    });
+    var services: std.ArrayList(Text) = .empty;
+    if (actions.dns) {
+        if (!eq(left.capabilities.dnsPlan, right.capabilities.dnsPlan)) try services.append(a, resolverName(left.capabilities.dnsPlan));
+        try services.append(a, resolverName(right.capabilities.dnsPlan));
+    }
+    if (actions.firewall or actions.staticSets or !sameMap(l.dynamic, r.dynamic)) try services.append(a, "防火墙与地址集合");
+    if (actions.main or actions.listeners or actions.endpoints or actions.routing) try services.append(a, "代理核心");
+    if (actions.sidecars) try services.append(a, "旁路进程");
+    return .{ .tier = tier, .changedServices = services.items, .actions = actions, .affectedDevices = devices.items, .changedRuleCount = changed, .hasAnyDiff = tier > 0 or !eq(prev.document, next.document) };
+}
+
+fn resolverName(name: Text) Text {
+    return if (eq(name, "smartdns")) "SmartDNS" else "ChinaDNS-NG";
+}

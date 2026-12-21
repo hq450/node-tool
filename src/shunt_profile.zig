@@ -1,0 +1,548 @@
+//! Read-only Schema v2 boundary. Never consult skipd, node caches or the
+//! running router here. Both the raw input and the normalized result must pass.
+const std = @import("std");
+const fields = @import("shunt_fields.zig");
+const Value = std.json.Value;
+const Text = []const u8;
+const Allocator = std.mem.Allocator;
+
+fn eq(a: Text, b: Text) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+pub const version = 2;
+pub const max_input = 16 * 1024 * 1024;
+const max_depth = 32;
+const max_safe_integer = 9007199254740991;
+const reserved = [_]Text{ "remaining", "remaining_xray", "default_kernel", "__default__", "__main__", "__blacklist__", "__ondemand_direct__" };
+const tree_keys = [_]Text{ "rules", "default_target", "outbound_order", "global_ack", "global_ack_digest" };
+const device_keys = tree_keys ++ [_]Text{ "id", "enabled", "name", "icon", "mode", "match_mode", "ip", "mac", "mac_hint", "ipv6_mode", "outbound_policy", "gate", "port_slot" };
+const rule_keys = [_]Text{ "id", "enabled", "name", "match_type", "preset_id", "custom_domains", "custom_ips", "protocol", "network", "port", "target" };
+const protocols = [_]Text{ "bittorrent", "quic", "tls", "http" };
+
+pub const Status = enum { ok, not_initialized, empty, corrupted, future_schema, @"error" };
+const Issue = struct {
+    path: Text,
+    code: Text,
+    message: Text,
+    device_id: ?Text = null,
+    rule_id: ?Text = null,
+};
+
+pub const Result = struct {
+    status: Status,
+    schema_version: ?i64 = null,
+    issue: ?Issue = null,
+    profiles: ?Value = null,
+
+    pub fn failure(status: Status, code: Text, message: Text) Result {
+        return .{ .status = status, .issue = .{ .path = "$", .code = code, .message = message } };
+    }
+
+    pub fn write(self: *const Result, writer: *std.Io.Writer) !void {
+        const errors: []const Issue = if (self.issue) |issue| &.{issue} else &.{};
+        if (self.profiles) |p| {
+            try std.json.Stringify.value(.{
+                .ok = true,
+                .status = self.status,
+                .schemaVersion = self.schema_version,
+                .errors = errors,
+                .profiles = p,
+            }, .{}, writer);
+        } else {
+            try std.json.Stringify.value(.{
+                .ok = false,
+                .status = self.status,
+                .schemaVersion = self.schema_version,
+                .errors = errors,
+            }, .{}, writer);
+        }
+        try writer.writeByte('\n');
+    }
+};
+
+fn oneOf(s: Text, choices: []const Text) bool {
+    for (choices) |choice| if (eq(s, choice)) return true;
+    return false;
+}
+
+fn trim(s: Text) Text {
+    return fields.trimField(s);
+}
+
+pub fn singleLine(s: Text) bool {
+    return std.mem.indexOfAny(u8, s, "\x00\r\n") == null;
+}
+
+// Match JS Number.isSafeInteger rather than silently truncating JSON floats.
+pub fn number(v: Value) ?i64 {
+    switch (v) {
+        .integer => |n| if (n >= 0 and n <= max_safe_integer) return n,
+        .float => |n| if (n >= 0 and n <= max_safe_integer and @floor(n) == n) return @intFromFloat(n),
+        else => {},
+    }
+    return null;
+}
+
+fn validId(s: Text) bool {
+    if (s.len == 0 or s.len > 64) return false;
+    for (s) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return false;
+    return true;
+}
+
+pub fn positiveId(s: Text) bool {
+    if (s.len == 0 or s[0] == '0') return false;
+    for (s) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
+fn orderKey(s: Text) bool {
+    if (oneOf(s, &.{ "direct", "block", "main" })) return true;
+    if (!std.mem.startsWith(u8, s, "node:")) return false;
+    const rest = s[5..];
+    if (std.mem.indexOfScalar(u8, rest, '@')) |at| {
+        return positiveId(rest[0..at]) and trim(rest[at + 1 ..]).len != 0;
+    }
+    return positiveId(rest);
+}
+
+const CheckError = error{ InvalidProfile, OutOfMemory };
+
+const Validator = struct {
+    arena: Allocator,
+    ids: std.StringHashMapUnmanaged(void) = .empty,
+    slots: std.StaticBitSet(59) = .initEmpty(),
+    device_id: ?Text = null,
+    rule_id: ?Text = null,
+    issue: ?Issue = null,
+
+    fn path(self: *Validator, parent: Text, key: Text) !Text {
+        if (parent.len == 0) return key;
+        if (key.len == 0) return parent;
+        return std.fmt.allocPrint(self.arena, "{s}.{s}", .{ parent, key });
+    }
+
+    fn invalid(self: *Validator, parent: Text, key: Text, code: Text, message: Text) CheckError {
+        self.issue = .{
+            .path = try self.path(parent, key),
+            .code = code,
+            .message = message,
+            .device_id = self.device_id,
+            .rule_id = self.rule_id,
+        };
+        return error.InvalidProfile;
+    }
+
+    fn object(self: *Validator, obj: Value, base: Text, allowed: []const Text) !void {
+        if (obj != .object) return self.invalid(base, "", "type", "需要 JSON 对象");
+        for (obj.object.keys()) |key| {
+            if (!oneOf(key, allowed)) return self.invalid(base, if (validId(key)) key else "?", "unknown_field", "未识别的字段");
+        }
+    }
+
+    fn required(self: *Validator, obj: Value, base: Text, key: Text) !Value {
+        return obj.object.get(key) orelse return self.invalid(base, key, "required", "缺少必填字段");
+    }
+
+    fn boolean(self: *Validator, obj: Value, base: Text, key: Text) !void {
+        if (try self.required(obj, base, key) != .bool) return self.invalid(base, key, "type", "需要布尔值");
+    }
+
+    fn text(self: *Validator, obj: Value, base: Text, key: Text, mandatory: bool) !Text {
+        if (!mandatory and !obj.object.contains(key)) return "";
+        const v = try self.required(obj, base, key);
+        if (v != .string or !singleLine(v.string)) return self.invalid(base, key, "type", "需要单行字符串");
+        return v.string;
+    }
+
+    fn choice(self: *Validator, obj: Value, base: Text, key: Text, options: []const Text) !Text {
+        const v = try self.required(obj, base, key);
+        if (v != .string or !oneOf(v.string, options)) return self.invalid(base, key, "invalid_enum", "不支持的选项");
+        return v.string;
+    }
+
+    fn checkId(self: *Validator, obj: Value, base: Text, is_rule: bool) !void {
+        const raw = try self.required(obj, base, "id");
+        const id = if (raw == .string) raw.string else "";
+        if (!validId(id)) return self.invalid(base, "id", "invalid_id", "ID 仅允许 1–64 位字母、数字、下划线和连字符");
+        if (is_rule) self.rule_id = id else self.device_id = id;
+        if (oneOf(id, &reserved)) return self.invalid(base, "id", "reserved_id", "系统保留的 ID");
+        if ((try self.ids.getOrPut(self.arena, id)).found_existing) return self.invalid(base, "id", "duplicate_id", "设备和规则 ID 必须全档唯一");
+        try self.boolean(obj, base, "enabled");
+        _ = try self.text(obj, base, "name", false);
+    }
+
+    fn gate(self: *Validator, g: Value, base: Text) !void {
+        try self.object(g, base, &.{ "ingress_mode", "ports", "custom_ports", "udp", "quic_block", "legacy_udp_port_coupling" });
+        _ = try self.choice(g, base, "ingress_mode", &.{ "chnroute", "all", "on_demand" });
+        const preset = try self.choice(g, base, "ports", &.{ "all", "common", "web", "443", "custom" });
+        const ports = try self.text(g, base, "custom_ports", true);
+        if (eq(preset, "custom") and !fields.validPorts(ports, true))
+            return self.invalid(base, "custom_ports", "invalid_port", "自定义入口端口无效或超过 15 个槽位");
+        try self.boolean(g, base, "udp");
+        try self.boolean(g, base, "quic_block");
+        try self.boolean(g, base, "legacy_udp_port_coupling");
+    }
+
+    fn target(self: *Validator, t: Value, base: Text) !void {
+        if (t != .object) return self.invalid(base, "", "type", "需要出站对象");
+        const kind = try self.choice(t, base, "kind", &.{ "direct", "main", "block", "node" });
+        if (!eq(kind, "node")) return self.object(t, base, &.{"kind"});
+        try self.object(t, base, &.{ "kind", "node_id", "identity", "label_snapshot" });
+        const raw = t.object.get("node_id") orelse .null;
+        const id = if (raw == .string) raw.string else "";
+        const identity = try self.text(t, base, "identity", false);
+        _ = try self.text(t, base, "label_snapshot", false);
+        if (t.object.contains("node_id") and !positiveId(id))
+            return self.invalid(base, "node_id", "invalid_target", "节点编号须为正整数字符串");
+        if (id.len == 0 and trim(identity).len == 0)
+            return self.invalid(base, "", "invalid_target", "缺少节点编号或稳定身份");
+    }
+
+    fn list(self: *Validator, obj: Value, base: Text, key: Text, mandatory: bool) ![]const Value {
+        if (!mandatory and !obj.object.contains(key)) return &.{};
+        const value = try self.required(obj, base, key);
+        if (value != .array) return self.invalid(base, key, "type", "需要数组");
+        return value.array.items;
+    }
+
+    fn rule(self: *Validator, r: Value, base: Text) !void {
+        if (r != .object) return self.invalid(base, "", "type", "需要规则对象");
+        try self.checkId(r, base, true);
+        try self.object(r, base, &rule_keys);
+        const kind = try self.choice(r, base, "match_type", &.{ "preset", "protocol", "custom", "any" });
+        _ = try self.choice(r, base, "network", &.{ "tcp", "udp", "tcp,udp" });
+        const port = try self.required(r, base, "port");
+        if (port != .string or !fields.validPorts(port.string, false))
+            return self.invalid(base, "port", "invalid_port", "规则目标端口无效");
+        const preset = try self.text(r, base, "preset_id", false);
+        if (eq(kind, "preset") and trim(preset).len == 0)
+            return self.invalid(base, "preset_id", "required", "需要预设 ID");
+        var conditions: usize = 0;
+        inline for (.{ "custom_domains", "custom_ips", "protocol" }) |key| {
+            const items = try self.list(r, base, key, false);
+            if (comptime eq(key, "protocol")) {
+                if (eq(kind, "protocol") and items.len == 0) return self.invalid(base, key, "required", "需要至少一项协议");
+            } else conditions += items.len;
+            for (items, 0..) |v, i| {
+                const ok = v == .string and singleLine(v.string) and trim(v.string).len > 0 and
+                    (if (comptime eq(key, "protocol")) oneOf(v.string, &protocols) else if (comptime eq(key, "custom_ips")) fields.validRuleIp(v.string) else fields.validDomain(v.string));
+                if (!ok) {
+                    const field = try std.fmt.allocPrint(self.arena, "{s}[{d}]", .{ key, i });
+                    const code = if (comptime eq(key, "protocol")) "invalid_enum" else if (comptime eq(key, "custom_ips")) "invalid_ip" else "invalid_domain";
+                    return self.invalid(base, field, code, "规则条件无效");
+                }
+            }
+        }
+        if (eq(kind, "custom") and conditions == 0)
+            return self.invalid(base, "", "required", "自定义规则必须包含域名或地址");
+        try self.target(try self.required(r, base, "target"), try self.path(base, "target"));
+    }
+
+    fn tree(self: *Validator, obj: Value, base: Text) !void {
+        try self.target(try self.required(obj, base, "default_target"), try self.path(base, "default_target"));
+        try self.boolean(obj, base, "global_ack");
+        _ = try self.text(obj, base, "global_ack_digest", true);
+        const order = try self.list(obj, base, "outbound_order", true);
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        for (order, 0..) |v, i| {
+            const invalid_key = v != .string or !singleLine(v.string) or !orderKey(v.string);
+            if (invalid_key or (try seen.getOrPut(self.arena, v.string)).found_existing) {
+                const key = try std.fmt.allocPrint(self.arena, "outbound_order[{d}]", .{i});
+                return self.invalid(base, key, if (invalid_key) "invalid_target" else "duplicate_target", "出站顺序无效或重复");
+            }
+        }
+        const rules = try self.list(obj, base, "rules", true);
+        for (rules, 0..) |r, i| {
+            defer self.rule_id = null;
+            try self.rule(r, try std.fmt.allocPrint(self.arena, "{s}.rules[{d}]", .{ base, i }));
+        }
+    }
+
+    fn device(self: *Validator, c: Value, base: Text) !void {
+        if (c != .object) return self.invalid(base, "", "type", "需要设备对象");
+        try self.checkId(c, base, false);
+        try self.object(c, base, &device_keys);
+        _ = try self.text(c, base, "icon", false);
+        // mac_hint is display-only, never a binding or a fallback for mac.
+        _ = try self.text(c, base, "mac_hint", false);
+        const mode = number(try self.required(c, base, "mode")) orelse -1;
+        switch (mode) {
+            0, 1, 2, 3, 5, 6, 7 => {},
+            else => return self.invalid(base, "mode", "invalid_enum", "设备模式必须是有效数字"),
+        }
+        _ = try self.choice(c, base, "outbound_policy", &.{ "pin_main", "follow_shunt" });
+        const match = try self.choice(c, base, "match_mode", &.{ "ip", "mac", "ip_mac" });
+        const ipv6 = try self.choice(c, base, "ipv6_mode", &.{ "skip", "mac" });
+        const ip_only = eq(match, "ip");
+        const mac_only = eq(match, "mac");
+        if ((ip_only and !eq(ipv6, "skip")) or (mac_only and !eq(ipv6, "mac")))
+            return self.invalid(base, "ipv6_mode", "invalid_enum", "IPv6 策略与来源匹配方式不一致");
+        const ip = try self.text(c, base, "ip", !mac_only);
+        if ((!mac_only or ip.len > 0) and !fields.validSource(ip, !eq(match, "ip_mac")))
+            return self.invalid(base, "ip", "invalid_ip", "设备 IPv4 地址或网段无效");
+        const mac = try self.text(c, base, "mac", !ip_only);
+        if ((!ip_only or mac.len > 0) and !fields.validMac(mac))
+            return self.invalid(base, "mac", "invalid_mac", "设备缺少有效的单播 MAC 地址");
+
+        const slot = try self.required(c, base, "port_slot");
+        if (slot != .null) {
+            const port = number(slot) orelse -1;
+            if (port < 3341 or port > 3399) return self.invalid(base, "port_slot", "invalid_slot", "监听槽位应为 3341–3399 的整数或 null");
+            const index: usize = @intCast(port - 3341);
+            if (self.slots.isSet(index)) return self.invalid(base, "port_slot", "duplicate_slot", "监听槽位重复");
+            self.slots.set(index);
+        }
+        try self.gate(try self.required(c, base, "gate"), try self.path(base, "gate"));
+        // Suspended and non-Xray devices keep their full tree. Validate it too.
+        try self.tree(c, base);
+    }
+
+    fn document(self: *Validator, root: Value) !void {
+        try self.object(root, "", &.{ "version", "rev", "updated_at", "blacklist_policy", "migration_meta", "default_acl_mode", "default_gate", "devices", "remaining_xray" });
+        for ([_]Text{ "rev", "updated_at" }) |key| {
+            if (number(try self.required(root, "", key)) == null)
+                return self.invalid("", key, "type", "需要非负安全整数");
+        }
+        if (root.object.get("migration_meta")) |meta| {
+            if (meta != .null) {
+                try self.object(meta, "migration_meta", &.{"legacy_source_digest"});
+                if (meta.object.contains("legacy_source_digest") and
+                    trim(try self.text(meta, "migration_meta", "legacy_source_digest", true)).len == 0)
+                    return self.invalid("migration_meta", "legacy_source_digest", "required", "来源摘要不能为空");
+            }
+        }
+        _ = try self.choice(root, "", "blacklist_policy", &.{ "after_user_rules", "legacy_before_user_rules" });
+        const fallback = try self.required(root, "", "default_acl_mode");
+        if (number(fallback) != 0 and !(fallback == .string and eq(fallback.string, "follow")))
+            return self.invalid("", "default_acl_mode", "invalid_enum", "默认策略只接受数字 0 或 follow");
+        try self.gate(try self.required(root, "", "default_gate"), "default_gate");
+        const devices = try self.list(root, "", "devices", true);
+        for (devices, 0..) |c, i| {
+            defer self.device_id = null;
+            try self.device(c, try std.fmt.allocPrint(self.arena, "devices[{d}]", .{i}));
+        }
+        const rem = try self.required(root, "", "remaining_xray");
+        try self.object(rem, "remaining_xray", &tree_keys);
+        try self.tree(rem, "remaining_xray");
+    }
+};
+
+// Always detach mutable storage before editing or passing a tree to B02.
+// Strings are immutable and borrow the input. The transport limits depth.
+pub fn cloneValue(arena: Allocator, v: Value) Allocator.Error!Value {
+    switch (v) {
+        .object => |o| {
+            const result = try o.cloneWithAllocator(arena);
+            for (result.values()) |*child| child.* = try cloneValue(arena, child.*);
+            return .{ .object = result };
+        },
+        .array => |a| {
+            var result = try std.json.Array.initCapacity(arena, a.items.len);
+            for (a.items) |item| result.appendAssumeCapacity(try cloneValue(arena, item));
+            return .{ .array = result };
+        },
+        else => return v,
+    }
+}
+
+fn addDefault(obj: *Value, key: Text, value: Value) !void {
+    if (!obj.object.contains(key)) try obj.object.put(key, value);
+}
+
+fn normalizeTarget(t: *Value) !void {
+    if (eq(t.object.get("kind").?.string, "node")) {
+        try addDefault(t, "identity", .{ .string = "" });
+        try addDefault(t, "label_snapshot", .{ .string = "" });
+    }
+}
+
+fn normalizeTree(arena: Allocator, tree: *Value) !void {
+    try normalizeTarget(tree.object.getPtr("default_target").?);
+    for (tree.object.getPtr("rules").?.array.items) |*r| {
+        try addDefault(r, "name", .{ .string = "" });
+        try addDefault(r, "preset_id", .{ .string = "" });
+        for ([_]Text{ "custom_domains", "custom_ips", "protocol" }) |key|
+            try addDefault(r, key, .{ .array = std.json.Array.init(arena) });
+        try normalizeTarget(r.object.getPtr("target").?);
+    }
+}
+
+fn normalize(arena: Allocator, root: *Value) !void {
+    // Optional display/unused fields only. Do not invent identities, timestamps,
+    // selections, slot allocations or fallbacks. Never sort either array.
+    try addDefault(root, "migration_meta", .null);
+    try normalizeTree(arena, root.object.getPtr("remaining_xray").?);
+    for (root.object.getPtr("devices").?.array.items) |*c| {
+        try addDefault(c, "name", .{ .string = "" });
+        try addDefault(c, "icon", .{ .string = "device" });
+        for ([_]Text{ "ip", "mac", "mac_hint" }) |key| try addDefault(c, key, .{ .string = "" });
+        const ip = c.object.getPtr("ip").?;
+        ip.string = trim(ip.string);
+        const mac = c.object.getPtr("mac").?;
+        mac.string = try std.ascii.allocUpperString(arena, trim(mac.string));
+        try normalizeTree(arena, c);
+    }
+}
+
+fn preflight(arena: Allocator, bytes: Text) !void {
+    // Keep pathological nesting and huge numbers of tiny allocations out of
+    // std.json.Value. The scanner also rejects extra data after the root.
+    var scanner = std.json.Scanner.initCompleteInput(arena, bytes);
+    defer scanner.deinit();
+    var depth: usize = 0;
+    var values: usize = 0;
+    while (true) {
+        switch (try scanner.next()) {
+            .end_of_document => return,
+            .object_begin, .array_begin => {
+                depth += 1;
+                if (depth > max_depth) return error.TooDeep;
+            },
+            .object_end, .array_end => {
+                depth -= 1;
+                continue;
+            },
+            .string, .number, .true, .false, .null => {},
+            else => continue,
+        }
+        values += 1;
+        if (values > 262144) return error.TooManyValues;
+    }
+}
+
+fn invalidDocument(v: *Validator, root: Value) !?Result {
+    v.document(root) catch |err| switch (err) {
+        error.InvalidProfile => return Result{ .status = .corrupted, .schema_version = version, .issue = v.issue.? },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    return null;
+}
+
+/// The caller owns the arena. Results contain slices into the parsed document.
+pub fn validate(arena: Allocator, bytes: Text) !Result {
+    const doc = try readDocument(arena, bytes);
+    return switch (doc) {
+        .failure => |failure| failure,
+        .value => |value| validateValue(arena, value),
+    };
+}
+
+pub const Document = union(enum) {
+    failure: Result,
+    value: Value,
+
+    fn invalid(status: Status, code: Text, message: Text) Document {
+        return .{ .failure = Result.failure(status, code, message) };
+    }
+};
+
+/// Share the exact transport limits and duplicate-key policy with read-only
+/// commands embedding a profile. Do not serialize and reparse the subtree.
+pub fn readDocument(arena: Allocator, bytes: Text) !Document {
+    if (bytes.len > max_input) return Document.invalid(.@"error", "too_large", "档案超出读取上限");
+    if (std.mem.trim(u8, bytes, " \t\r\n").len == 0) return Document.invalid(.empty, "empty", "空文件或仅有空白");
+    if (!std.unicode.utf8ValidateSlice(bytes)) return Document.invalid(.corrupted, "invalid_utf8", "档案必须为 UTF-8");
+    preflight(arena, bytes) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.TooDeep => Document.invalid(.corrupted, "too_deep", "JSON 嵌套过深"),
+        error.TooManyValues => Document.invalid(.@"error", "too_large", "JSON 字段或元素过多"),
+        else => Document.invalid(.corrupted, "invalid_json", "JSON 格式无效或内容不完整"),
+    };
+    const root = std.json.parseFromSliceLeaky(Value, arena, bytes, .{ .duplicate_field_behavior = .@"error" }) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.DuplicateField => Document.invalid(.corrupted, "duplicate_key", "JSON 存在重复字段"),
+        else => Document.invalid(.corrupted, "invalid_json", "JSON 格式无效"),
+    };
+    return .{ .value = root };
+}
+
+pub fn validateValue(arena: Allocator, value: Value) !Result {
+    var root = value;
+    if (root != .object) return Result.failure(.corrupted, "type", "档案根节点应为 JSON 对象");
+    const version_field = root.object.get("version") orelse return .{
+        .status = .corrupted,
+        .issue = .{ .path = "version", .code = "required", .message = "缺少版本号" },
+    };
+    const stored_version = number(version_field);
+    if (stored_version != version) {
+        const newer = (stored_version orelse 0) > version;
+        return .{
+            .status = if (newer) .future_schema else .corrupted,
+            .schema_version = stored_version,
+            .issue = .{ .path = "version", .code = "unsupported_version", .message = if (newer) "档案版本较新，只读保护" else "需要 Schema v2 档案" },
+        };
+    }
+    var checker = Validator{ .arena = arena };
+    if (try invalidDocument(&checker, root)) |invalid| return invalid;
+    try normalize(arena, &root);
+    checker.ids.clearRetainingCapacity();
+    checker.slots = .initEmpty();
+    if (try invalidDocument(&checker, root)) |invalid| return invalid;
+    return .{ .status = .ok, .schema_version = version, .profiles = root };
+}
+
+const sample =
+    \\{
+    \\  "version":2,"rev":0,"updated_at":0,"blacklist_policy":"after_user_rules","default_acl_mode":0,
+    \\  "default_gate":{"ports":"common","custom_ports":"","ingress_mode":"chnroute","udp":true,"quic_block":false,"legacy_udp_port_coupling":false},
+    \\  "devices":[{"id":"television","enabled":true,"mode":7,"outbound_policy":"pin_main","port_slot":3341,
+    \\    "match_mode":"ip_mac","ip":"192.0.2.9","mac":"02:00:00:00:00:ab","mac_hint":"02:00:00:00:00:CD","ipv6_mode":"skip",
+    \\    "gate":{"ports":"custom","custom_ports":"80,443,8000-8100","ingress_mode":"on_demand","udp":true,"quic_block":true,"legacy_udp_port_coupling":false},
+    \\    "global_ack":false,"global_ack_digest":"","outbound_order":["direct","main"],"default_target":{"kind":"main"},
+    \\    "rules":[{"id":"stream","enabled":false,"network":"tcp","port":"443","match_type":"custom",
+    \\      "custom_domains":["regexp:^cdn[0-9]{1,3}\\.example\\.org$"],"custom_ips":["2001:db8::1/128"],"target":{"kind":"node","identity":"stored"}}]}],
+    \\  "remaining_xray":{"rules":[],"outbound_order":[],"default_target":{"kind":"direct"},"global_ack":false,"global_ack_digest":""}
+    \\}
+;
+
+test "v2 validates, normalizes only optional fields, and round trips" {
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const result = try validate(a, sample);
+    try std.testing.expectEqual(Status.ok, result.status);
+    const root = result.profiles.?.object;
+    const dev = root.get("devices").?.array.items[0].object;
+    try std.testing.expectEqualStrings("02:00:00:00:00:AB", dev.get("mac").?.string);
+    try std.testing.expectEqualStrings("02:00:00:00:00:CD", dev.get("mac_hint").?.string);
+    try std.testing.expectEqualStrings("skip", dev.get("ipv6_mode").?.string);
+    try std.testing.expectEqual(@as(i64, 0), root.get("updated_at").?.integer);
+    const first = try std.json.Stringify.valueAlloc(a, result.profiles.?, .{});
+    const repeated = try validate(a, first);
+    try std.testing.expectEqualStrings(first, try std.json.Stringify.valueAlloc(a, repeated.profiles.?, .{}));
+}
+
+test "v2 rejects missing binding before normalization and validates disabled rules" {
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const missing = try std.mem.replaceOwned(u8, a, sample, "02:00:00:00:00:ab", "");
+    const hint = try validate(a, missing);
+    try std.testing.expect(hint.profiles == null);
+    try std.testing.expectEqualStrings("devices[0].mac", hint.issue.?.path);
+    const bad_ip = try std.mem.replaceOwned(u8, a, sample, "::1/128", "::1/129");
+    const invalid = try validate(a, bad_ip);
+    try std.testing.expect(invalid.profiles == null);
+    try std.testing.expectEqualStrings("television", invalid.issue.?.device_id.?);
+    try std.testing.expectEqualStrings("stream", invalid.issue.?.rule_id.?);
+    try std.testing.expectEqualStrings("devices[0].rules[0].custom_ips[0]", invalid.issue.?.path);
+}
+
+test "v2 reader distinguishes malformed and future input without emitting a fallback" {
+    const cases = [_]struct { bytes: Text, status: Status }{
+        .{ .bytes = " \r\n", .status = .empty },
+        .{ .bytes = "{}", .status = .corrupted },
+        .{ .bytes = sample ++ " {}", .status = .corrupted },
+        .{ .bytes = "[\xff]", .status = .corrupted },
+        .{ .bytes = "{\"version\":2,\"vers\\u0069on\":2}", .status = .corrupted },
+        .{ .bytes = "{\"version\":3}", .status = .future_schema },
+    };
+    for (cases) |case| {
+        var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer memory.deinit();
+        const result = try validate(memory.allocator(), case.bytes);
+        try std.testing.expectEqual(case.status, result.status);
+        try std.testing.expect(result.issue != null and result.profiles == null);
+    }
+}

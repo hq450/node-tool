@@ -1,0 +1,346 @@
+//! Compile one complete snapshot. This module has no device, filesystem,
+//! process, DNS, network or clock dependency. Its outputs are projections.
+const std = @import("std");
+const profile = @import("shunt_profile.zig");
+const resolver = @import("shunt_resolver.zig");
+const migration = @import("shunt_migration.zig");
+const ctx = @import("shunt_plan_context.zig");
+const kernel = @import("shunt_plan_kernel.zig");
+const fields = @import("shunt_fields.zig");
+const outbound = @import("shunt_plan_outbounds.zig");
+const routes = @import("shunt_plan_routes.zig");
+const conflicts = @import("shunt_plan_conflicts.zig");
+const Allocator = ctx.Allocator;
+const Text = ctx.Text;
+const Value = ctx.Value;
+const eq = ctx.eq;
+
+const System = struct {
+    // These are reserved dependencies, not additional device rules.
+    guardDomains: []const Text = &ctx.direct_204,
+    bypassAction: Text = "return",
+    localServices: []const Text = &.{ "api", "socks", "dns", "probe" },
+    beforeDeviceSelection: []const Text = &.{ "router_local", "system_probe", "ignlist" },
+    beforeUserRouting: []const Text = &.{ "api", "socks", "dns", "system_204", "whitelist" },
+    beforeUserRoutingDirect: []const Text = &.{ "system_204", "whitelist" },
+    kernelOrder: []const Text = &.{ "system_exemptions", "lock_first_source", "gate", "destination", "inbound" },
+    tcp: Text = "nat/PREROUTING/REDIRECT",
+    udp: Text = "mangle/PREROUTING/TPROXY",
+    quic: Text = "mangle/RETURN,filter/FORWARD/REJECT",
+    mark: Text = "0x07",
+    routeTable: u16 = 310,
+    apiPort: u16 = 10085,
+    socksPort: u16 = 23456,
+    directTag: Text = "direct",
+    blockTag: Text = "reject",
+};
+
+pub const Resources = struct {
+    devices: usize,
+    kernelCards: usize,
+    xrayCards: usize,
+    logicalRules: usize,
+    physicalRules: usize,
+    lowerBound: bool,
+    routingEntries: usize,
+    targets: usize,
+    sidecars: usize,
+    sidecarProcesses: usize,
+    ssr: usize,
+    tuic: usize,
+    anytls: usize,
+    listeners: usize,
+    listenerFds: usize,
+    dnsGroups: usize,
+    dnsGroupsAdded: usize,
+    dnsGroupsLimit: ?u32,
+    limits: ctx.Limits,
+
+    fn check(r: Resources, log: *ctx.Log) !void {
+        const lim = r.limits;
+        try log.quota("maxDevices", r.devices, lim.maxDevices);
+        try log.quota("maxKernelCards", r.kernelCards, lim.maxKernelCards);
+        try log.quota("maxXrayCards", r.xrayCards, lim.maxXrayCards);
+        try log.quota("maxRules", r.logicalRules, lim.maxRules);
+        try log.quota("maxPhysicalRules", r.physicalRules, lim.maxPhysicalRules);
+        try log.quota("maxTargets", r.targets, lim.maxTargets);
+        try log.quota("maxSidecars", r.sidecars, lim.maxSidecars);
+        try log.quota("maxSidecarProcesses", r.sidecarProcesses, lim.maxSidecarProcesses);
+        try log.quota("maxTuic", r.tuic, lim.maxTuic);
+        try log.quota("maxSsr", r.ssr, lim.maxSsr);
+        try log.quota("maxAnytls", r.anytls, lim.maxAnytls);
+        try log.quota("maxListenerFds", r.listenerFds, lim.maxListenerFds);
+        try log.quota("dnsGroupsMax", r.dnsGroups, r.dnsGroupsLimit);
+    }
+};
+
+pub const Plan = struct {
+    ok: bool,
+    status: enum { planned, blocked },
+    planVersion: u8 = 1,
+    schemaVersion: u8 = 2,
+    offline: bool = true,
+    profileRev: i64,
+    profileDigest: Text,
+    catalogRev: Text,
+    rulesetRev: Text,
+    mainMode: u8,
+    mainId: Text,
+    proxyIpv6: bool,
+    blacklistPolicy: Text,
+    xrayListsDigest: Text = "",
+    defaultAclMode: Value,
+    system: System = .{},
+    capabilities: ctx.Capabilities,
+    devices: []const kernel.Device,
+    ipv4: kernel.Family,
+    ipv6: kernel.Family,
+    slots: []const kernel.Slot,
+    listeners: []const kernel.Listener,
+    references: resolver.Report,
+    outbounds: []const outbound.Outbound,
+    sidecars: []const outbound.Sidecar,
+    routingCompiled: bool,
+    routing: routes.Result,
+    dnsFilterAAAA: bool,
+    conflicts: []const conflicts.Conflict,
+    resources: Resources,
+    migration: ?migration.Evidence,
+    errors: []const ctx.Diagnostic,
+    warnings: []const ctx.Diagnostic,
+};
+
+fn evidence(a: Allocator, input: Value, six: bool, log: *ctx.Log) !?migration.Evidence {
+    const m = migration.replay(a, input, six) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try log.fail(.{ .code = "migration_mismatch", .message = "无法从原始快照复现迁移候选和回执。" });
+        return null;
+    };
+    if (m) |proof| {
+        if (!proof.matches) try log.fail(.{ .code = "migration_mismatch", .message = "迁移原文、回执、候选或引用目录不一致，请重新生成。" });
+        for (proof.issues) |issue| {
+            const d = ctx.Diagnostic{
+                .code = issue.code,
+                .message = issue.message,
+                .ruleId = issue.rule_id,
+                .deviceId = if (!eq(proof.source, "dbus")) issue.index else if (issue.index.len == 0) "remaining_xray" else try std.mem.concat(a, u8, &.{ "acl_", issue.index }),
+                .field = issue.key,
+            };
+            if (issue.blocking) try log.fail(d) else try log.warn(d);
+        }
+    } else {
+        const meta = input.object.get("profiles").?.object.get("migration_meta") orelse Value.null;
+        if (meta == .object and meta.object.contains("legacy_source_digest")) try log.fail(.{
+            .code = "migration_missing",
+            .message = "旧版迁移档案缺少原始快照或回执，不能确认旧规则的实际行为。",
+        });
+    }
+    return m;
+}
+
+fn checkRefs(report: resolver.Report, log: *ctx.Log) !void {
+    for (report.references) |ref| {
+        if (ref.status != .exact) {
+            const item = ctx.Diagnostic{
+                .code = @tagName(ref.status),
+                .deviceId = ref.cardId,
+                .ruleId = ref.ruleId,
+                .nodeId = ref.nodeId,
+                .message = if (ref.status == .rebound) "按唯一身份重绑，请核对出口。" else if (ref.active)
+                    "活动引用不可用，不能改投主节点或直连。"
+                else
+                    "保留引用当前未使用，重新启用时必须复查。",
+            };
+            if (ref.active and !ref.status.valid()) try log.fail(item) else try log.warn(item);
+        }
+        if (ref.presetId.len != 0 and !eq(ref.presetStatus, "exact")) {
+            const item = ctx.Diagnostic{ .code = "unresolved_preset", .deviceId = ref.cardId, .ruleId = ref.ruleId, .field = ref.presetId, .message = "规则集缺失、重名或内容不可用。" };
+            if (ref.active) try log.fail(item) else try log.warn(item);
+        }
+    }
+}
+
+fn listsDigest(a: Allocator, raw: ?Value) !Text {
+    const lists = raw orelse return "";
+    if (lists != .object or lists.object.count() != 4) return error.InvalidLists;
+    for ([_]Text{ "whiteDomains", "whiteCidrs", "blackDomains", "blackCidrs" }) |key| {
+        const items = lists.object.get(key) orelse return error.InvalidLists;
+        if (items != .array or items.array.items.len > 65536) return error.InvalidLists;
+        for (items.array.items) |v| {
+            if (v != .string or !fields.validListItem(v.string, std.mem.endsWith(u8, key, "Domains"))) return error.InvalidLists;
+        }
+    }
+    return migration.canonicalDigest(a, lists);
+}
+
+fn compilePlan(a: Allocator, input: Value, doc: Value) !Plan {
+    const keys = [_]Text{
+        "profiles",   "nodes",     "mainId",       "mainMode", "sourceNodes",   "presets", "customPresets", "rulesetRev",
+        "catalogRev", "proxyIpv6", "capabilities", "limits",   "occupiedPorts", "slots",   "migration",     "xrayLists",
+    };
+    for (input.object.keys()) |key| {
+        for (keys) |valid| {
+            if (eq(valid, key)) break;
+        } else return error.InvalidContext;
+    }
+    const mode = profile.number(try ctx.required(input, "mainMode")) orelse return error.InvalidContext;
+    switch (mode) {
+        1, 2, 3, 5, 6, 7 => {},
+        else => return error.InvalidContext,
+    }
+    const main: u8 = @intCast(mode);
+    const ipv6 = try ctx.required(input, "proxyIpv6");
+    if (ipv6 != .bool) return error.InvalidContext;
+    const caps = try ctx.Capabilities.parse(a, try ctx.required(input, "capabilities"));
+    const limits = try ctx.Limits.parse(input.object.get("limits"), caps);
+    const reason = caps.v6Reason(ipv6.bool);
+    const six = reason.len == 0;
+    var log = ctx.Log{ .arena = a };
+    if (ipv6.bool and !six) try log.warn(.{ .code = reason, .message = "请求了 IPv6，但运行条件不足。本次只规划 IPv4，并过滤代理 AAAA。" });
+    if (ipv6.bool and caps.ip6tables and !caps.redirectV6 and !eq(reason, "redirect6_unavailable"))
+        try log.warn(.{ .code = "redirect6_unavailable", .message = "IPv6 三表可读，但无法安装 TCP REDIRECT 端口规则。" });
+    const supplied = input.object.get("limits");
+    for ([_]Text{ "maxDevices", "maxKernelCards", "maxXrayCards", "maxRules", "maxTargets", "maxSidecars" }) |key| {
+        if (supplied == null or !supplied.?.object.contains(key)) {
+            try log.warn(.{ .code = "estimated_limits", .message = "未完整提供平台配额，未指定项使用开发基准值估算。" });
+            break;
+        }
+    }
+    const proof = try evidence(a, input, six, &log);
+    const k = try kernel.project(a, input, doc, main, caps, reason, &log);
+    const directory = try resolver.Directory.init(a, input);
+    const refs = try resolver.scanIndexed(a, input, k.effective, directory);
+    try checkRefs(refs, &log);
+    const inventory = try outbound.collect(a, input, main, caps, &directory, refs, k, &log);
+    const overlaps = try conflicts.analyze(a, doc, main, caps.xtMacV4, six and caps.xtMacV6);
+    for (overlaps) |c| try log.warn(.{
+        .code = c.kind,
+        .deviceId = c.deviceId,
+        .message = "上方设备与本行的匹配范围可能重叠，详见逐族覆盖证据。",
+    });
+    const routing = if (refs.ok) try routes.compile(a, k.effective, refs, main, six, six and caps.xtMacV6, caps.xtMacV4) else routes.Result{};
+    if (!refs.ok) try log.fail(.{ .code = "routing_unresolved", .message = "活动引用无效，未生成可误用的部分路由或 DNS 候选。" });
+    const dns = routing.dns;
+    if (dns.contributors.len > 1) try log.warn(.{
+        .code = "shared_ondemand_pool",
+        .message = "按需候选跨设备共享，同一 CDN 地址可能引入其他设备的流量或触发其 QUIC 拒绝。",
+    });
+    if (dns.unprojectable.len > 0) try log.warn(.{
+        .code = "conditional_ondemand",
+        .message = "部分条件只能在进入 Xray 后判定，不能单独保证引流。",
+    });
+    const china = eq(caps.dnsPlan, "chinadns-ng");
+    // Invalid references block routing, but cannot make active rules or
+    // their known costs disappear from the capacity check.
+    const demand = if (refs.ok) routes.Demand{
+        .logicalRules = routing.logicalRules,
+        .physicalRules = routing.physicalRules,
+        .additionalGroups = dns.additionalGroups,
+    } else try routes.estimate(a, k.effective, refs);
+    const added = if (china) demand.additionalGroups else 0;
+    const resources = Resources{
+        .devices = k.devices.len,
+        .kernelCards = k.kernelCards,
+        .xrayCards = k.xrayCards,
+        .lowerBound = !refs.ok,
+        .logicalRules = demand.logicalRules,
+        .physicalRules = demand.physicalRules,
+        .routingEntries = routing.totalEntries,
+        .targets = inventory.outbounds.len,
+        .sidecars = inventory.sidecars.len,
+        .sidecarProcesses = inventory.processes,
+        .ssr = inventory.ssr,
+        .tuic = inventory.tuic,
+        .anytls = inventory.anytls,
+        .listeners = k.listeners.len,
+        .listenerFds = k.listenerFds,
+        .dnsGroups = std.math.add(usize, caps.dnsGroupsUsed, added) catch return error.TooLarge,
+        .dnsGroupsAdded = added,
+        .dnsGroupsLimit = if (china) @min(caps.dnsGroupsMax, 20) else null,
+        .limits = limits,
+    };
+    try resources.check(&log);
+    return .{
+        .ok = log.errors.items.len == 0,
+        .status = if (log.errors.items.len == 0) .planned else .blocked,
+        .profileRev = profile.number(doc.object.get("rev").?).?,
+        .profileDigest = try migration.canonicalDigest(a, doc),
+        .catalogRev = try ctx.read(input, "catalogRev", ""),
+        .rulesetRev = refs.rulesetRev,
+        .mainMode = main,
+        .mainId = ctx.get(input, "mainId"),
+        .proxyIpv6 = ipv6.bool,
+        .blacklistPolicy = ctx.get(doc, "blacklist_policy"),
+        .xrayListsDigest = try listsDigest(a, input.object.get("xrayLists")),
+        .defaultAclMode = doc.object.get("default_acl_mode").?,
+        .capabilities = caps,
+        .devices = k.devices,
+        .ipv4 = k.ipv4,
+        .ipv6 = k.ipv6,
+        .slots = k.slots,
+        .listeners = k.listeners,
+        .references = refs,
+        .outbounds = inventory.outbounds,
+        .sidecars = inventory.sidecars,
+        .routingCompiled = refs.ok,
+        .routing = routing,
+        .dnsFilterAAAA = !six,
+        .conflicts = overlaps,
+        .resources = resources,
+        .migration = proof,
+        .errors = log.errors.items,
+        .warnings = log.warnings.items,
+    };
+}
+
+fn failed(output: *std.Io.Writer, err: anyerror) !bool {
+    const failure = switch (err) {
+        error.InvalidLists => profile.Result.failure(.corrupted, "invalid_lists", "Xray 用户名单缺项或格式错误。"),
+        error.InvalidSlots => profile.Result.failure(.corrupted, "invalid_slots", "槽位或占用端口快照冲突、越界或格式错误。"),
+        error.InvalidCatalog => profile.Result.failure(.corrupted, "invalid_catalog", "节点或预设目录不合法。"),
+        error.OutOfMemory, error.TooLarge => profile.Result.failure(.@"error", "too_large", "计划超出离线资源保护上限，未截断输出。"),
+        error.InvalidResolution => profile.Result.failure(.corrupted, "invalid_resolution", "有效设备与引用来源不一致。"),
+        else => profile.Result.failure(.corrupted, "invalid_context", "缺少主模式、设备能力或平台配额等有效上下文。"),
+    };
+    try failure.write(output);
+    return false;
+}
+
+pub const Compiled = struct { document: Value, plan: Plan, xray_lists: ?Value = null };
+pub const Build = union(enum) { failure: profile.Result, compiled: Compiled };
+
+/// Compile both CLI and preview inputs through the same B02/B06 boundary.
+/// Normalize a detached copy so migration receipts always see the original.
+pub fn build(a: Allocator, input: Value) !Build {
+    const raw = try ctx.required(input, "profiles");
+    const detached = if (input.object.contains("migration")) try profile.cloneValue(a, raw) else raw;
+    const checked = try profile.validateValue(a, detached);
+    const doc = checked.profiles orelse return .{ .failure = checked };
+    return .{ .compiled = .{ .document = doc, .plan = try compilePlan(a, input, doc), .xray_lists = input.object.get("xrayLists") } };
+}
+
+pub fn run(a: Allocator, input: Value, output: *std.Io.Writer) !bool {
+    const result = build(a, input) catch |err| return failed(output, err);
+    const plan = switch (result) {
+        .failure => |issue| {
+            try issue.write(output);
+            return false;
+        },
+        .compiled => |compiled| compiled.plan,
+    };
+    var buf: [2048]u8 = undefined;
+    var counter = std.Io.Writer.Discarding.init(&buf);
+    try std.json.Stringify.value(plan, .{}, &counter.writer);
+    if (counter.fullCount() > profile.max_input) return failed(output, error.TooLarge);
+    try std.json.Stringify.value(plan, .{}, output);
+    try output.writeByte('\n');
+    return plan.ok;
+}
+
+test {
+    _ = conflicts;
+    _ = routes;
+    _ = kernel;
+    _ = outbound;
+    _ = ctx;
+}
