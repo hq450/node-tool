@@ -158,10 +158,10 @@ bash ./scripts/build-release.sh
 
 ```bash
 work=$(mktemp -d)
-zig build-exe src/main.zig -lc -fsingle-threaded -O ReleaseSmall -femit-bin="$work/node-tool"
+zig build-exe src/main.zig src/vendor/musl_sha256.c -lc -fsingle-threaded -O ReleaseSmall -femit-bin="$work/node-tool"
 "$work/node-tool" shunt-profile-validate --file shunt_profiles.json
 "$work/node-tool" shunt-profile-validate --stdin < shunt_profiles.json
-zig test src/main.zig -lc -fsingle-threaded
+zig test src/main.zig src/vendor/musl_sha256.c -lc -fsingle-threaded
 ```
 
 输入只接受单个 UTF-8 JSON 文档。先检查原始结构，再补齐可选显示字段、裁剪地址两侧空白及统一 MAC 大小写，最后复查。保留数组顺序、旧版联合匹配的 `skip` 与休眠规则。`mac_hint` 仅供显示，不自动绑定。设备与规则 ID 共用命名空间，使用 1–64 位 ASCII 字母、数字、下划线或连字符。选中的自定义门闸最多 15 槽，规则目标端口单独校验。读取保护为 16 MiB、最多 32 层嵌套及 262144 个容器起始或标量标记（含对象键）。这些上限与设备运行配额分开计算。
@@ -407,6 +407,12 @@ jq '{snapshot:.candidate, queries}' "$work/preview-input.json" | "$work/node-too
 `shunt_profiles.json`、`shunt_applied.json` 和 `port_slots.json` 为私有文件。先同步 `archive.next`，再依次替换视图，最后写入带校验的 `archive.json` 并清理意图文件。恢复前逐一核对旧内容或候选摘要。正式应用仍走 B24 的运行核验和提交路径。`archive-load`、`load` 和 `archive-boot` 的结果须由可信宿主私下消费，不能直接作为管理 HTTP 接口。调用者需检查 JSON 的 `ok`、`status` 和迁移诊断。
 
 在主仓运行 `python3 -BS scripts/tests/shunt-archive.py "$NODE_TOOL" "$LAB/bin" "$LAB/anyserver"`，以及 `python3 -BS scripts/tests/shunt-storage.py "$NODE_TOOL"`。
+
+### 高级分流保存与应用（0.1.57）
+
+预览、档案与请求摘要继续使用 SHA-256。`src/vendor/musl_sha256.c` 取自 Zig 0.15.2 内置 musl 的 `lib/libc/musl/src/crypt/crypt_sha256.c`，只取独立的公有领域 SHA-256 部分，末尾是本工具的三个接口。无需固件安装密码库。`zig build test` 会执行单元测试，包含单次与分段输入和 Zig 标准库的逐字节对照。
+
+读取运行记录时对实际内容算一次摘要，同时校验文件记录和版本引用。摘要编码、修订号、预览凭据、写入回读和崩溃恢复流程沿用 0.1.56。
 
 ### 定制集合与自动迁移（0.1.56）
 

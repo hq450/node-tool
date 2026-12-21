@@ -178,7 +178,7 @@ build_target() {
     echo "==> building $name ($zig_target, cpu=$cpu)"
     ZIG_LOCAL_CACHE_DIR="$local_cache_dir" \
     ZIG_GLOBAL_CACHE_DIR="$GLOBAL_CACHE_DIR" \
-    "$ZIG_BIN" build-exe "$ROOT_DIR/src/main.zig" \
+    "$ZIG_BIN" build-exe "$ROOT_DIR/src/main.zig" "$ROOT_DIR/src/vendor/musl_sha256.c" \
         -O ReleaseSmall \
         -fstrip \
         -fsingle-threaded \

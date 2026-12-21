@@ -32,7 +32,7 @@ fn json(a: Allocator, value: anytype) !Text {
 
 pub fn digest(a: Allocator, data: Text) !Text {
     var hash: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(data, &hash, .{});
+    @import("shunt_sha256.zig").Sha256.hash(data, &hash);
     return std.fmt.allocPrint(a, "sha256:{s}", .{std.fmt.bytesToHex(hash, .lower)});
 }
 

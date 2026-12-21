@@ -16,7 +16,7 @@ pub fn hash(a: Allocator, item: anytype) !Text {
     // Stream the serialization directly into SHA-256. Avoid a second
     // in-memory document and PageAllocator's atomic dependency on ARMv5.
     var buf: [1024]u8 = undefined;
-    var sink = std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256).init(&buf);
+    var sink = std.Io.Writer.Hashing(@import("shunt_sha256.zig").Sha256).init(&buf);
     try std.json.Stringify.value(item, .{}, &sink.writer);
     try sink.writer.flush();
     const bytes = sink.hasher.finalResult();

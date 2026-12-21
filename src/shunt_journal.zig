@@ -109,9 +109,19 @@ pub const Store = struct {
     }
 
     pub fn read(s: Store, comptime T: type, file: Text) !?T {
+        return s.readChecked(T, file, null);
+    }
+
+    fn readChecked(s: Store, comptime T: type, file: Text, key: ?Text) !?T {
         const bytes = (try s.bytesFor(file)) orelse return null;
         const record = try std.json.parseFromSliceLeaky(struct { digest: Text, data: T }, s.a, bytes, .{});
-        if (!eq(record.digest, try auth.hash(s.a, record.data))) return error.CorruptRecord;
+        // Check both the envelope and the caller's generation reference
+        // against the same freshly serialized data. Never trust either alone.
+        const actual = try auth.hash(s.a, record.data);
+        if (!eq(record.digest, actual)) return error.CorruptRecord;
+        if (key) |expected| {
+            if (!eq(actual["sha256:".len..], expected)) return error.MismatchedGeneration;
+        }
         return record.data;
     }
 
@@ -159,8 +169,7 @@ pub const Store = struct {
     }
 
     pub fn validate(s: Store, ref: Ref) !Value {
-        const gen = (try s.read(Value, try s.path("generation", ref.key))) orelse return error.MissingGeneration;
-        if (!eq((try auth.hash(s.a, gen))[7..], ref.key)) return error.MismatchedGeneration;
+        const gen = (try s.readChecked(Value, try s.path("generation", ref.key), ref.key)) orelse return error.MissingGeneration;
         const snapshot = try required(gen, "snapshot");
         const rev = profile.number(try required(try required(snapshot, "profiles"), "rev")) orelse return error.MismatchedGeneration;
         if (rev != ref.rev or !eq(try ctx.read(gen, "binding", ""), ref.binding)) return error.MismatchedGeneration;

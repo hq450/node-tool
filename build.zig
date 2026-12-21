@@ -13,6 +13,8 @@ pub fn build(b: *std.Build) void {
         .strip = optimize != .Debug,
     });
 
+    root_module.addCSourceFile(.{ .file = b.path("src/vendor/musl_sha256.c") });
+
     const exe = b.addExecutable(.{
         .name = "node-tool",
         .root_module = root_module,
@@ -29,6 +31,10 @@ pub fn build(b: *std.Build) void {
 
     const tests = b.addTest(.{ .root_module = root_module });
     const test_step = b.step("test", "Run node-tool tests");
-    test_step.dependOn(&tests.step);
+    // The CLI tests can write to stdout. Run standalone so their output
+    // never shares the build runner's binary test protocol.
+    const run_tests = std.Build.Step.Run.create(b, "run node-tool tests");
+    run_tests.addArtifactArg(tests);
+    run_tests.expectExitCode(0);
+    test_step.dependOn(&run_tests.step);
 }
-
