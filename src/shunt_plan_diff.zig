@@ -57,9 +57,9 @@ pub const Actions = struct {
     dns: bool = false,
 
     fn tier(self: Actions, cold_tier: bool) u8 {
-        if (cold_tier or self.listeners or self.setLayout or self.replaced) return 4;
+        if (cold_tier or self.listeners or self.setLayout) return 4;
         if (self.dns) return 3;
-        if (self.firewall or self.staticSets or self.endpoints or self.main or self.sidecars or self.chains) return 2;
+        if (self.firewall or self.staticSets or self.endpoints or self.replaced or self.main or self.sidecars or self.chains) return 2;
         return if (self.routing) 1 else 0;
     }
 };

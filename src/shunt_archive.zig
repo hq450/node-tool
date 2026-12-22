@@ -285,7 +285,7 @@ fn initial(s: Store, root: Store, source: Value) !Archive {
     }
     return r;
 }
-fn advance(s: Store, root: Store, r: *Archive, h: ?j.Head, doc: Value, discard: bool) !void {
+fn advance(s: Store, root: Store, r: *Archive, h: ?j.Head, doc: Value, discard: bool, catalog_overlay: ?Value) !void {
     const base = try revision(r.profiles);
     if (base >= 9007199254740991) return error.InvalidRevision;
     try valid(s.a, doc);
@@ -295,6 +295,17 @@ fn advance(s: Store, root: Store, r: *Archive, h: ?j.Head, doc: Value, discard: 
         // DNS options. Only discard explicitly reverts to the live context.
         const prev = try s.validate(if (discard) head.applied else head.saved);
         var snap = try required(prev, "snapshot");
+        if (!discard) if (catalog_overlay) |cat| {
+            if (cat != .object) return error.InvalidCatalog;
+            for (cat.object.keys(), cat.object.values()) |key, v| {
+                if (!ctx.includes(&.{ "nodes", "presets", "rulesetRev", "catalogRev", "mainId", "mainMode", "proxyIpv6", "capabilities", "xrayLists" }, key)) return error.InvalidCatalog;
+                if (eq(key, "nodes")) {
+                    const clean = try @import("shunt_catalog.zig").businessNodes(s.a, v);
+                    try snap.object.put(key, clean);
+                    if (!cat.object.contains("catalogRev")) _ = snap.object.orderedRemove("catalogRev");
+                } else try snap.object.put(key, v);
+            }
+        };
         try snap.object.put("profiles", doc);
         if (!discard) try snap.object.put("customPresets", r.customPresets);
         const ref = try s.generation(try value(s.a, .{ .snapshot = snap, .options = try required(prev, "options") }));
@@ -529,7 +540,7 @@ fn execute(s: Store, in: Value, op: Text, w: *Writer) !void {
             if (try revision(prev) == try revision(r.profiles)) return respond(w, r, "noop", false);
             const next = try revision(r.profiles) + 1;
             try prev.object.put("rev", .{ .integer = next });
-            try advance(s, root, &r, head, prev, true);
+            try advance(s, root, &r, head, prev, true, null);
         } else {
             if (in.object.get("customPresets")) |items| {
                 const empty = try parsed(a, "[]");
@@ -537,7 +548,8 @@ fn execute(s: Store, in: Value, op: Text, w: *Writer) !void {
                 for (items.array.items) |item| if (!eq(catalog.resolve(try ctx.read(item, "id", "")).status, "exact")) return error.InvalidCustomPresets;
                 r.customPresets = items;
             }
-            try advance(s, root, &r, head, try required(in, "profiles"), false);
+            const cat = if (in.object.get("catalog")) |c| if (c == .null) null else c else null;
+            try advance(s, root, &r, head, try required(in, "profiles"), false, cat);
         }
         return respond(w, r, if (eq(op, "save")) "saved" else "discarded", false);
     }

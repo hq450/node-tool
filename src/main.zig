@@ -14,7 +14,7 @@ const shunt_ondemand = @import("shunt_ondemand.zig");
 const shunt_preview = @import("shunt_preview.zig");
 const ip_address = @import("ip_address.zig");
 
-const app_version = "0.1.58";
+const app_version = "0.1.59";
 const webtest_cache_gen_rev = "20261216_no_global_tfo";
 const shunt_cache_gen_rev = "20261221_tuic_eager";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
@@ -14857,4 +14857,8 @@ test "effectiveEndpointValue resolves protocol-specific server and port fields f
     const compact_ep = effectiveEndpointValue(a, compact_hy2);
     try std.testing.expectEqualStrings("compact.example.org", compact_ep.server);
     try std.testing.expectEqualStrings("443", compact_ep.port);
+}
+
+test {
+    _ = @import("shunt_catalog.zig");
 }

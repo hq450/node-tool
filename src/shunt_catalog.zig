@@ -54,7 +54,7 @@ fn find(nodes: Value, id: Text) ?Value {
     for (nodes.array.items) |n| if (eq(get(n, "id"), id)) return n;
     return null;
 }
-fn businessNodes(a: Allocator, rows: Value) !Value {
+pub fn businessNodes(a: Allocator, rows: Value) !Value {
     if (rows != .array) return error.InvalidCatalog;
     var list = try std.json.Array.initCapacity(a, rows.array.items.len);
     for (rows.array.items) |row| {
@@ -130,35 +130,115 @@ pub fn sniOnly(a: Allocator, old: Value, new: Value) !bool {
     }
     return unchanged(a, before, after);
 }
-fn rotateTarget(t: *Value, id: Text, was: Text, now: Text) !void {
-    if (eq(get(t.*, "kind"), "node") and eq(try read(t.*, "node_id", ""), id) and eq(try read(t.*, "identity", ""), was))
-        try t.object.put("identity", .{ .string = now });
+fn subScopeOf(row: Value) !Text {
+    if (row != .object) return "";
+    if (!eq(try read(row, "_source", ""), "subscribe")) return "";
+    const pid = try read(row, "_profile_id", "");
+    if (pid.len != 0) return pid;
+    return try read(row, "_source_scope", "");
 }
-fn rotateTree(a: Allocator, t: *Value, id: Text, was: Text, now: Text) !void {
-    for (t.object.getPtr("rules").?.array.items) |*rule| try rotateTarget(rule.object.getPtr("target").?, id, was, now);
-    try rotateTarget(t.object.getPtr("default_target").?, id, was, now);
+
+fn subPrimaryOf(row: Value) !Text {
+    if (row != .object) return "";
+    const p = try read(row, "_identity_primary", "");
+    if (p.len != 0) return p;
+    const ident = try read(row, "identity", "");
+    const sep = std.mem.indexOfScalar(u8, ident, '_') orelse return "";
+    if (sep != 8) return "";
+    for (ident[0..8]) |ch| if (!std.ascii.isHex(ch)) return "";
+    return ident[0..8];
+}
+
+pub fn subIdentityRotated(a: Allocator, old: Value, new: Value) !bool {
+    if (old != .object or new != .object) return false;
+    const old_scope = try subScopeOf(old);
+    const new_scope = try subScopeOf(new);
+    if (old_scope.len == 0 or !eq(old_scope, new_scope)) return false;
+    const old_name = try read(old, "name", "");
+    const new_name = try read(new, "name", "");
+    if (old_name.len == 0 or !eq(old_name, new_name)) return false;
+    const old_prim = try subPrimaryOf(old);
+    const new_prim = try subPrimaryOf(new);
+    if (old_prim.len == 0 or !eq(old_prim, new_prim)) return false;
+    const ep = app.effectiveEndpointValue(a, new);
+    if (ep.server.len == 0 or ep.port.len == 0) return false;
+    return true;
+}
+
+fn rotateTarget(t: *Value, id: Text, new_id: Text, was: Text, now: Text) !void {
+    if (eq(get(t.*, "kind"), "node") and eq(try read(t.*, "identity", ""), was)) {
+        const cur_id = try read(t.*, "node_id", "");
+        if (cur_id.len == 0 or eq(cur_id, id)) {
+            try t.object.put("identity", .{ .string = now });
+            if (new_id.len != 0) try t.object.put("node_id", .{ .string = new_id });
+        }
+    }
+}
+fn rotateTree(a: Allocator, t: *Value, id: Text, new_id: Text, was: Text, now: Text) !void {
+    for (t.object.getPtr("rules").?.array.items) |*rule| try rotateTarget(rule.object.getPtr("target").?, id, new_id, was, now);
+    try rotateTarget(t.object.getPtr("default_target").?, id, new_id, was, now);
     const previous = try std.fmt.allocPrint(a, "node:{s}@{s}", .{ id, was });
     for (t.object.getPtr("outbound_order").?.array.items) |*v| if (eq(v.string, previous)) {
-        v.* = .{ .string = try std.fmt.allocPrint(a, "node:{s}@{s}", .{ id, now }) };
+        v.* = .{ .string = try std.fmt.allocPrint(a, "node:{s}@{s}", .{ new_id, now }) };
     };
 }
 fn rotate(a: Allocator, doc: *Value, snap: *Value, old: Value, dir: refs.Directory, main: Text, ident: *Text) !void {
     const prior = try refs.Directory.init(a, old);
-    for ((try required(old, "nodes")).array.items) |row| {
+    const old_nodes = (try required(old, "nodes")).array.items;
+    const new_nodes = (try required(snap.*, "nodes")).array.items;
+    var old_prim_counts: std.StringHashMapUnmanaged(usize) = .empty;
+    var new_prim_counts: std.StringHashMapUnmanaged(usize) = .empty;
+    var new_by_prim: std.StringHashMapUnmanaged(Value) = .empty;
+    for (old_nodes) |r| {
+        const sc = try subScopeOf(r);
+        const pr = try subPrimaryOf(r);
+        if (sc.len == 0 or pr.len == 0) continue;
+        const k = try std.fmt.allocPrint(a, "{s}\x1f{s}", .{ sc, pr });
+        const gop = try old_prim_counts.getOrPut(a, k);
+        gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
+    }
+    for (new_nodes) |r| {
+        const sc = try subScopeOf(r);
+        const pr = try subPrimaryOf(r);
+        if (sc.len == 0 or pr.len == 0) continue;
+        const k = try std.fmt.allocPrint(a, "{s}\x1f{s}", .{ sc, pr });
+        const gop = try new_prim_counts.getOrPut(a, k);
+        gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
+        if (!gop.found_existing) try new_by_prim.put(a, k, r);
+    }
+    for (old_nodes) |row| {
         const id = get(row, "id");
         const before = try read(row, "identity", "");
         if (before.len == 0 or dir.identities.contains(before) or prior.identities.get(before).?.items.len != 1) continue;
-        const n = find(try required(snap.*, "nodes"), id) orelse continue;
+        const sc = try subScopeOf(row);
+        const pr = try subPrimaryOf(row);
+        const pkey = if (sc.len != 0 and pr.len != 0) try std.fmt.allocPrint(a, "{s}\x1f{s}", .{ sc, pr }) else "";
+        const unique_prim = pkey.len != 0 and (old_prim_counts.get(pkey) orelse 0) == 1 and (new_prim_counts.get(pkey) orelse 0) == 1;
+        var matched: ?Value = null;
+        if (find(try required(snap.*, "nodes"), id)) |same_id| {
+            if (try sniOnly(a, row, same_id) or (unique_prim and try subIdentityRotated(a, row, same_id))) {
+                matched = same_id;
+            }
+        }
+        if (matched == null and unique_prim) {
+            if (new_by_prim.get(pkey)) |cand| {
+                if (try subIdentityRotated(a, row, cand)) matched = cand;
+            }
+        }
+        const n = matched orelse continue;
+        const new_id = get(n, "id");
         const after = try read(n, "identity", "");
-        if (after.len == 0 or prior.identities.contains(after) or dir.identities.get(after).?.items.len != 1 or !try sniOnly(a, row, n)) continue;
+        if (after.len == 0 or prior.identities.contains(after) or dir.identities.get(after).?.items.len != 1) continue;
         if (eq(main, id)) ident.* = after;
-        for (doc.object.getPtr("devices").?.array.items) |*card| try rotateTree(a, card, id, before, after);
-        try rotateTree(a, doc.object.getPtr("remaining_xray").?, id, before, after);
+        for (doc.object.getPtr("devices").?.array.items) |*card| try rotateTree(a, card, id, new_id, before, after);
+        try rotateTree(a, doc.object.getPtr("remaining_xray").?, id, new_id, before, after);
         for (snap.object.getPtr("nodes").?.array.items) |*dep| {
             if (profile.number(try required(dep.*, "type")) != 10) continue;
             inline for (.{ "relay", "landing" }) |role| {
-                if (eq(try read(dep.*, "chain_" ++ role ++ "_id", ""), id) and eq(try read(dep.*, "chain_" ++ role ++ "_identity", ""), before))
+                if (eq(try read(dep.*, "chain_" ++ role ++ "_id", ""), id) and eq(try read(dep.*, "chain_" ++ role ++ "_identity", ""), before)) {
                     try dep.object.put("chain_" ++ role ++ "_identity", .{ .string = after });
+                    try dep.object.put("chain_" ++ role ++ "_id", .{ .string = new_id });
+                }
             }
         }
     }
@@ -367,4 +447,25 @@ pub fn run(s: Store, in: Value, op: Text, w: *std.Io.Writer) !void {
     const next = journal.Head{ .applied = nextLive, .saved = nextDraft, .previous = h.applied, .commitId = ticket };
     try s.write(pending, Job{ .prior = h, .next = next, .ticket = ticket });
     return reply(w, .{ .ok = true, .status = "staged", .ticket = ticket, .key = nextLive.key, .report = report });
+}
+
+test "subIdentityRotated allows same subscription profile+name+primary server change and rejects others" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const old_sub = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"id":"1072","type":0,"name":"JP 05","_source":"subscribe","_profile_id":"prof1","server":"old.example.com","port":"443","identity":"e9286868_cafce5bc","_identity_primary":"e9286868"}
+    , .{});
+    const new_sub = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"id":"1072","type":0,"name":"JP 05","_source":"subscribe","_profile_id":"prof1","server":"new.example.com","port":"8443","identity":"e9286868_0d4b4f7f","_identity_primary":"e9286868"}
+    , .{});
+    const diff_prof = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"id":"1072","type":0,"name":"JP 05","_source":"subscribe","_profile_id":"prof2","server":"new.example.com","port":"8443","identity":"e9286868_0d4b4f7f","_identity_primary":"e9286868"}
+    , .{});
+    const manual_row = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"id":"1072","type":0,"name":"JP 05","_source":"manual","server":"new.example.com","port":"8443","identity":"e9286868_0d4b4f7f","_identity_primary":"e9286868"}
+    , .{});
+    try std.testing.expect(try subIdentityRotated(a, old_sub, new_sub));
+    try std.testing.expect(!try subIdentityRotated(a, old_sub, diff_prof));
+    try std.testing.expect(!try subIdentityRotated(a, old_sub, manual_row));
 }
