@@ -88,10 +88,14 @@ fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, s: tcp.Scop
     var m = tcp.Table{ .a = a, .table = "mangle" };
     var f = tcp.Table{ .a = a, .table = "filter" };
     var protect = tcp.Table{ .a = a, .table = "filter" };
-    const nc = try fmt(a, "{s}_N", .{base});
-    const mc = try fmt(a, "{s}_M", .{base});
-    const fc = try fmt(a, "{s}_F", .{base});
-    const guard = try fmt(a, "{s}_I", .{base});
+    const ss_root: Text = if (six) "SHADOWSOCKS6" else "SHADOWSOCKS";
+    const nc = if (managed) ss_root else try fmt(a, "{s}_N", .{base});
+    const mc = if (managed) ss_root else try fmt(a, "{s}_M", .{base});
+    const fc = if (managed) ss_root else try fmt(a, "{s}_F", .{base});
+    const guard = if (managed) (if (six) @as(Text, "SHADOWSOCKS6_IN") else "SHADOWSOCKS_IN") else try fmt(a, "{s}_I", .{base});
+    const row_n = if (managed) try fmt(a, "{s}_N", .{ss_root}) else nc;
+    const row_m = if (managed) try fmt(a, "{s}_M", .{ss_root}) else mc;
+    const row_f = if (managed) try fmt(a, "{s}_F", .{ss_root}) else fc;
     try n.chain(nc);
     try m.chain(mc);
     try f.chain(fc);
@@ -102,7 +106,7 @@ fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, s: tcp.Scop
     const rows = try a.alloc(Row, plan.entries.len);
     for (plan.entries, rows, 0..) |e, *r, i| {
         if (six and !eq(e.source.kind, "default") and !eq(e.source.kind, "mac")) return error.InvalidGate;
-        r.* = .{ .deviceId = e.deviceId, .inboundTag = e.inboundTag, .port = s.physical(e.port), .nat = try fmt(a, "{s}{d}", .{ nc, i }), .mangle = try fmt(a, "{s}{d}", .{ mc, i }), .filter = try fmt(a, "{s}{d}", .{ fc, i }) };
+        r.* = .{ .deviceId = e.deviceId, .inboundTag = e.inboundTag, .port = s.physical(e.port), .nat = try fmt(a, "{s}{d}", .{ row_n, i }), .mangle = try fmt(a, "{s}{d}", .{ row_m, i }), .filter = try fmt(a, "{s}{d}", .{ row_f, i }) };
         try n.chain(r.nat);
         try m.chain(r.mangle);
         try f.chain(r.filter);
@@ -125,8 +129,11 @@ fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, s: tcp.Scop
         if (plan.requiresUdpRoute) try protect.rule(guard, try fmt(a, "{s} -p udp -m mark --mark 0x07 -j ACCEPT", .{origin}), false);
         if (!six) {
             // Resolver listens on the bridge address, never a WAN address.
+            const dns_chain = "SHADOWSOCKS_DNS";
+            try n.chain(dns_chain);
             for ([_]Text{ "tcp", "udp" }) |proto| {
-                try n.rule("PREROUTING", try fmt(a, "{s} -p {s} --dport 53 -j REDIRECT --to-ports 1053", .{ origin, proto }), true);
+                try n.rule(dns_chain, try fmt(a, "-p {s} -j REDIRECT --to-ports 1053", .{proto}), false);
+                try n.rule("PREROUTING", try fmt(a, "{s} -p {s} --dport 53 -j {s}", .{ origin, proto, dns_chain }), true);
                 try protect.rule("INPUT", try fmt(a, "{s} -p {s} --dport 1053 -m conntrack --ctstate DNAT -j ACCEPT", .{ origin, proto }), true);
             }
         }
