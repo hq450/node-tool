@@ -74,14 +74,37 @@ pub fn managedLayout(a: Allocator, plan: kernel.Family, six: bool) ![]const Text
     return names.keys();
 }
 
+fn managedSetName(a: Allocator, logical: Text, six: bool, slot: u8) !Text {
+    const label: Text = if (eq(logical, "ignlist") or eq(logical, "ignlist6"))
+        "ignlist"
+    else if (eq(logical, "white_list"))
+        "white_list"
+    else if (eq(logical, "black_list"))
+        "black_list"
+    else if (eq(logical, "chnroute"))
+        "chnroute"
+    else if (eq(logical, "gfwlist"))
+        "gfwlist"
+    else if (eq(logical, "router"))
+        "router"
+    else if (eq(logical, "shunt_od_static") or eq(logical, "shunt_od_static6"))
+        "od_static"
+    else if (eq(logical, "shunt_od_dyn") or eq(logical, "shunt_od_dyn6"))
+        "od_dyn"
+    else
+        return error.InvalidGate;
+    return fmt(a, "fss_{s}{s}_{c}", .{ label, if (six) @as(Text, "6") else "", slot });
+}
+
 fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, s: tcp.Scope, six: bool, sources: []const Text, target: Text, ports: []const u16) !Family {
     const family: Text = if (six) "6" else "4";
     const managed = sources.len == 0;
     const base = try fmt(a, "{s}{s}_{s}", .{ if (managed) @as(Text, "FSH") else "F15", family, s.id });
     var policy = udp.Policy{ .prefix = base, .six = six };
     if (managed) {
-        for (try managedLayout(a, plan, six), 0..) |logical, index| {
-            try policy.sets.put(a, logical, try fmt(a, "{s}_s{d}", .{ base, index }));
+        const slot = s.id[s.id.len - 1];
+        for (try managedLayout(a, plan, six)) |logical| {
+            try policy.sets.put(a, logical, try managedSetName(a, logical, six, slot));
         }
     }
     var n = tcp.Table{ .a = a, .table = "nat" };
