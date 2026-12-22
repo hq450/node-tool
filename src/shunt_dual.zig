@@ -44,13 +44,27 @@ const Family = struct {
     sets: Value,
 };
 
+// Trusted client-side LAN bridge and VPN/mesh server interfaces allowed to enter
+// transparent proxy and DNS hijack. WAN interfaces (ppp0, eth*, wgc*, tun1*, etc.)
+// never match this list and return untouched.
+const trusted_ifaces = [_]Text{
+    "br+",
+    "tailscale+",
+    "wgs+",
+    "tun2+",
+    "zt+",
+    "easytier+",
+    "et+",
+    "pptp+",
+};
+
 fn tcpBranch(a: Allocator, policy: *udp.Policy, table: *tcp.Table, row: Row, e: kernel.Entry) !void {
-    if (e.tcp == .bypass) return table.rule(row.nat, "-j ACCEPT", false);
+    if (e.tcp == .bypass) return table.rule(row.nat, try fmt(a, "-j {s}", .{policy.direct}), false);
     if (!e.terminal or row.port == 0) return error.InvalidGate;
     const ports = try tcp.selected(a, e.gate);
-    if (ports.len != 0) try table.rule(row.nat, try fmt(a, "-p tcp -m multiport ! --dports {s} -j ACCEPT", .{ports}), false);
+    if (ports.len != 0) try table.rule(row.nat, try fmt(a, "-p tcp -m multiport ! --dports {s} -j {s}", .{ ports, policy.direct }), false);
     const redirect = try fmt(a, "REDIRECT --to-ports {d}", .{row.port});
-    try policy.apply(table, row.nat, e, redirect, "ACCEPT");
+    try policy.apply(table, row.nat, e, redirect, policy.direct);
 }
 
 // In the bridge host the physical suffix is the insertion index. Share the
@@ -99,8 +113,10 @@ fn managedSetName(a: Allocator, logical: Text, six: bool, slot: u8) !Text {
 fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, s: tcp.Scope, six: bool, sources: []const Text, target: Text, ports: []const u16) !Family {
     const family: Text = if (six) "6" else "4";
     const managed = sources.len == 0;
-    const base = try fmt(a, "{s}{s}_{s}", .{ if (managed) @as(Text, "FSH") else "F15", family, s.id });
-    var policy = udp.Policy{ .prefix = base, .six = six };
+    const ss_root: Text = if (six) "SHADOWSOCKS6" else "SHADOWSOCKS";
+    const base = if (managed) ss_root else try fmt(a, "F15{s}_{s}", .{ family, s.id });
+    const direct: Text = if (managed) "RETURN" else "ACCEPT";
+    var policy = udp.Policy{ .prefix = base, .six = six, .direct = direct };
     if (managed) {
         const slot = s.id[s.id.len - 1];
         for (try managedLayout(a, plan, six)) |logical| {
@@ -111,7 +127,6 @@ fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, s: tcp.Scop
     var m = tcp.Table{ .a = a, .table = "mangle" };
     var f = tcp.Table{ .a = a, .table = "filter" };
     var protect = tcp.Table{ .a = a, .table = "filter" };
-    const ss_root: Text = if (six) "SHADOWSOCKS6" else "SHADOWSOCKS";
     const nc = if (managed) ss_root else try fmt(a, "{s}_N", .{base});
     const mc = if (managed) ss_root else try fmt(a, "{s}_M", .{base});
     const fc = if (managed) ss_root else try fmt(a, "{s}_F", .{base});
@@ -123,9 +138,24 @@ fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, s: tcp.Scop
     try m.chain(mc);
     try f.chain(fc);
     try protect.chain(guard);
-    try policy.verdict(&n, nc, plan.bypassSet, "ACCEPT");
-    try policy.verdict(&m, mc, plan.bypassSet, "ACCEPT");
+    try policy.verdict(&n, nc, plan.bypassSet, direct);
+    try policy.verdict(&m, mc, plan.bypassSet, direct);
     try policy.verdict(&f, fc, plan.bypassSet, "RETURN");
+    const acl = if (managed) try fmt(a, "{s}_ACL", .{ss_root}) else "";
+    if (managed) {
+        try n.chain(acl);
+        try m.chain(acl);
+        try f.chain(acl);
+        for (trusted_ifaces) |dev| {
+            const gate_rule = try fmt(a, "-i {s} -g {s}", .{ dev, acl });
+            try n.rule(nc, gate_rule, false);
+            try m.rule(mc, gate_rule, false);
+            try f.rule(fc, gate_rule, false);
+        }
+    }
+    const n_dispatch = if (managed) acl else nc;
+    const m_dispatch = if (managed) acl else mc;
+    const f_dispatch = if (managed) acl else fc;
     const rows = try a.alloc(Row, plan.entries.len);
     for (plan.entries, rows, 0..) |e, *r, i| {
         if (six and !eq(e.source.kind, "default") and !eq(e.source.kind, "mac")) return error.InvalidGate;
@@ -136,28 +166,52 @@ fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, s: tcp.Scop
         try tcpBranch(a, &policy, &n, r.*, e);
         try policy.branch(&m, &f, .{ .deviceId = r.deviceId, .inboundTag = r.inboundTag, .port = e.port, .tproxyPort = r.port, .mangle = r.mangle, .filter = r.filter }, e);
         const src = try tcp.source(a, e);
-        try n.rule(nc, try fmt(a, "{s}-j {s}", .{ src, r.nat }), false);
-        try m.rule(mc, try fmt(a, "{s}-j {s}", .{ src, r.mangle }), false);
-        try f.rule(fc, try fmt(a, "{s}-g {s}", .{ src, r.filter }), false);
+        const hop: Text = if (managed) "-g" else "-j";
+        try n.rule(n_dispatch, try fmt(a, "{s}{s} {s}", .{ src, hop, r.nat }), false);
+        try m.rule(m_dispatch, try fmt(a, "{s}{s} {s}", .{ src, hop, r.mangle }), false);
+        try f.rule(f_dispatch, try fmt(a, "{s}-g {s}", .{ src, r.filter }), false);
     }
     if (managed) {
-        // An explicit ingress bridge is mandatory. Never intercept router
-        // OUTPUT, DHCP, NTP, or management connections to the router itself.
-        const origin = try fmt(a, "-i {s}", .{s.interface});
-        try n.rule("PREROUTING", try fmt(a, "{s} -p tcp ! --dport 53 -j {s}", .{ origin, nc }), true);
-        try m.rule("PREROUTING", try fmt(a, "{s} -p udp -m multiport ! --dports 53,67,68,123,546,547 -j {s}", .{ origin, mc }), true);
-        if (plan.needsQuicFilter) try f.rule("FORWARD", try fmt(a, "{s} -p udp --dport 443 -j {s}", .{ origin, fc }), true);
-        if (plan.requiresUdpRoute) try f.rule("INPUT", try fmt(a, "{s} -p udp -m mark --mark 0x07 -j ACCEPT", .{origin}), true);
-        try protect.rule(guard, try fmt(a, "{s} -p tcp -m conntrack --ctstate DNAT -j ACCEPT", .{origin}), false);
-        if (plan.requiresUdpRoute) try protect.rule(guard, try fmt(a, "{s} -p udp -m mark --mark 0x07 -j ACCEPT", .{origin}), false);
+        // Single clean hook per table; only trusted_ifaces advance into SHADOWSOCKS_ACL.
+        // Using -g + RETURN preserves downstream PREROUTING/mangle rules (VSERVER,
+        // Tailscale DNAT, CONNMARK) and matches third-party FORWARD UDP/443 checks.
+        try n.rule("PREROUTING", try fmt(a, "-p tcp ! --dport 53 -j {s}", .{nc}), true);
+        try m.rule("PREROUTING", try fmt(a, "-p udp -m multiport ! --dports 53,67,68,123,546,547 -j {s}", .{mc}), true);
+        if (plan.needsQuicFilter) try f.rule("FORWARD", try fmt(a, "-p udp --dport 443 -j {s}", .{fc}), true);
+        if (plan.requiresUdpRoute) {
+            const udp_in = try fmt(a, "{s}_UDP", .{ss_root});
+            try f.chain(udp_in);
+            for (trusted_ifaces) |dev| {
+                try f.rule(udp_in, try fmt(a, "-i {s} -j ACCEPT", .{dev}), false);
+            }
+            try f.rule("INPUT", try fmt(a, "-p udp -m mark --mark 0x07 -j {s}", .{udp_in}), true);
+        }
+        for (trusted_ifaces) |dev| {
+            try protect.rule(guard, try fmt(a, "-i {s} -p tcp -m conntrack --ctstate DNAT -j ACCEPT", .{dev}), false);
+            if (plan.requiresUdpRoute) try protect.rule(guard, try fmt(a, "-i {s} -p udp -m mark --mark 0x07 -j ACCEPT", .{dev}), false);
+        }
         if (!six) {
-            // Resolver listens on the bridge address, never a WAN address.
+            // Resolver listens on 0.0.0.0:1053 (guarded below by SHADOWSOCKS_DNS_IN).
             const dns_chain = "SHADOWSOCKS_DNS";
+            const dns_redir = "SHADOWSOCKS_DNS_R";
+            const dns_in = "SHADOWSOCKS_DNS_IN";
             try n.chain(dns_chain);
+            try n.chain(dns_redir);
+            try n.rule(dns_redir, "-p udp -j REDIRECT --to-ports 1053", false);
+            try n.rule(dns_redir, "-p tcp -j REDIRECT --to-ports 1053", false);
+            try n.rule(dns_chain, "-d 100.100.100.100/32 -j RETURN", false);
+            for (trusted_ifaces) |dev| {
+                try n.rule(dns_chain, try fmt(a, "-i {s} -g {s}", .{ dev, dns_redir }), false);
+            }
+            try protect.chain(dns_in);
+            try protect.rule(dns_in, "-i lo -j ACCEPT", false);
+            for (trusted_ifaces) |dev| {
+                try protect.rule(dns_in, try fmt(a, "-i {s} -j ACCEPT", .{dev}), false);
+            }
+            try protect.rule(dns_in, "-j DROP", false);
             for ([_]Text{ "tcp", "udp" }) |proto| {
-                try n.rule(dns_chain, try fmt(a, "-p {s} -j REDIRECT --to-ports 1053", .{proto}), false);
-                try n.rule("PREROUTING", try fmt(a, "{s} -p {s} --dport 53 -j {s}", .{ origin, proto, dns_chain }), true);
-                try protect.rule("INPUT", try fmt(a, "{s} -p {s} --dport 1053 -m conntrack --ctstate DNAT -j ACCEPT", .{ origin, proto }), true);
+                try n.rule("PREROUTING", try fmt(a, "-p {s} --dport 53 -j {s}", .{ proto, dns_chain }), true);
+                try protect.rule("INPUT", try fmt(a, "-p {s} --dport 1053 -j {s}", .{ proto, dns_in }), true);
             }
         }
     }

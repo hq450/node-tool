@@ -28,6 +28,7 @@ pub const Row = struct {
 pub const Policy = struct {
     prefix: Text,
     six: bool = false,
+    direct: Text = "ACCEPT",
     sets: std.StringArrayHashMapUnmanaged(Text) = .empty,
 
     pub fn verdict(self: *Policy, t: *Table, chain: Text, set: Text, action: Text) !void {
@@ -57,16 +58,15 @@ pub const Policy = struct {
             try self.apply(f, row.filter, e, if (self.six) "REJECT --reject-with icmp6-port-unreachable" else "REJECT --reject-with icmp-port-unreachable", "RETURN");
         } else try f.rule(row.filter, "-j RETURN", false);
 
-        // ACCEPT terminates mangle only. It never bypasses NAT or filter.
-        if (e.udp443 == .return_then_filter) try m.rule(row.mangle, "-p udp --dport 443 -j ACCEPT", false);
-        if (e.udp == .bypass) return m.rule(row.mangle, "-j ACCEPT", false);
+        if (e.udp443 == .return_then_filter) try m.rule(row.mangle, try fmt(m.a, "-p udp --dport 443 -j {s}", .{self.direct}), false);
+        if (e.udp == .bypass) return m.rule(row.mangle, try fmt(m.a, "-j {s}", .{self.direct}), false);
         if (row.tproxyPort == 0) return error.InvalidGate;
         if (e.udp == .tproxy_selected) {
             const ports = try tcp.selected(m.a, e.gate);
-            if (ports.len > 0) try m.rule(row.mangle, try fmt(m.a, "-p udp -m multiport ! --dports {s} -j ACCEPT", .{ports}), false);
+            if (ports.len > 0) try m.rule(row.mangle, try fmt(m.a, "-p udp -m multiport ! --dports {s} -j {s}", .{ ports, self.direct }), false);
         }
         const proxy = try fmt(m.a, "TPROXY --on-port {d} --tproxy-mark 0x07", .{row.tproxyPort});
-        try self.apply(m, row.mangle, e, proxy, "ACCEPT");
+        try self.apply(m, row.mangle, e, proxy, self.direct);
     }
 };
 
