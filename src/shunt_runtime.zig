@@ -205,7 +205,7 @@ fn compile(a: Allocator, input: Value, output: Text, bins: Text, dat: ?Text, wri
                 if ((try ctx.read(row.*, k, "")).len == 0) return error.InvalidChain;
             }
             const relay = nodes.get(o.relayId) orelse return error.InvalidChain;
-            if ((try ctx.read(relay.*, "server", "")).len == 0 or (try ctx.read(record.*, "server", "")).len == 0) return error.InvalidChain;
+            if (main.effectiveEndpointValue(a, relay.*).server.len == 0 or main.effectiveEndpointValue(a, record.*).server.len == 0) return error.InvalidChain;
         }
         const leaf = try leaves.getOrPut(a, id);
         if (!leaf.found_existing) leaf.value_ptr.* = (try main.shuntLeaf(a, record.*, null)).outbound.?;

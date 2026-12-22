@@ -14,7 +14,7 @@ const shunt_ondemand = @import("shunt_ondemand.zig");
 const shunt_preview = @import("shunt_preview.zig");
 const ip_address = @import("ip_address.zig");
 
-const app_version = "0.1.57";
+const app_version = "0.1.58";
 const webtest_cache_gen_rev = "20261216_no_global_tfo";
 const shunt_cache_gen_rev = "20261221_tuic_eager";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
@@ -8949,7 +8949,7 @@ fn protocolInfo(type_id: []const u8, xray_prot: []const u8) struct { short: []co
     return .{ .short = "unknown", .label = "Unknown" };
 }
 
-const NodeEndpoint = struct { server: []const u8, port: []const u8 };
+pub const NodeEndpoint = struct { server: []const u8, port: []const u8 };
 
 // Borrow from the node parse arena until NodeRecord copies the result.
 fn tuicEndpoint(arena: std.mem.Allocator, field: std.json.Value) ?NodeEndpoint {
@@ -9276,6 +9276,57 @@ fn effectiveEndpoint(arena: std.mem.Allocator, value: NodeJson) NodeEndpoint {
         }
     }
     return .{ .server = value.server orelse "", .port = value.port orelse "" };
+}
+
+pub fn effectiveEndpointValue(arena: std.mem.Allocator, row: std.json.Value) NodeEndpoint {
+    if (row != .object) return .{ .server = "", .port = "" };
+    const obj = row.object;
+    const fallback_server = jsonScalarToText(arena, obj.get("server"));
+    const fallback_port = jsonScalarToText(arena, obj.get("port"));
+    const kind: ?i64 = if (obj.get("type")) |t| switch (t) {
+        .integer => t.integer,
+        .string => std.fmt.parseInt(i64, std.mem.trim(u8, t.string, " \t\r\n"), 10) catch null,
+        else => shunt_profile.number(t),
+    } else null;
+    if (kind) |k| {
+        if (k == 3 and jsonFlagEnabled(obj.get("v2ray_use_json"))) {
+            if (obj.get("v2ray_json")) |field| {
+                if (xrayJsonEndpoint(arena, field)) |ep| {
+                    if (ep.server.len > 0 or ep.port.len > 0) return ep;
+                }
+            }
+        }
+        if (k == 4 and jsonFlagEnabled(obj.get("xray_use_json"))) {
+            if (obj.get("xray_json")) |field| {
+                if (xrayJsonEndpoint(arena, field)) |ep| {
+                    if (ep.server.len > 0 or ep.port.len > 0) return ep;
+                }
+            }
+        }
+        if (k == 6) {
+            const s = jsonScalarToText(arena, obj.get("naive_server"));
+            const p = jsonScalarToText(arena, obj.get("naive_port"));
+            return .{ .server = if (s.len > 0) s else fallback_server, .port = if (p.len > 0) p else fallback_port };
+        }
+        if (k == 7) {
+            if (obj.get("tuic_json")) |field| {
+                if (tuicEndpoint(arena, field)) |ep| {
+                    if (ep.server.len > 0 or ep.port.len > 0) return ep;
+                }
+            }
+        }
+        if (k == 8) {
+            const s = jsonScalarToText(arena, obj.get("hy2_server"));
+            const p = jsonScalarToText(arena, obj.get("hy2_port"));
+            return .{ .server = if (s.len > 0) s else fallback_server, .port = if (p.len > 0) p else fallback_port };
+        }
+        if (k == 9) {
+            const s = jsonScalarToText(arena, obj.get("anytls_server"));
+            const p = jsonScalarToText(arena, obj.get("anytls_port"));
+            return .{ .server = if (s.len > 0) s else fallback_server, .port = if (p.len > 0) p else fallback_port };
+        }
+    }
+    return .{ .server = fallback_server, .port = fallback_port };
 }
 
 fn deriveSourceTag(group: []const u8, source: []const u8) []const u8 {
@@ -14772,4 +14823,38 @@ test "strict IPv4/IPv6/CIDR whitelist-blacklist validation matches shell and UI 
     try std.testing.expectEqualStrings("2001:db8::9/64", out.items[0]);
     try std.testing.expectEqualStrings("::ffff:192.0.2.1", out.items[1]);
     try std.testing.expectEqualStrings("2001:db8::10", out.items[2]);
+}
+
+test "effectiveEndpointValue resolves protocol-specific server and port fields for chains and sniOnly" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const hy2 = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"id":"3","type":8,"hy2_server":"hy2.example.org","hy2_port":"443","hy2_pass":"secret"}
+    , .{});
+    const hy2_ep = effectiveEndpointValue(a, hy2);
+    try std.testing.expectEqualStrings("hy2.example.org", hy2_ep.server);
+    try std.testing.expectEqualStrings("443", hy2_ep.port);
+
+    const anytls = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"id":"9","type":"9","anytls_server":"any.example.org","anytls_port":"8443"}
+    , .{});
+    const any_ep = effectiveEndpointValue(a, anytls);
+    try std.testing.expectEqualStrings("any.example.org", any_ep.server);
+    try std.testing.expectEqualStrings("8443", any_ep.port);
+
+    const tuic = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"id":"7","type":7,"tuic_json":"{\"relay\":{\"server\":\"tuic.example.org:443\",\"ip\":\"198.51.100.7\"}}"}
+    , .{});
+    const tuic_ep = effectiveEndpointValue(a, tuic);
+    try std.testing.expectEqualStrings("198.51.100.7", tuic_ep.server);
+    try std.testing.expectEqualStrings("443", tuic_ep.port);
+
+    const compact_hy2 = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"id":"8","type":8,"server":"compact.example.org","port":"443"}
+    , .{});
+    const compact_ep = effectiveEndpointValue(a, compact_hy2);
+    try std.testing.expectEqualStrings("compact.example.org", compact_ep.server);
+    try std.testing.expectEqualStrings("443", compact_ep.port);
 }

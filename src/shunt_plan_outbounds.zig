@@ -1,6 +1,7 @@
 //! Physical outbound ownership and protocol helpers. No process inspection
 //! or launching: capability and identity evidence comes from the same snapshot.
 const std = @import("std");
+const app = @import("main.zig");
 const chain_source = @import("chain_source.zig");
 const ctx = @import("shunt_plan_context.zig");
 const refs = @import("shunt_resolver.zig");
@@ -147,8 +148,8 @@ const Dependencies = struct {
             try self.log.fail(.{ .code = "chain_same_source", .nodeId = id, .message = "链式端点来自同一订阅或机场。" });
             return;
         }
-        const rhost = try chain_source.normalizeHostAlloc(self.a, try ctx.read(r, "server", ""));
-        const lhost = try chain_source.normalizeHostAlloc(self.a, try ctx.read(l, "server", ""));
+        const rhost = try chain_source.normalizeHostAlloc(self.a, app.effectiveEndpointValue(self.a, r).server);
+        const lhost = try chain_source.normalizeHostAlloc(self.a, app.effectiveEndpointValue(self.a, l).server);
         if (rhost.len > 0 and eq(rhost, lhost)) {
             try self.log.fail(.{ .code = "chain_same_server", .nodeId = id, .message = "中继与落地使用同一服务器地址。" });
             return;

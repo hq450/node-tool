@@ -56,10 +56,10 @@ pub const Actions = struct {
     staticSets: bool = false,
     dns: bool = false,
 
-    fn tier(self: Actions) u8 {
-        if (self.main or self.listeners or self.setLayout or self.replaced or self.sidecars or self.chains) return 4;
+    fn tier(self: Actions, cold_tier: bool) u8 {
+        if (cold_tier or self.listeners or self.setLayout or self.replaced) return 4;
         if (self.dns) return 3;
-        if (self.firewall or self.staticSets or self.endpoints) return 2;
+        if (self.firewall or self.staticSets or self.endpoints or self.main or self.sidecars or self.chains) return 2;
         return if (self.routing) 1 else 0;
     }
 };
@@ -303,6 +303,59 @@ fn sameLayout(a: Allocator, before: kernel.Family, after: kernel.Family, six: bo
     return true;
 }
 
+fn xrayNativeMain(p: *const compiled.Plan) bool {
+    for (p.outbounds) |o| {
+        if (eq(o.nodeId, p.mainId)) {
+            return ctx.includes(&.{ "ss", "v2ray", "xray", "trojan", "hysteria2", "chain" }, o.protocol);
+        }
+    }
+    return false;
+}
+
+fn sidecarNeedsCold(left: *const compiled.Plan, right: *const compiled.Plan, l_helpers: Index, r_helpers: Index) bool {
+    var l_any_count: usize = 0;
+    var r_any_count: usize = 0;
+    var any_overlap: usize = 0;
+    var any_same_all = true;
+    for (left.sidecars) |s| {
+        if (!eq(s.protocol, "anytls")) continue;
+        l_any_count += 1;
+        if (r_helpers.get(s.nodeId)) |rk| {
+            any_overlap += 1;
+            const lk = l_helpers.get(s.nodeId) orelse "";
+            if (!eq(lk, rk)) any_same_all = false;
+        }
+    }
+    for (right.sidecars) |s| {
+        if (eq(s.protocol, "anytls")) r_any_count += 1;
+    }
+    const any_reused = l_any_count > 0 and l_any_count == r_any_count and any_overlap == l_any_count and any_same_all;
+    // Shared anytls-zig process cannot keep an existing node's loopback port
+    // stable while adding/removing another node in the same process group.
+    if (any_overlap > 0 and !any_reused) return true;
+
+    var new_ssr: usize = 0;
+    var new_tuic: usize = 0;
+    for (right.sidecars) |s| {
+        const lk = l_helpers.get(s.nodeId);
+        const rk = r_helpers.get(s.nodeId) orelse "";
+        const reused = lk != null and eq(lk.?, rk);
+        if (reused) continue;
+        if (eq(s.protocol, "ssr")) new_ssr += 1 else if (eq(s.protocol, "tuic")) new_tuic += 1;
+    }
+    const new_any_proc: usize = if (r_any_count > 0 and !any_reused) 1 else 0;
+    const peak_ssr = left.resources.ssr + new_ssr;
+    const peak_tuic = left.resources.tuic + new_tuic;
+    const peak_procs = left.resources.sidecarProcesses + new_ssr + new_tuic + new_any_proc;
+    const lim = right.resources.limits;
+    const abi_ssr: usize = if (@sizeOf(usize) == 4) 2 else 3;
+    const abi_tuic: usize = if (@sizeOf(usize) == 4) 1 else 2;
+    if (peak_ssr > abi_ssr or peak_tuic > abi_tuic) return true;
+    if (peak_ssr > lim.maxSsr or peak_tuic > lim.maxTuic) return true;
+    if (lim.maxSidecarProcesses) |m| if (peak_procs > m) return true;
+    return false;
+}
+
 pub fn compare(a: Allocator, running: *const compiled.Compiled, candidate: *const compiled.Compiled, prev: auth.Stamp, next: auth.Stamp) !Change {
     const l = try Projection.init(a, running, prev);
     const r = try Projection.init(a, candidate, next);
@@ -343,7 +396,10 @@ pub fn compare(a: Allocator, running: *const compiled.Compiled, candidate: *cons
         changed += deleted.ruleIds.len;
         try devices.append(a, deleted);
     }
-    const tier = actions.tier();
+    const mode_changed = left.mainMode != right.mainMode;
+    const non_xray_main = !mode_changed and left.mainMode != 7 and actions.main and (!xrayNativeMain(left) or !xrayNativeMain(right));
+    const sidecar_cold = actions.sidecars and sidecarNeedsCold(left, right, l.helpers, r.helpers);
+    const tier = actions.tier(mode_changed or non_xray_main or sidecar_cold);
     if (tier != 0 and devices.items.len == 0) try devices.append(a, .{
         .id = "__system__",
         .name = "系统服务",

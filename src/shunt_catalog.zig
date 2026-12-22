@@ -1,6 +1,7 @@
 //! B29. Rebase both stored snapshots independently against an immutable
 //! catalog. The runtime receives ONLY the projected applied snapshot.
 const std = @import("std");
+const app = @import("main.zig");
 const ctx = @import("shunt_plan_context.zig");
 const profile = @import("shunt_profile.zig");
 const refs = @import("shunt_resolver.zig");
@@ -111,8 +112,9 @@ const Projection = struct { input: Value, changed: bool };
 pub fn sniOnly(a: Allocator, old: Value, new: Value) !bool {
     if (old != .object or new != .object) return false;
     const src = try read(old, "_source", "");
+    const ep = app.effectiveEndpointValue(a, old);
     if (!eq(src, "subscribe") or (try read(old, "_profile_id", "")).len == 0 or
-        (try read(old, "server", "")).len == 0 or !old.object.contains("port")) return false;
+        ep.server.len == 0 or ep.port.len == 0) return false;
     var before = try migration.nodeConfiguration(a, old);
     var after = try migration.nodeConfiguration(a, new);
     var changed = false;

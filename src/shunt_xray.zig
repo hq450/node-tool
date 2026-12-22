@@ -240,8 +240,9 @@ pub fn verifyCompiled(a: Allocator, snapshot: Value, compiled: *const planner.Co
         try writer.writeByte('\n');
         return null;
     }
-    if (p.mainMode != 7 and !(cold and p.outbounds.len == 1 and
-        eq(p.outbounds[0].nodeId, p.mainId))) return error.Inactive;
+    const non_shunt_ok = cold and p.outbounds.len >= 1 and eq(p.outbounds[0].nodeId, p.mainId) and
+        (p.outbounds.len == 1 or (p.outbounds.len == 2 and eq(p.outbounds[0].protocol, "chain") and eq(p.outbounds[1].nodeId, p.outbounds[0].relayId)));
+    if (p.mainMode != 7 and !non_shunt_ok) return error.Inactive;
     // Release the canonical JSON scratch before rendering the three outputs.
     const plan_digest = blk: {
         var temp = std.heap.ArenaAllocator.init(std.heap.c_allocator);
