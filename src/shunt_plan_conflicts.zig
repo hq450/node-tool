@@ -14,12 +14,14 @@ const max_blockers = 65536;
 
 pub const Blocker = struct {
     deviceId: Text,
+    memberId: Text = "",
     ipv4: Coverage,
     ipv6: Coverage,
 };
 
 pub const Conflict = struct {
     deviceId: Text,
+    memberId: Text = "",
     kind: Text,
     ipv4: Coverage,
     ipv6: Coverage,
@@ -48,30 +50,34 @@ const Address = struct {
 
 const Scope = struct {
     id: Text,
+    memberId: Text,
     name: Text,
     address: ?Address,
     mac: Text,
     v4: bool,
     v6: bool,
 
-    fn read(arena: Allocator, card: Value, v4mac: bool, v6mac: bool) !Scope {
-        const mm = card.object.get("match_mode").?.string;
-        const ip = fields.trimField(if (card.object.get("ip")) |v| v.string else "");
-        const name = if (card.object.get("name")) |v| v.string else "";
+    fn readMember(arena: Allocator, card: Value, member: Value, v4mac: bool, v6mac: bool) !Scope {
+        const mm = member.object.get("match_mode").?.string;
+        const ip = fields.trimField(if (member.object.get("ip")) |v| v.string else "");
+        const label = if (member.object.get("label")) |v| v.string else "";
+        const card_name = if (card.object.get("name")) |v| v.string else "";
+        const name = if (label.len != 0) label else if (card_name.len != 0) card_name else if (ip.len != 0) ip else "";
         const address = if (std.mem.eql(u8, mm, "mac")) null else try Address.parse(ip, std.mem.eql(u8, mm, "ip"));
         var mac: Text = "";
         if (!std.mem.eql(u8, mm, "ip")) {
-            const actual = card.object.get("mac") orelse return error.InvalidProfile;
+            const actual = member.object.get("mac") orelse return error.InvalidProfile;
             if (actual != .string or !fields.validMac(actual.string)) return error.InvalidProfile;
             mac = try std.ascii.allocUpperString(arena, fields.trimField(actual.string));
         }
         return .{
             .id = card.object.get("id").?.string,
-            .name = if (name.len != 0) name else if (ip.len != 0) ip else mac,
+            .memberId = if (member.object.get("id")) |v| v.string else "",
+            .name = if (name.len != 0) name else mac,
             .address = address,
             .mac = mac,
             .v4 = mac.len == 0 or v4mac,
-            .v6 = v6mac and mac.len != 0 and std.mem.eql(u8, card.object.get("ipv6_mode").?.string, "mac"),
+            .v6 = v6mac and mac.len != 0 and std.mem.eql(u8, member.object.get("ipv6_mode").?.string, "mac"),
         };
     }
 
@@ -132,6 +138,7 @@ const Scores = struct {
             "partial_overlap";
         return .{
             .deviceId = current.id,
+            .memberId = current.memberId,
             .kind = kind,
             .ipv4 = v4,
             .ipv6 = v6,
@@ -200,37 +207,45 @@ const Index = struct {
     ip_name: Map = .empty,
     mac_name: Map = .empty,
 
-    // Probe each independent index before inserting this device. A common
-    // display name suggests a neighbor check, never a confirmed MAC binding.
-    fn visit(self: *Index, cur: Scope, pos: usize, scores: *Scores) !void {
-        const a = scores.arena;
+    fn probe(self: *Index, cur: Scope, scores: *Scores) !void {
         if (cur.v6) {
-            const list = try bucket(&self.mac6, a, cur.mac);
-            try scores.add(list.*, .none, .full);
-            try list.append(a, pos);
+            if (self.mac6.get(cur.mac)) |list| try scores.add(list, .none, .full);
         }
         if (!cur.v4) return;
         if (cur.address) |addr| {
             const joint = cur.mac.len != 0;
             try self.root.collect(addr, joint, scores, 0);
-            try self.root.insert(a, addr, joint, pos, 0);
             if (joint) {
                 if (self.mac4.get(cur.mac)) |list| try scores.add(list, .full, .none);
                 const key = Key{ .ip = addr.ip, .mac = cur.mac[0..17].* };
-                const list = try bucket(&self.pair, a, key);
-                try scores.add(list.*, .full, .none);
-                try list.append(a, pos);
-                try (try bucket(&self.joint_mac, a, cur.mac)).append(a, pos);
+                if (self.pair.get(key)) |list| try scores.add(list, .full, .none);
             } else {
                 if (self.mac_name.get(cur.name)) |list| try scores.add(list, .neighbor, .none);
-                try (try bucket(&self.ip_name, a, cur.name)).append(a, pos);
             }
         } else {
             if (self.ip_name.get(cur.name)) |list| try scores.add(list, .neighbor, .none);
             if (self.joint_mac.get(cur.mac)) |list| try scores.add(list, .partial, .none);
-            const list = try bucket(&self.mac4, a, cur.mac);
-            try scores.add(list.*, .full, .none);
-            try list.append(a, pos);
+            if (self.mac4.get(cur.mac)) |list| try scores.add(list, .full, .none);
+        }
+    }
+
+    fn insert(self: *Index, cur: Scope, pos: usize, a: Allocator) !void {
+        if (cur.v6) {
+            try (try bucket(&self.mac6, a, cur.mac)).append(a, pos);
+        }
+        if (!cur.v4) return;
+        if (cur.address) |addr| {
+            const joint = cur.mac.len != 0;
+            try self.root.insert(a, addr, joint, pos, 0);
+            if (joint) {
+                const key = Key{ .ip = addr.ip, .mac = cur.mac[0..17].* };
+                try (try bucket(&self.pair, a, key)).append(a, pos);
+                try (try bucket(&self.joint_mac, a, cur.mac)).append(a, pos);
+            } else {
+                try (try bucket(&self.ip_name, a, cur.name)).append(a, pos);
+            }
+        } else {
+            try (try bucket(&self.mac4, a, cur.mac)).append(a, pos);
             try (try bucket(&self.mac_name, a, cur.name)).append(a, pos);
         }
     }
@@ -238,21 +253,37 @@ const Index = struct {
 
 /// The caller validates the v2 shape and supplies actual family capability
 /// flags, including any deferred IPv6 state. No DBus or neighbor lookup.
+/// Members inside the same policy card share one chain and never conflict
+/// with each other; cross-card probing runs per card before insertion.
 pub fn analyze(arena: Allocator, profiles: Value, main_mode: u8, v4mac: bool, v6mac: bool) ![]const Conflict {
     const cards = profiles.object.get("devices").?.array.items;
-    const scopes = try arena.alloc(Scope, cards.len);
-    var scores = Scores{ .arena = arena, .slots = try arena.alloc(Blocker, cards.len) };
+    _ = main_mode;
+    var total_members: usize = 0;
+    for (cards) |card| {
+        if (!card.object.get("enabled").?.bool) continue;
+        total_members += card.object.get("members").?.array.items.len;
+    }
+    const scopes = try arena.alloc(Scope, total_members);
+    var scores = Scores{ .arena = arena, .slots = try arena.alloc(Blocker, total_members) };
     var index = Index{};
     var result: std.ArrayList(Conflict) = .empty;
-    for (cards, 0..) |card, pos| {
+    var cursor: usize = 0;
+    for (cards) |card| {
         if (!card.object.get("enabled").?.bool) continue;
-        _ = main_mode;
-        const scope = try Scope.read(arena, card, v4mac, v6mac);
-        if (!scope.v4 and !scope.v6) continue;
-        scopes[pos] = scope;
-        scores.slots[pos] = .{ .deviceId = scope.id, .ipv4 = .none, .ipv6 = .none };
-        try index.visit(scope, pos, &scores);
-        if (try scores.finish(scopes, scope)) |conflict| try result.append(arena, conflict);
+        const start = cursor;
+        for (card.object.get("members").?.array.items) |member| {
+            if (!member.object.get("enabled").?.bool) continue;
+            const scope = try Scope.readMember(arena, card, member, v4mac, v6mac);
+            if (!scope.v4 and !scope.v6) continue;
+            scopes[cursor] = scope;
+            scores.slots[cursor] = .{ .deviceId = scope.id, .memberId = scope.memberId, .ipv4 = .none, .ipv6 = .none };
+            try index.probe(scope, &scores);
+            if (try scores.finish(scopes, scope)) |conflict| try result.append(arena, conflict);
+            cursor += 1;
+        }
+        for (start..cursor) |pos| {
+            try index.insert(scopes[pos], pos, arena);
+        }
     }
     return result.items;
 }
@@ -263,10 +294,10 @@ test "unsigned IPv4 union spans both halves and ignores paused and dormant prefi
     const a = memory.allocator();
     const raw =
         \\{"devices":[
-        \\ {"id":"high","enabled":true,"mode":7,"match_mode":"ip","ip":"255.255.255.255/25"},
-        \\ {"id":"low","enabled":true,"mode":0,"match_mode":"ip","ip":"255.255.255.0/25"},
-        \\ {"id":"paused","enabled":false,"mode":0,"match_mode":"ip","ip":"255.255.255.0/24"},
-        \\ {"id":"all","enabled":true,"mode":2,"match_mode":"ip","ip":"255.255.255.0/24"}]}
+        \\ {"id":"high","enabled":true,"mode":7,"members":[{"id":"m1","enabled":true,"match_mode":"ip","ip":"255.255.255.255/25","ipv6_mode":"skip"}]},
+        \\ {"id":"low","enabled":true,"mode":0,"members":[{"id":"m1","enabled":true,"match_mode":"ip","ip":"255.255.255.0/25","ipv6_mode":"skip"}]},
+        \\ {"id":"paused","enabled":false,"mode":0,"members":[{"id":"m1","enabled":true,"match_mode":"ip","ip":"255.255.255.0/24","ipv6_mode":"skip"}]},
+        \\ {"id":"all","enabled":true,"mode":2,"members":[{"id":"m1","enabled":true,"match_mode":"ip","ip":"255.255.255.0/24","ipv6_mode":"skip"}]}]}
     ;
     const doc = try std.json.parseFromSliceLeaky(Value, a, raw, .{});
     const both = try analyze(a, doc, 7, true, true);
@@ -286,9 +317,9 @@ test "real joint bindings and independent family capability" {
     const a = memory.allocator();
     const raw =
         \\{"devices":[
-        \\ {"id":"ip","enabled":true,"mode":0,"match_mode":"ip","ip":"192.0.2.10","mac_hint":"02:00:00:00:00:ab"},
-        \\ {"id":"other","enabled":true,"mode":7,"match_mode":"ip_mac","ip":"192.0.2.11","mac":"02:00:00:00:00:ab","ipv6_mode":"mac"},
-        \\ {"id":"both","enabled":true,"mode":7,"match_mode":"ip_mac","ip":"192.0.2.10","mac":"02:00:00:00:00:AB","ipv6_mode":"mac"}]}
+        \\ {"id":"ip","enabled":true,"mode":0,"members":[{"id":"m1","enabled":true,"match_mode":"ip","ip":"192.0.2.10","mac_hint":"02:00:00:00:00:ab","ipv6_mode":"skip"}]},
+        \\ {"id":"other","enabled":true,"mode":7,"members":[{"id":"m1","enabled":true,"match_mode":"ip_mac","ip":"192.0.2.11","mac":"02:00:00:00:00:ab","ipv6_mode":"mac"}]},
+        \\ {"id":"both","enabled":true,"mode":7,"members":[{"id":"m1","enabled":true,"match_mode":"ip_mac","ip":"192.0.2.10","mac":"02:00:00:00:00:AB","ipv6_mode":"mac"}]}]}
     ;
     const doc = try std.json.parseFromSliceLeaky(Value, a, raw, .{});
     const both = try analyze(a, doc, 7, true, true);
@@ -310,10 +341,10 @@ test "lease uncertainty is not positive MAC evidence or safe to pause" {
     const a = memory.allocator();
     const raw =
         \\{"devices":[
-        \\ {"id":"host","name":"tv","enabled":true,"mode":0,"match_mode":"ip","ip":"192.0.2.1","mac_hint":"02:00:00:00:00:09"},
-        \\ {"id":"lease","name":"tv","enabled":true,"mode":2,"match_mode":"mac","mac":"02:00:00:00:00:09","ipv6_mode":"mac"},
-        \\ {"id":"dual","enabled":true,"mode":2,"match_mode":"ip_mac","ip":"192.0.2.1","mac":"02:00:00:00:00:0A","ipv6_mode":"mac"},
-        \\ {"id":"other","enabled":true,"mode":2,"match_mode":"ip_mac","ip":"192.0.2.2","mac":"02:00:00:00:00:0A","ipv6_mode":"mac"}]}
+        \\ {"id":"host","name":"tv","enabled":true,"mode":0,"members":[{"id":"m1","enabled":true,"match_mode":"ip","ip":"192.0.2.1","mac_hint":"02:00:00:00:00:09","ipv6_mode":"skip"}]},
+        \\ {"id":"lease","name":"tv","enabled":true,"mode":2,"members":[{"id":"m1","enabled":true,"match_mode":"mac","mac":"02:00:00:00:00:09","ipv6_mode":"mac"}]},
+        \\ {"id":"dual","enabled":true,"mode":2,"members":[{"id":"m1","enabled":true,"match_mode":"ip_mac","ip":"192.0.2.1","mac":"02:00:00:00:00:0A","ipv6_mode":"mac"}]},
+        \\ {"id":"other","enabled":true,"mode":2,"members":[{"id":"m1","enabled":true,"match_mode":"ip_mac","ip":"192.0.2.2","mac":"02:00:00:00:00:0A","ipv6_mode":"mac"}]}]}
     ;
     const doc = try std.json.parseFromSliceLeaky(Value, a, raw, .{});
     const result = try analyze(a, doc, 7, true, true);
@@ -324,6 +355,21 @@ test "lease uncertainty is not positive MAC evidence or safe to pause" {
     for (result) |item| try std.testing.expect(!item.canSafePauseUpstream);
 }
 
+test "same-card multi-member devices do not self-conflict" {
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    const raw =
+        \\{"devices":[
+        \\ {"id":"phone","name":"手机","enabled":true,"mode":7,"members":[
+        \\   {"id":"home","label":"手机","enabled":true,"match_mode":"ip_mac","ip":"192.0.2.10","mac":"02:00:00:00:00:01","ipv6_mode":"mac"},
+        \\   {"id":"ts","label":"手机","enabled":true,"match_mode":"ip","ip":"100.70.172.84","ipv6_mode":"skip"}
+        \\ ]}]}
+    ;
+    const doc = try std.json.parseFromSliceLeaky(Value, a, raw, .{});
+    try std.testing.expectEqual(0, (try analyze(a, doc, 7, true, true)).len);
+}
+
 test "reject excessive witness output rather than returning a partial plan" {
     var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer memory.deinit();
@@ -332,12 +378,19 @@ test "reject excessive witness output rather than returning a partial plan" {
     var cards = std.json.Array.init(a);
     // 363 devices have 65,703 upstream references, just above the limit.
     for (0..363) |i| {
+        var m = std.json.ObjectMap.init(a);
+        try m.put("id", .{ .string = "m0" });
+        try m.put("enabled", .{ .bool = true });
+        try m.put("match_mode", .{ .string = "ip" });
+        try m.put("ip", .{ .string = "192.0.2.1" });
+        try m.put("ipv6_mode", .{ .string = "skip" });
+        var members = std.json.Array.init(a);
+        try members.append(.{ .object = m });
         var card = std.json.ObjectMap.init(a);
         try card.put("id", .{ .string = try std.fmt.allocPrint(a, "d{d}", .{i}) });
         try card.put("enabled", .{ .bool = true });
         try card.put("mode", .{ .integer = 0 });
-        try card.put("match_mode", .{ .string = "ip" });
-        try card.put("ip", .{ .string = "192.0.2.1" });
+        try card.put("members", .{ .array = members });
         try cards.append(.{ .object = card });
     }
     try docs.put("devices", .{ .array = cards });

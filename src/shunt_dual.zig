@@ -158,18 +158,20 @@ fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, s: tcp.Scop
     const f_dispatch = if (managed) acl else fc;
     const rows = try a.alloc(Row, plan.entries.len);
     for (plan.entries, rows, 0..) |e, *r, i| {
-        if (six and !eq(e.source.kind, "default") and !eq(e.source.kind, "mac")) return error.InvalidGate;
         r.* = .{ .deviceId = e.deviceId, .inboundTag = e.inboundTag, .port = s.physical(e.port), .nat = try fmt(a, "{s}{d}", .{ row_n, i }), .mangle = try fmt(a, "{s}{d}", .{ row_m, i }), .filter = try fmt(a, "{s}{d}", .{ row_f, i }) };
         try n.chain(r.nat);
         try m.chain(r.mangle);
         try f.chain(r.filter);
         try tcpBranch(a, &policy, &n, r.*, e);
         try policy.branch(&m, &f, .{ .deviceId = r.deviceId, .inboundTag = r.inboundTag, .port = e.port, .tproxyPort = r.port, .mangle = r.mangle, .filter = r.filter }, e);
-        const src = try tcp.source(a, e);
         const hop: Text = if (managed) "-g" else "-j";
-        try n.rule(n_dispatch, try fmt(a, "{s}{s} {s}", .{ src, hop, r.nat }), false);
-        try m.rule(m_dispatch, try fmt(a, "{s}{s} {s}", .{ src, hop, r.mangle }), false);
-        try f.rule(f_dispatch, try fmt(a, "{s}-g {s}", .{ src, r.filter }), false);
+        for (e.sources) |src_item| {
+            if (six and !eq(src_item.kind, "default") and !eq(src_item.kind, "mac")) return error.InvalidGate;
+            const src = try tcp.source(a, src_item);
+            try n.rule(n_dispatch, try fmt(a, "{s}{s} {s}", .{ src, hop, r.nat }), false);
+            try m.rule(m_dispatch, try fmt(a, "{s}{s} {s}", .{ src, hop, r.mangle }), false);
+            try f.rule(f_dispatch, try fmt(a, "{s}-g {s}", .{ src, r.filter }), false);
+        }
     }
     if (managed) {
         // Single clean hook per table; only trusted_ifaces advance into SHADOWSOCKS_ACL.

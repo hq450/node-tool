@@ -102,11 +102,13 @@ fn render(a: Allocator, input: Value, dir: Text, out: *std.Io.Writer) !bool {
         try m.chain(row.mangle);
         try f.chain(row.filter);
         try policy.branch(&m, &f, row.*, e);
-        const src = try tcp.source(a, e);
-        try m.rule(mc, try fmt(a, "{s}-j {s}", .{ src, row.mangle }), false);
-        // Goto skips subsequent ACL rows, then the stock QUIC handler.
-        // RETURN resumes FORWARD after its jump, preserving other firewalls.
-        try f.rule(fc, try fmt(a, "{s}-g {s}", .{ src, row.filter }), false);
+        for (e.sources) |src_item| {
+            const src = try tcp.source(a, src_item);
+            try m.rule(mc, try fmt(a, "{s}-j {s}", .{ src, row.mangle }), false);
+            // Goto skips subsequent ACL rows, then the stock QUIC handler.
+            // RETURN resumes FORWARD after its jump, preserving other firewalls.
+            try f.rule(fc, try fmt(a, "{s}-g {s}", .{ src, row.filter }), false);
+        }
     }
     const match = try fmt(a, "-i {s} -s {s}/32 -d {s}/32 -p udp --sport {d}:{d}", .{ s.interface, s.source, s.target, s.first, s.last });
     const scope = try fmt(a, "{s} -m multiport --dports {s}", .{ match, try tcp.numbers(a, s.ports) });

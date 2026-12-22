@@ -171,11 +171,19 @@ pub fn risks(a: Allocator, compiled: *const plan.Compiled, input: Value, current
             const d = p.devices[i];
             if (d.state != .active) continue;
             const row = cards[i];
-            const match = get(row, "match_mode");
-            priority = try hash(a, .{
-                priority,                                      d.deviceId,                                    d.mode, d.ipv4, d.ipv6, match,
-                if (!eq(match, "mac")) get(row, "ip") else "", if (!eq(match, "ip")) get(row, "mac") else "",
-            });
+            var member_sig: Text = "";
+            for (row.object.get("members").?.array.items) |m| {
+                if (!m.object.get("enabled").?.bool) continue;
+                const match = get(m, "match_mode");
+                member_sig = try hash(a, .{
+                    member_sig,
+                    match,
+                    if (!eq(match, "mac")) get(m, "ip") else "",
+                    if (!eq(match, "ip")) get(m, "mac") else "",
+                    get(m, "ipv6_mode"),
+                });
+            }
+            priority = try hash(a, .{ priority, d.deviceId, d.mode, d.ipv4, d.ipv6, member_sig });
             if (d.mode != 7) continue;
         }
         const card = if (fallback) doc.object.get("remaining_xray").? else cards[i];

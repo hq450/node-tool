@@ -12,7 +12,7 @@ const Log = ctx.Log;
 const Capabilities = ctx.Capabilities;
 const remaining = "remaining_xray";
 
-const Source = struct { kind: Text, ip: Text = "", mac: Text = "" };
+pub const Source = struct { kind: Text, ip: Text = "", mac: Text = "" };
 const Decision = struct { set: Text, forward: bool };
 const white = Decision{ .set = "white_list", .forward = false };
 const black = Decision{ .set = "black_list", .forward = true };
@@ -36,7 +36,7 @@ fn policy(mode: u8, gate: Value) []const Decision {
 
 pub const Entry = struct {
     deviceId: Text,
-    source: Source,
+    sources: []const Source,
     mode: u8,
     gate: Value,
     terminal: bool = true,
@@ -207,7 +207,7 @@ const Builder = struct {
     v4: std.ArrayList(Entry) = .empty,
     v6: std.ArrayList(Entry) = .empty,
 
-    fn add(self: *Builder, card: Value, id: Text, mode: u8, gate: Value, v4: bool, v6: bool, fallback: bool) !void {
+    fn add(self: *Builder, card: Value, id: Text, mode: u8, gate: Value, v4: bool, v6: bool, fallback: bool, caps: Capabilities) !void {
         const fwd = mode != 0;
         const pin = !fallback and mode != 7 and eq(get(card, "outbound_policy"), "pin_main");
         const dedicated = !fallback and mode == 7;
@@ -226,11 +226,12 @@ const Builder = struct {
         const udp = fwd and gate.object.get("udp").?.bool;
         const block = fwd and gate.object.get("quic_block").?.bool;
         const coupled = gate.object.get("legacy_udp_port_coupling").?.bool;
+        const default_sources = [_]Source{.{ .kind = "default" }};
         var entry = Entry{
             .deviceId = id,
             .mode = mode,
             .gate = gate,
-            .source = .{ .kind = "default" },
+            .sources = &default_sources,
             .inboundTag = tag,
             .port = port,
             .policy = policy(mode, gate),
@@ -240,19 +241,41 @@ const Builder = struct {
             .udp443 = if (block) .return_then_filter else if (udp) .use_udp else .bypass,
         };
         if (v4) {
-            if (!fallback) {
-                const match = get(card, "match_mode");
-                entry.source = .{
-                    .kind = match,
-                    .ip = if (eq(match, "mac")) "" else get(card, "ip"),
-                    .mac = if (eq(match, "ip")) "" else get(card, "mac"),
-                };
+            if (fallback) {
+                const one = try self.a.alloc(Source, 1);
+                one[0] = .{ .kind = "default" };
+                entry.sources = one;
+            } else {
+                var list: std.ArrayList(Source) = .empty;
+                for (card.object.get("members").?.array.items) |m| {
+                    if (!m.object.get("enabled").?.bool) continue;
+                    const match = get(m, "match_mode");
+                    if (!eq(match, "ip") and !caps.xtMacV4) continue;
+                    try list.append(self.a, .{
+                        .kind = match,
+                        .ip = if (eq(match, "mac")) "" else get(m, "ip"),
+                        .mac = if (eq(match, "ip")) "" else get(m, "mac"),
+                    });
+                }
+                entry.sources = list.items;
             }
-            try self.v4.append(self.a, entry);
+            if (entry.sources.len > 0) try self.v4.append(self.a, entry);
         }
         if (v6) {
-            if (!fallback) entry.source = .{ .kind = "mac", .mac = get(card, "mac") };
-            try self.v6.append(self.a, entry);
+            if (fallback) {
+                const one = try self.a.alloc(Source, 1);
+                one[0] = .{ .kind = "default" };
+                entry.sources = one;
+            } else {
+                var list: std.ArrayList(Source) = .empty;
+                for (card.object.get("members").?.array.items) |m| {
+                    if (!m.object.get("enabled").?.bool) continue;
+                    if (!eq(get(m, "ipv6_mode"), "mac")) continue;
+                    try list.append(self.a, .{ .kind = "mac", .mac = get(m, "mac") });
+                }
+                entry.sources = list.items;
+            }
+            if (entry.sources.len > 0) try self.v6.append(self.a, entry);
         }
     }
 };
@@ -286,12 +309,27 @@ pub fn project(a: Allocator, input: Value, doc: Value, main: u8, caps: Capabilit
     for (cards, devices) |card, *d| {
         const mode: u8 = @intCast(profile.number(card.object.get("mode").?).?);
         const paused = !card.object.get("enabled").?.bool;
-        const dormant = false;
-        const active = !paused;
         const id = get(card, "id");
-        const v4 = active and (eq(get(card, "match_mode"), "ip") or caps.xtMacV4);
-        const wants6 = active and eq(get(card, "ipv6_mode"), "mac");
-        const v6 = wants6 and six and caps.xtMacV6;
+        const members = card.object.get("members").?.array.items;
+        var enabled_members: usize = 0;
+        var has_v4_member = false;
+        var any_v4mac_missing = false;
+        var wants6 = false;
+        for (members) |m| {
+            if (!m.object.get("enabled").?.bool) continue;
+            enabled_members += 1;
+            const ip_only = eq(get(m, "match_mode"), "ip");
+            if (ip_only or caps.xtMacV4) {
+                has_v4_member = true;
+            } else {
+                any_v4mac_missing = true;
+            }
+            if (eq(get(m, "ipv6_mode"), "mac")) wants6 = true;
+        }
+        const dormant = !paused and enabled_members == 0;
+        const active = !paused and !dormant;
+        const v4 = active and has_v4_member;
+        const v6 = active and wants6 and six and caps.xtMacV6;
         const requested = profile.number(card.object.get("port_slot").?);
         d.* = .{
             .deviceId = id,
@@ -304,9 +342,9 @@ pub fn project(a: Allocator, input: Value, doc: Value, main: u8, caps: Capabilit
             .ipv6Skip = if (!active) "" else if (!wants6) "ipv4_only" else if (!six) reason6 else if (!v6) "xt_mac_unavailable" else "",
         };
         var visible = card;
-        if (active and !v4) try log.fail(.{ .code = "xt_mac_v4", .deviceId = id, .message = "IPv4 无法按 MAC 匹配，诊断投影继续检查后续设备和默认策略。" });
-        if (wants6 and six and !v6) try log.warn(.{ .code = "xt_mac_v6", .deviceId = id, .message = "IPv6 无法按 MAC 匹配，本行跳过，继续检查后续设备和默认策略。" });
-        if (active and !v4 and !v6) {
+        if (active and any_v4mac_missing) try log.fail(.{ .code = "xt_mac_v4", .deviceId = id, .message = "IPv4 无法按 MAC 匹配，诊断投影继续检查后续设备和默认策略。" });
+        if (active and wants6 and six and !v6) try log.warn(.{ .code = "xt_mac_v6", .deviceId = id, .message = "IPv6 无法按 MAC 匹配，本行跳过，继续检查后续设备和默认策略。" });
+        if (dormant or (active and !v4 and !v6)) {
             visible.object = try card.object.cloneWithAllocator(a);
             try visible.object.put("enabled", .{ .bool = false });
         }
@@ -318,10 +356,10 @@ pub fn project(a: Allocator, input: Value, doc: Value, main: u8, caps: Capabilit
     try effective.put("devices", .{ .array = filtered });
     var b = Builder{ .a = a, .main = main, .slots = try Slots.init(a, input, devices, log) };
     for (cards, devices) |card, d| {
-        if (d.state == .active) try b.add(card, d.deviceId, d.mode, card.object.get("gate").?, d.ipv4, d.ipv6, false);
+        if (d.state == .active) try b.add(card, d.deviceId, d.mode, card.object.get("gate").?, d.ipv4, d.ipv6, false, caps);
     }
     const def = doc.object.get("default_acl_mode").?;
-    try b.add(doc, remaining, if (def == .string) main else 0, doc.object.get("default_gate").?, true, six, true);
+    try b.add(doc, remaining, if (def == .string) main else 0, doc.object.get("default_gate").?, true, six, true, caps);
     const v4 = family(b.v4.items, false, "");
     const v6 = family(b.v6.items, true, reason6);
     if (v4.requiresUdpRoute and (!caps.tproxyV4 or !caps.policyRoutingV4)) try log.fail(.{

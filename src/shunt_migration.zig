@@ -277,15 +277,22 @@ fn gate(a: Allocator, row: acl.Row, db: Value, ingress: u8) !Gate {
     };
 }
 
-const Device = struct {
+const Member = struct {
     id: Text,
-    name: Text,
+    label: Text = "",
     enabled: bool = true,
     match_mode: Text,
     ip: Text,
     mac: Text,
     mac_hint: Text,
     ipv6_mode: Text,
+};
+
+const Device = struct {
+    id: Text,
+    name: Text,
+    enabled: bool = true,
+    members: []const Member,
     mode: u8,
     outbound_policy: Text,
     gate: Gate,
@@ -341,14 +348,22 @@ fn devicesFor(plan: *Plan, db: Value, prior: acl.Report) ![]const Device {
             .blocking = false,
             .message = if (mode == 5) "旧 SHU 全量引流转为普通模式 5，继续使用共享树。" else "旧 SHU 大陆白名单引流转为普通模式 2，继续使用共享树。",
         });
-        device.* = .{
-            .id = try std.mem.concat(a, u8, &.{ "acl_", row.index }),
-            .name = try field(a, db, "name", row.index),
+        const dev_name = try field(a, db, "name", row.index);
+        const members = try a.alloc(Member, 1);
+        members[0] = .{
+            .id = try std.mem.concat(a, u8, &.{ "m_", row.index }),
+            .label = dev_name,
+            .enabled = true,
             .match_mode = @tagName(row.match),
             .ip = row.ip,
             .mac = row.mac,
             .mac_hint = row.mac_hint,
             .ipv6_mode = if (row.source6 == null) "skip" else "mac",
+        };
+        device.* = .{
+            .id = try std.mem.concat(a, u8, &.{ "acl_", row.index }),
+            .name = dev_name,
+            .members = members,
             .mode = mode,
             .outbound_policy = if (prior.main_mode == 7 and mode != 0) "follow_shunt" else "pin_main",
             .gate = try gate(a, row, db, prior.shunt_ingress),

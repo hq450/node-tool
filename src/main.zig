@@ -7,7 +7,7 @@ const shunt_runtime = @import("shunt_runtime.zig");
 const shunt_preview = @import("shunt_preview.zig");
 const ip_address = @import("ip_address.zig");
 
-const app_version = "0.1.64";
+const app_version = "0.1.65";
 const webtest_cache_gen_rev = "20261216_no_global_tfo";
 const shunt_cache_gen_rev = "20261221_tuic_eager";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";

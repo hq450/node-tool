@@ -87,6 +87,16 @@ fn device(arena: Allocator, card: *Value, kernel: bool) !void {
     }
     try gate(card.object.getPtr("gate") orelse return invalid);
     try fill(card, "port_slot", .null);
+    var m = std.json.ObjectMap.init(arena);
+    try m.put("id", .{ .string = "m0" });
+    try m.put("label", .{ .string = "" });
+    try m.put("enabled", .{ .bool = true });
+    for ([_]Text{ "match_mode", "ip", "mac", "mac_hint", "ipv6_mode" }) |key| {
+        if (card.object.fetchOrderedRemove(key)) |entry| try m.put(key, entry.value);
+    }
+    var members = try std.json.Array.initCapacity(arena, 1);
+    members.appendAssumeCapacity(.{ .object = m });
+    try card.object.put("members", .{ .array = members });
     try tree(arena, card, kernel);
 }
 
@@ -168,9 +178,10 @@ test "demo snapshot is deterministic, ordered and detached from the source" {
     try std.testing.expectEqual(3, devices.len);
     try std.testing.expectEqual(2, (try get(devices[0], "mode")).integer);
     try std.testing.expect(is(try get(devices[0], "outbound_policy"), "follow_shunt"));
-    try std.testing.expect(is(try get(devices[0], "mac"), "02:00:00:00:00:AB"));
-    try std.testing.expect(is(try get(devices[0], "mac_hint"), "memo"));
-    try std.testing.expect(is(try get(devices[0], "ipv6_mode"), "skip"));
+    const m0 = (try get(devices[0], "members")).array.items[0];
+    try std.testing.expect(is(try get(m0, "mac"), "02:00:00:00:00:AB"));
+    try std.testing.expect(is(try get(m0, "mac_hint"), "memo"));
+    try std.testing.expect(is(try get(m0, "ipv6_mode"), "skip"));
     try std.testing.expect((try get(try get(devices[0], "gate"), "legacy_udp_port_coupling")).bool);
     try std.testing.expect(is(try get(devices[1], "outbound_policy"), "pin_main"));
     try std.testing.expectEqual(7, (try get(devices[2], "mode")).integer);

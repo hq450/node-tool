@@ -105,8 +105,7 @@ pub fn selected(a: Allocator, gate: Value) !Text {
     return out.items;
 }
 
-pub fn source(a: Allocator, e: kernel.Entry) !Text {
-    const s = e.source;
+pub fn source(a: Allocator, s: kernel.Source) !Text {
     if (eq(s.kind, "default")) return "";
     if (s.ip.len > 0 and (!fields.validSource(s.ip, true) or !eq(s.ip, fields.trimField(s.ip)))) return error.InvalidGate;
     if (s.mac.len > 0 and (!fields.validMac(s.mac) or !eq(s.mac, fields.trimField(s.mac)))) return error.InvalidGate;
@@ -167,7 +166,9 @@ fn render(a: Allocator, input: Value, dir: Text, out: *std.Io.Writer) !bool {
         const port = s.physical(e.port);
         try nat.chain(name);
         try branch(&nat, name, e, port);
-        try nat.rule(root, try std.fmt.allocPrint(a, "-p tcp {s}-j {s}", .{ try source(a, e), name }), false);
+        for (e.sources) |src_item| {
+            try nat.rule(root, try std.fmt.allocPrint(a, "-p tcp {s}-j {s}", .{ try source(a, src_item), name }), false);
+        }
         row.* = .{ .deviceId = e.deviceId, .chain = name, .inboundTag = e.inboundTag, .port = e.port, .redirectPort = port };
     }
     const match = try std.fmt.allocPrint(a, "-i {s} -s {s}/32 -p tcp --sport {d}:{d}", .{ s.interface, s.source, s.first, s.last });

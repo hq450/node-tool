@@ -110,7 +110,7 @@ fn kernelSignature(a: Allocator, e: kernel.Entry) !Text {
     // The direct gate and unused custom text remain editable preferences.
     const port = get(e.gate, "ports");
     const expression: Text = if (e.mode == 0) "" else if (eq(port, "custom")) get(e.gate, "custom_ports") else if (eq(port, "web")) "80,443" else if (eq(port, "common")) "22,80,443,8080,8443" else port;
-    return auth.hash(a, .{ e.source, e.policy, e.tcp, e.udp, e.udp443, e.inboundTag, e.port, expression });
+    return auth.hash(a, .{ e.sources, e.policy, e.tcp, e.udp, e.udp443, e.inboundTag, e.port, expression });
 }
 
 const Projection = struct {

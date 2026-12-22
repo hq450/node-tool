@@ -16,7 +16,8 @@ const max_depth = 32;
 const max_safe_integer = 9007199254740991;
 const reserved = [_]Text{ "remaining", "remaining_xray", "default_kernel", "__default__", "__main__", "__blacklist__", "__ondemand_direct__" };
 const tree_keys = [_]Text{ "rules", "default_target", "outbound_order", "global_ack", "global_ack_digest" };
-const device_keys = tree_keys ++ [_]Text{ "id", "enabled", "name", "icon", "mode", "match_mode", "ip", "mac", "mac_hint", "ipv6_mode", "outbound_policy", "gate", "port_slot" };
+const member_keys = [_]Text{ "id", "label", "enabled", "match_mode", "ip", "mac", "mac_hint", "ipv6_mode" };
+const device_keys = tree_keys ++ [_]Text{ "id", "enabled", "name", "icon", "mode", "members", "outbound_policy", "gate", "port_slot" };
 const rule_keys = [_]Text{ "id", "enabled", "name", "match_type", "preset_id", "custom_domains", "custom_ips", "protocol", "network", "port", "target" };
 const protocols = [_]Text{ "bittorrent", "quic", "tls", "http" };
 
@@ -259,31 +260,48 @@ const Validator = struct {
         }
     }
 
-    fn device(self: *Validator, c: Value, base: Text) !void {
-        if (c != .object) return self.invalid(base, "", "type", "需要设备对象");
-        try self.checkId(c, base, false);
-        try self.object(c, base, &device_keys);
-        _ = try self.text(c, base, "icon", false);
+    fn member(self: *Validator, m: Value, base: Text, seen_members: *std.StringHashMapUnmanaged(void)) !void {
+        if (m != .object) return self.invalid(base, "", "type", "需要设备成员对象");
+        try self.object(m, base, &member_keys);
+        const raw_id = try self.required(m, base, "id");
+        const mid = if (raw_id == .string) raw_id.string else "";
+        if (!validId(mid)) return self.invalid(base, "id", "invalid_id", "成员 ID 仅允许 1–64 位字母、数字、下划线和连字符");
+        if ((try seen_members.getOrPut(self.arena, mid)).found_existing)
+            return self.invalid(base, "id", "duplicate_id", "同一策略卡内的成员 ID 不能重复");
+        try self.boolean(m, base, "enabled");
+        _ = try self.text(m, base, "label", false);
         // mac_hint is display-only, never a binding or a fallback for mac.
-        _ = try self.text(c, base, "mac_hint", false);
-        const mode = number(try self.required(c, base, "mode")) orelse -1;
-        switch (mode) {
-            0, 1, 2, 3, 5, 6, 7 => {},
-            else => return self.invalid(base, "mode", "invalid_enum", "设备模式必须是有效数字"),
-        }
-        _ = try self.choice(c, base, "outbound_policy", &.{ "pin_main", "follow_shunt" });
-        const match = try self.choice(c, base, "match_mode", &.{ "ip", "mac", "ip_mac" });
-        const ipv6 = try self.choice(c, base, "ipv6_mode", &.{ "skip", "mac" });
+        _ = try self.text(m, base, "mac_hint", false);
+        const match = try self.choice(m, base, "match_mode", &.{ "ip", "mac", "ip_mac" });
+        const ipv6 = try self.choice(m, base, "ipv6_mode", &.{ "skip", "mac" });
         const ip_only = eq(match, "ip");
         const mac_only = eq(match, "mac");
         if ((ip_only and !eq(ipv6, "skip")) or (mac_only and !eq(ipv6, "mac")))
             return self.invalid(base, "ipv6_mode", "invalid_enum", "IPv6 策略与来源匹配方式不一致");
-        const ip = try self.text(c, base, "ip", !mac_only);
+        const ip = try self.text(m, base, "ip", !mac_only);
         if ((!mac_only or ip.len > 0) and !fields.validSource(ip, !eq(match, "ip_mac")))
             return self.invalid(base, "ip", "invalid_ip", "设备 IPv4 地址或网段无效");
-        const mac = try self.text(c, base, "mac", !ip_only);
+        const mac = try self.text(m, base, "mac", !ip_only);
         if ((!ip_only or mac.len > 0) and !fields.validMac(mac))
             return self.invalid(base, "mac", "invalid_mac", "设备缺少有效的单播 MAC 地址");
+    }
+
+    fn device(self: *Validator, c: Value, base: Text) !void {
+        if (c != .object) return self.invalid(base, "", "type", "需要策略卡对象");
+        try self.checkId(c, base, false);
+        try self.object(c, base, &device_keys);
+        _ = try self.text(c, base, "icon", false);
+        const mode = number(try self.required(c, base, "mode")) orelse -1;
+        switch (mode) {
+            0, 1, 2, 3, 5, 6, 7 => {},
+            else => return self.invalid(base, "mode", "invalid_enum", "策略模式必须是有效数字"),
+        }
+        _ = try self.choice(c, base, "outbound_policy", &.{ "pin_main", "follow_shunt" });
+        const members = try self.list(c, base, "members", true);
+        var seen_members: std.StringHashMapUnmanaged(void) = .empty;
+        for (members, 0..) |m, i| {
+            try self.member(m, try std.fmt.allocPrint(self.arena, "{s}.members[{d}]", .{ base, i }), &seen_members);
+        }
 
         const slot = try self.required(c, base, "port_slot");
         if (slot != .null) {
@@ -294,7 +312,7 @@ const Validator = struct {
             self.slots.set(index);
         }
         try self.gate(try self.required(c, base, "gate"), try self.path(base, "gate"));
-        // Suspended and non-Xray devices keep their full tree. Validate it too.
+        // Suspended, standby and non-Xray cards keep their full tree. Validate it too.
         try self.tree(c, base);
     }
 
@@ -376,11 +394,13 @@ fn normalize(arena: Allocator, root: *Value) !void {
     for (root.object.getPtr("devices").?.array.items) |*c| {
         try addDefault(c, "name", .{ .string = "" });
         try addDefault(c, "icon", .{ .string = "device" });
-        for ([_]Text{ "ip", "mac", "mac_hint" }) |key| try addDefault(c, key, .{ .string = "" });
-        const ip = c.object.getPtr("ip").?;
-        ip.string = trim(ip.string);
-        const mac = c.object.getPtr("mac").?;
-        mac.string = try std.ascii.allocUpperString(arena, trim(mac.string));
+        for (c.object.getPtr("members").?.array.items) |*m| {
+            for ([_]Text{ "label", "ip", "mac", "mac_hint" }) |key| try addDefault(m, key, .{ .string = "" });
+            const ip = m.object.getPtr("ip").?;
+            ip.string = trim(ip.string);
+            const mac = m.object.getPtr("mac").?;
+            mac.string = try std.ascii.allocUpperString(arena, trim(mac.string));
+        }
         try normalizeTree(arena, c);
     }
 }
@@ -487,7 +507,10 @@ const sample =
     \\  "version":2,"rev":0,"updated_at":0,"blacklist_policy":"after_user_rules","default_acl_mode":0,
     \\  "default_gate":{"ports":"common","custom_ports":"","ingress_mode":"chnroute","udp":true,"quic_block":false,"legacy_udp_port_coupling":false},
     \\  "devices":[{"id":"television","enabled":true,"mode":7,"outbound_policy":"pin_main","port_slot":3341,
-    \\    "match_mode":"ip_mac","ip":"192.0.2.9","mac":"02:00:00:00:00:ab","mac_hint":"02:00:00:00:00:CD","ipv6_mode":"skip",
+    \\    "members":[
+    \\      {"id":"m_home","label":"家里 Wi-Fi","enabled":true,"match_mode":"ip_mac","ip":"192.0.2.9","mac":"02:00:00:00:00:ab","mac_hint":"02:00:00:00:00:CD","ipv6_mode":"skip"},
+    \\      {"id":"m_ts","label":"Tailscale","enabled":true,"match_mode":"ip","ip":"100.70.172.84","ipv6_mode":"skip"}
+    \\    ],
     \\    "gate":{"ports":"custom","custom_ports":"80,443,8000-8100","ingress_mode":"on_demand","udp":true,"quic_block":true,"legacy_udp_port_coupling":false},
     \\    "global_ack":false,"global_ack_digest":"","outbound_order":["direct","main"],"default_target":{"kind":"main"},
     \\    "rules":[{"id":"stream","enabled":false,"network":"tcp","port":"443","match_type":"custom",
@@ -504,9 +527,15 @@ test "v2 validates, normalizes only optional fields, and round trips" {
     try std.testing.expectEqual(Status.ok, result.status);
     const root = result.profiles.?.object;
     const dev = root.get("devices").?.array.items[0].object;
-    try std.testing.expectEqualStrings("02:00:00:00:00:AB", dev.get("mac").?.string);
-    try std.testing.expectEqualStrings("02:00:00:00:00:CD", dev.get("mac_hint").?.string);
-    try std.testing.expectEqualStrings("skip", dev.get("ipv6_mode").?.string);
+    const members = dev.get("members").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), members.len);
+    const m0 = members[0].object;
+    try std.testing.expectEqualStrings("02:00:00:00:00:AB", m0.get("mac").?.string);
+    try std.testing.expectEqualStrings("02:00:00:00:00:CD", m0.get("mac_hint").?.string);
+    try std.testing.expectEqualStrings("skip", m0.get("ipv6_mode").?.string);
+    const m1 = members[1].object;
+    try std.testing.expectEqualStrings("100.70.172.84", m1.get("ip").?.string);
+    try std.testing.expectEqualStrings("", m1.get("mac").?.string);
     try std.testing.expectEqual(@as(i64, 0), root.get("updated_at").?.integer);
     const first = try std.json.Stringify.valueAlloc(a, result.profiles.?, .{});
     const repeated = try validate(a, first);
@@ -520,7 +549,7 @@ test "v2 rejects missing binding before normalization and validates disabled rul
     const missing = try std.mem.replaceOwned(u8, a, sample, "02:00:00:00:00:ab", "");
     const hint = try validate(a, missing);
     try std.testing.expect(hint.profiles == null);
-    try std.testing.expectEqualStrings("devices[0].mac", hint.issue.?.path);
+    try std.testing.expectEqualStrings("devices[0].members[0].mac", hint.issue.?.path);
     const bad_ip = try std.mem.replaceOwned(u8, a, sample, "::1/128", "::1/129");
     const invalid = try validate(a, bad_ip);
     try std.testing.expect(invalid.profiles == null);

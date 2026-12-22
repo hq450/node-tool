@@ -255,14 +255,21 @@ const Query = struct {
 const Match = enum { yes, no, source, host, address, protocol, data, regexp };
 
 fn sourceMatch(e: kernel.Entry, q: Query) Match {
-    if (eq(e.source.kind, "default")) return .yes;
-    if (q.skip) return .no;
-    const ip = trim(e.source.ip);
-    const mac = trim(e.source.mac);
-    if (ip.len != 0 and q.ip != null and !q.ip.?.matches(ip)) return .no;
-    if (mac.len != 0 and q.mac.len != 0 and !std.ascii.eqlIgnoreCase(mac, q.mac)) return .no;
-    if ((ip.len != 0 and q.ip == null) or (mac.len != 0 and q.mac.len == 0)) return .source;
-    return .yes;
+    var pending: Match = .no;
+    for (e.sources) |s| {
+        if (eq(s.kind, "default")) return .yes;
+        if (q.skip) continue;
+        const ip = trim(s.ip);
+        const mac = trim(s.mac);
+        if (ip.len != 0 and q.ip != null and !q.ip.?.matches(ip)) continue;
+        if (mac.len != 0 and q.mac.len != 0 and !std.ascii.eqlIgnoreCase(mac, q.mac)) continue;
+        if ((ip.len != 0 and q.ip == null) or (mac.len != 0 and q.mac.len == 0)) {
+            pending = .source;
+            continue;
+        }
+        return .yes;
+    }
+    return pending;
 }
 
 fn datMatch(token: Text, q: Query) Match {
@@ -629,8 +636,12 @@ test "all-mode xray cards and standalone pure-kernel transitions" {
     // 2) Mode 2 + TUIC main + 1 active Xray card -> mixed mode (Xray + TUIC sidecar, in_pc + redir-in).
     const mixed_tuic = try json(a,
         \\{"profiles":{"version":2,"rev":2,"updated_at":0,"blacklist_policy":"after_user_rules",
-        \\"devices":[{"id":"pc","name":"PC","enabled":true,"match_mode":"ip","ip":"192.168.7.10","mac":"",
-        \\"ipv6_mode":"skip","mode":7,"outbound_policy":"follow_shunt","port_slot":null,
+        \\"devices":[{"id":"pc","name":"PC","enabled":true,
+        \\"members":[
+        \\  {"id":"m_home","label":"在家","enabled":true,"match_mode":"ip","ip":"192.168.7.10","mac":"","ipv6_mode":"skip"},
+        \\  {"id":"m_ts","label":"Tailscale","enabled":true,"match_mode":"ip","ip":"100.70.172.84","mac":"","ipv6_mode":"skip"}
+        \\],
+        \\"mode":7,"outbound_policy":"follow_shunt","port_slot":null,
         \\"gate":{"ports":"all","ingress_mode":"chnroute","udp":false,"quic_block":true,"custom_ports":"","legacy_udp_port_coupling":false},
         \\"rules":[{"id":"r1","enabled":true,"match_type":"custom","port":"","network":"tcp",
         \\"custom_domains":["example.org"],"custom_ips":[],"target":{"kind":"node","node_id":"2","identity":"vless2"}}],
@@ -658,7 +669,7 @@ test "all-mode xray cards and standalone pure-kernel transitions" {
     try std.testing.expectEqualStrings("in_pc", p_mixed.routing.trees[0].inboundTag);
     try std.testing.expectEqualStrings("redir-in", p_mixed.routing.trees[1].inboundTag);
 
-    // Trace PC vs remaining host under Mode 2 mixed.
+    // Trace PC (both home LAN IP and Tailscale IP in same policy card!) vs remaining host under Mode 2 mixed.
     const q_pc = try json(a,
         \\{"family":"ipv4","ip":"192.168.7.10","domain":"example.org","destIp":"93.184.216.34","network":"tcp","port":443,"sets":[],"sniffed":true,
         \\"xrayLists":{"whiteDomains":[],"whiteCidrs":[],"blackDomains":[],"blackCidrs":[]}}
@@ -666,6 +677,13 @@ test "all-mode xray cards and standalone pure-kernel transitions" {
     const t_pc = try trace(a, p_mixed, q_pc);
     try std.testing.expectEqualStrings("pc", t_pc.deviceId);
     try std.testing.expectEqualStrings("proxy2", t_pc.outboundTag);
+    const q_ts = try json(a,
+        \\{"family":"ipv4","ip":"100.70.172.84","domain":"example.org","destIp":"93.184.216.34","network":"tcp","port":443,"sets":[],"sniffed":true,
+        \\"xrayLists":{"whiteDomains":[],"whiteCidrs":[],"blackDomains":[],"blackCidrs":[]}}
+    );
+    const t_ts = try trace(a, p_mixed, q_ts);
+    try std.testing.expectEqualStrings("pc", t_ts.deviceId);
+    try std.testing.expectEqualStrings("proxy2", t_ts.outboundTag);
     const q_other = try json(a,
         \\{"family":"ipv4","ip":"192.168.7.99","domain":"example.org","destIp":"93.184.216.34","network":"tcp","port":443,"sets":[],"sniffed":true,
         \\"xrayLists":{"whiteDomains":[],"whiteCidrs":[],"blackDomains":[],"blackCidrs":[]}}
@@ -708,8 +726,9 @@ test "all-mode xray cards and standalone pure-kernel transitions" {
 
     const mixed_naive = try json(a,
         \\{"profiles":{"version":2,"rev":2,"updated_at":0,"blacklist_policy":"after_user_rules",
-        \\"devices":[{"id":"pc","name":"PC","enabled":true,"match_mode":"ip","ip":"192.168.7.10","mac":"",
-        \\"ipv6_mode":"skip","mode":7,"outbound_policy":"follow_shunt","port_slot":null,
+        \\"devices":[{"id":"pc","name":"PC","enabled":true,
+        \\"members":[{"id":"m1","label":"PC","enabled":true,"match_mode":"ip","ip":"192.168.7.10","mac":"","ipv6_mode":"skip"}],
+        \\"mode":7,"outbound_policy":"follow_shunt","port_slot":null,
         \\"gate":{"ports":"all","ingress_mode":"chnroute","udp":false,"quic_block":true,"custom_ports":"","legacy_udp_port_coupling":false},
         \\"rules":[],"default_target":{"kind":"node","node_id":"2","identity":"vless2"},"outbound_order":[],"global_ack":false,"global_ack_digest":""}],
         \\"default_acl_mode":"follow","default_gate":{"ports":"all","ingress_mode":"chnroute",

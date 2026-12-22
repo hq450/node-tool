@@ -176,11 +176,20 @@ fn onDemand(gate: Value) bool {
 }
 
 fn card6(card: Value, v6: bool) bool {
-    return v6 and eq(get(card, "ipv6_mode"), "mac");
+    if (!v6) return false;
+    const members = card.object.get("members") orelse return false;
+    for (members.array.items) |m| {
+        if (m.object.get("enabled").?.bool and eq(get(m, "ipv6_mode"), "mac")) return true;
+    }
+    return false;
 }
 
 fn card4(card: Value, v4mac: bool) bool {
-    return v4mac or eq(get(card, "match_mode"), "ip");
+    const members = card.object.get("members") orelse return false;
+    for (members.array.items) |m| {
+        if (m.object.get("enabled").?.bool and (v4mac or eq(get(m, "match_mode"), "ip"))) return true;
+    }
+    return false;
 }
 
 fn account(v: anytype, bytes_left: *usize) !void {
@@ -557,14 +566,14 @@ fn fixture(a: Allocator) !Value {
     return parse(a,
         \\{"blacklist_policy":"after_user_rules","default_acl_mode":0,"default_gate":{"ingress_mode":"on_demand"},
         \\"devices":[
-        \\{"id":"a_b","enabled":true,"mode":7,"ipv6_mode":"skip","gate":{"ingress_mode":"on_demand"},
+        \\{"id":"a_b","enabled":true,"mode":7,"members":[{"id":"m1","enabled":true,"match_mode":"ip","ip":"192.0.2.10","ipv6_mode":"skip"}],"gate":{"ingress_mode":"on_demand"},
         \\"rules":[{"id":"port","enabled":true,"match_type":"any","port":"3000","network":"udp","target":{"kind":"block"}},
         \\{"id":"c","enabled":true,"match_type":"custom","port":"80, 443","network":"tcp,udp",
         \\"custom_domains":["one.test","regexp:^a[0-9]{1,3}\\.test$","keyword:foo","full:end.test"],
         \\"custom_ips":["8.8.8.8/32","2001:db8::/32"],"target":{"kind":"node","node_id":"3","identity":"saved"}},
         \\{"id":"skip","enabled":false,"match_type":"preset","preset_id":"gone","target":{"kind":"node","identity":"gone"}}],
         \\"default_target":{"kind":"node","identity":"gone"}},
-        \\{"id":"a","enabled":true,"mode":7,"ipv6_mode":"mac","gate":{"ingress_mode":"on_demand"},
+        \\{"id":"a","enabled":true,"mode":7,"members":[{"id":"m1","enabled":true,"match_mode":"ip_mac","ip":"192.0.2.11","mac":"02:00:00:00:00:01","ipv6_mode":"mac"}],"gate":{"ingress_mode":"on_demand"},
         \\"rules":[{"id":"b_c","enabled":true,"match_type":"custom","port":"","network":"tcp",
         \\"custom_domains":["domain:ONE.TEST","domain:one.test"],"target":{"kind":"block"}},
         \\{"id":"set","enabled":true,"match_type":"preset","preset_id":"news","port":"","network":"tcp,udp","target":{"kind":"main"}},
@@ -642,7 +651,7 @@ test "plan routes: OR, C6, stable distinct tags and shared dual-stack projection
     try check("in_a", mixed.trees[1].inboundTag);
     const cards = doc.object.get("devices").?.array.items;
     try cards[0].object.put("enabled", .{ .bool = false });
-    try cards[1].object.put("match_mode", .{ .string = "mac" });
+    try cards[1].object.getPtr("members").?.array.items[0].object.put("match_mode", .{ .string = "mac" });
     const v6 = try compile(a, doc, try resolveFixture(a, doc), 7, true, true, false);
     try std.testing.expect(!v6.trees[0].ipv4 and v6.trees[0].ipv6);
     try std.testing.expectEqual(2, v6.dns.sets.len);
