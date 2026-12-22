@@ -288,9 +288,17 @@ pub fn scanIndexed(arena: Allocator, input: Value, doc: Value, directory: Direct
         .directory = directory,
         .catalog = try Catalog.init(arena, try required(input, "presets"), custom),
     };
-    // System probes and SOCKS depend on main even if all rules are fixed.
+    // System probes, SOCKS and active Xray device cards depend on main even
+    // when mainMode != 7.
+    var has_xray_device = false;
+    for (doc.object.get("devices").?.array.items) |card| {
+        if (card.object.get("enabled").?.bool and profile.number(card.object.get("mode").?) == 7) {
+            has_xray_device = true;
+            break;
+        }
+    }
     var main_status: Text = "inactive";
-    if (mode == 7) {
+    if (mode == 7 or has_xray_device) {
         var main = Reference{ .cardId = "", .ruleId = "", .kind = "main", .active = true };
         scan.directory.resolve(&main, "", "");
         main_status = @tagName(main.status);
@@ -303,7 +311,7 @@ pub fn scanIndexed(arena: Allocator, input: Value, doc: Value, directory: Direct
         const enabled = card.object.get("enabled").?.bool;
         const device_mode = profile.number(card.object.get("mode").?).?;
         if (enabled and device_mode != 0 and device_mode != 7 and eq(card.object.get("outbound_policy").?.string, "follow_shunt")) shared = true;
-        try scan.tree(card.object.get("id").?.string, card, card.object.get("gate").?, mode == 7 and enabled and device_mode == 7);
+        try scan.tree(card.object.get("id").?.string, card, card.object.get("gate").?, enabled and device_mode == 7);
     }
     try scan.tree("remaining_xray", doc.object.get("remaining_xray").?, doc.object.get("default_gate").?, mode == 7 and shared);
     return .{

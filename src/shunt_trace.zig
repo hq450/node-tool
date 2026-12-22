@@ -473,7 +473,7 @@ const Walk = struct {
         self.result.inboundTag = e.inboundTag;
         self.result.inboundPort = e.port;
         try self.step(try std.fmt.allocPrint(self.a, "进入 {s}，端口 {d}。", .{ e.inboundTag, e.port }));
-        if (self.plan.mainMode != 7) {
+        if (self.plan.routing.trees.len == 0 or eq(e.inboundTag, "redir-in")) {
             for (self.plan.outbounds) |node| {
                 if (eq(node.nodeId, self.plan.mainId)) {
                     try self.step("经当前代理核心走主节点。");
@@ -593,4 +593,137 @@ test "packet trace: active B06 tree, OR siblings and no guessed DAT, regexp or s
     try std.testing.expect((try trace(a, plan, q)).kernelAction == .direct);
     try q.object.put("port", .{ .integer = 0 });
     try std.testing.expectError(error.InvalidQuery, trace(a, plan, q));
+}
+
+test "all-mode xray cards and standalone pure-kernel transitions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const planner = @import("shunt_plan.zig");
+    const diff = @import("shunt_plan_diff.zig");
+    const auth = @import("shunt_confirmation.zig");
+
+    // 1) Mode 2 + TUIC main + 0 Xray cards -> pure kernel standalone (0 sidecars, current-core).
+    const pure_tuic = try json(a,
+        \\{"profiles":{"version":2,"rev":1,"updated_at":0,"blacklist_policy":"after_user_rules",
+        \\"devices":[],"default_acl_mode":"follow","default_gate":{"ports":"all","ingress_mode":"chnroute",
+        \\"udp":false,"quic_block":true,"custom_ports":"","legacy_udp_port_coupling":false},
+        \\"remaining_xray":{"rules":[],"default_target":{"kind":"main"},"outbound_order":[],"global_ack":false,"global_ack_digest":""}},
+        \\"mainMode":2,"proxyIpv6":false,"nodes":[
+        \\{"id":"1","identity":"tuic1","type":7,"shuntSupported":true},
+        \\{"id":"2","identity":"vless2","type":4,"shuntSupported":true}],
+        \\"mainId":"1","presets":[],"rulesetRev":"fixture",
+        \\"capabilities":{"ipv6Ready":false,"ipv6Deferred":false,"ipsetV6":false,"xtMacV4":true,"xtMacV6":false,
+        \\"isLite":false,"dnsPlan":"chinadns-ng","dnsGroupsUsed":0,"dnsGroupsMax":20,
+        \\"supportedSidecars":["ssr","anytls","tuic"],"unsupportedProtocols":["naive"]}}
+    );
+    const b_pure = try planner.build(a, pure_tuic);
+    const p_pure = &b_pure.compiled.plan;
+    try std.testing.expect(p_pure.ok);
+    try std.testing.expectEqual(@as(usize, 0), p_pure.sidecars.len);
+    try std.testing.expectEqual(@as(usize, 0), p_pure.resources.xrayCards);
+    try std.testing.expectEqual(@as(usize, 0), p_pure.routing.trees.len);
+    try std.testing.expectEqual(@as(usize, 1), p_pure.listeners.len);
+    try std.testing.expectEqualStrings("current-core", p_pure.listeners[0].protocol);
+
+    // 2) Mode 2 + TUIC main + 1 active Xray card -> mixed mode (Xray + TUIC sidecar, in_pc + redir-in).
+    const mixed_tuic = try json(a,
+        \\{"profiles":{"version":2,"rev":2,"updated_at":0,"blacklist_policy":"after_user_rules",
+        \\"devices":[{"id":"pc","name":"PC","enabled":true,"match_mode":"ip","ip":"192.168.7.10","mac":"",
+        \\"ipv6_mode":"skip","mode":7,"outbound_policy":"follow_shunt","port_slot":null,
+        \\"gate":{"ports":"all","ingress_mode":"chnroute","udp":false,"quic_block":true,"custom_ports":"","legacy_udp_port_coupling":false},
+        \\"rules":[{"id":"r1","enabled":true,"match_type":"custom","port":"","network":"tcp",
+        \\"custom_domains":["example.org"],"custom_ips":[],"target":{"kind":"node","node_id":"2","identity":"vless2"}}],
+        \\"default_target":{"kind":"main"},"outbound_order":[],"global_ack":false,"global_ack_digest":""}],
+        \\"default_acl_mode":"follow","default_gate":{"ports":"all","ingress_mode":"chnroute",
+        \\"udp":false,"quic_block":true,"custom_ports":"","legacy_udp_port_coupling":false},
+        \\"remaining_xray":{"rules":[],"default_target":{"kind":"main"},"outbound_order":[],"global_ack":false,"global_ack_digest":""}},
+        \\"mainMode":2,"proxyIpv6":false,"nodes":[
+        \\{"id":"1","identity":"tuic1","type":7,"shuntSupported":true},
+        \\{"id":"2","identity":"vless2","type":4,"shuntSupported":true}],
+        \\"mainId":"1","presets":[],"rulesetRev":"fixture",
+        \\"capabilities":{"ipv6Ready":false,"ipv6Deferred":false,"ipsetV6":false,"xtMacV4":true,"xtMacV6":false,
+        \\"isLite":false,"dnsPlan":"chinadns-ng","dnsGroupsUsed":0,"dnsGroupsMax":20,
+        \\"supportedSidecars":["ssr","anytls","tuic"],"unsupportedProtocols":["naive"]}}
+    );
+    const b_mixed = try planner.build(a, mixed_tuic);
+    const p_mixed = &b_mixed.compiled.plan;
+    try std.testing.expect(p_mixed.ok);
+    try std.testing.expectEqual(@as(usize, 1), p_mixed.resources.xrayCards);
+    try std.testing.expectEqual(@as(usize, 1), p_mixed.sidecars.len);
+    try std.testing.expectEqualStrings("tuic", p_mixed.sidecars[0].protocol);
+    try std.testing.expectEqual(@as(usize, 2), p_mixed.listeners.len);
+    try std.testing.expectEqualStrings("dokodemo-door", p_mixed.listeners[0].protocol);
+    try std.testing.expectEqual(@as(usize, 2), p_mixed.routing.trees.len);
+    try std.testing.expectEqualStrings("in_pc", p_mixed.routing.trees[0].inboundTag);
+    try std.testing.expectEqualStrings("redir-in", p_mixed.routing.trees[1].inboundTag);
+
+    // Trace PC vs remaining host under Mode 2 mixed.
+    const q_pc = try json(a,
+        \\{"family":"ipv4","ip":"192.168.7.10","domain":"example.org","destIp":"93.184.216.34","network":"tcp","port":443,"sets":[],"sniffed":true,
+        \\"xrayLists":{"whiteDomains":[],"whiteCidrs":[],"blackDomains":[],"blackCidrs":[]}}
+    );
+    const t_pc = try trace(a, p_mixed, q_pc);
+    try std.testing.expectEqualStrings("pc", t_pc.deviceId);
+    try std.testing.expectEqualStrings("proxy2", t_pc.outboundTag);
+    const q_other = try json(a,
+        \\{"family":"ipv4","ip":"192.168.7.99","domain":"example.org","destIp":"93.184.216.34","network":"tcp","port":443,"sets":[],"sniffed":true,
+        \\"xrayLists":{"whiteDomains":[],"whiteCidrs":[],"blackDomains":[],"blackCidrs":[]}}
+    );
+    const t_other = try trace(a, p_mixed, q_other);
+    try std.testing.expectEqualStrings("remaining_xray", t_other.deviceId);
+    try std.testing.expectEqualStrings("proxy1", t_other.outboundTag);
+
+    // 4) naiveStandaloneJson produces valid listen + percent-encoded proxy URL.
+    const naive_raw = try json(a,
+        \\{"type":6,"naive_prot":"https","naive_server":"nv.example.com","naive_port":"443","naive_user":"u@1","naive_pass":"p:w/d"}
+    );
+    const naive_cfg = try @import("main.zig").naiveStandaloneJson(a, naive_raw, 23456);
+    try std.testing.expectEqualStrings("socks://127.0.0.1:23456", naive_cfg.object.get("listen").?.string);
+    try std.testing.expectEqualStrings("https://u%401:p%3Aw%2Fd@nv.example.com:443", naive_cfg.object.get("proxy").?.string);
+
+    // Standalone <-> Xray+sidecar transitions must be Tier 4 in both directions.
+    const s_pure = try auth.stamp(a, pure_tuic, &b_pure.compiled);
+    const s_mixed = try auth.stamp(a, mixed_tuic, &b_mixed.compiled);
+    try std.testing.expectEqual(@as(u8, 4), (try diff.compare(a, &b_pure.compiled, &b_mixed.compiled, s_pure, s_mixed)).tier);
+    try std.testing.expectEqual(@as(u8, 4), (try diff.compare(a, &b_mixed.compiled, &b_pure.compiled, s_mixed, s_pure)).tier);
+
+    // 3) Mode 2 + NaiveProxy main: allowed standalone (0 Xray cards), blocked when Xray card added.
+    const pure_naive = try json(a,
+        \\{"profiles":{"version":2,"rev":1,"updated_at":0,"blacklist_policy":"after_user_rules",
+        \\"devices":[],"default_acl_mode":"follow","default_gate":{"ports":"all","ingress_mode":"chnroute",
+        \\"udp":false,"quic_block":true,"custom_ports":"","legacy_udp_port_coupling":false},
+        \\"remaining_xray":{"rules":[],"default_target":{"kind":"main"},"outbound_order":[],"global_ack":false,"global_ack_digest":""}},
+        \\"mainMode":2,"proxyIpv6":false,"nodes":[
+        \\{"id":"1","identity":"nv1","type":6,"shuntSupported":false},
+        \\{"id":"2","identity":"vless2","type":4,"shuntSupported":true}],
+        \\"mainId":"1","presets":[],"rulesetRev":"fixture",
+        \\"capabilities":{"ipv6Ready":false,"ipv6Deferred":false,"ipsetV6":false,"xtMacV4":true,"xtMacV6":false,
+        \\"isLite":false,"dnsPlan":"chinadns-ng","dnsGroupsUsed":0,"dnsGroupsMax":20,
+        \\"supportedSidecars":["ssr","anytls","tuic"],"unsupportedProtocols":["naive"]}}
+    );
+    const b_naive_pure = try planner.build(a, pure_naive);
+    try std.testing.expect(b_naive_pure.compiled.plan.ok);
+    try std.testing.expectEqual(@as(usize, 0), b_naive_pure.compiled.plan.sidecars.len);
+
+    const mixed_naive = try json(a,
+        \\{"profiles":{"version":2,"rev":2,"updated_at":0,"blacklist_policy":"after_user_rules",
+        \\"devices":[{"id":"pc","name":"PC","enabled":true,"match_mode":"ip","ip":"192.168.7.10","mac":"",
+        \\"ipv6_mode":"skip","mode":7,"outbound_policy":"follow_shunt","port_slot":null,
+        \\"gate":{"ports":"all","ingress_mode":"chnroute","udp":false,"quic_block":true,"custom_ports":"","legacy_udp_port_coupling":false},
+        \\"rules":[],"default_target":{"kind":"node","node_id":"2","identity":"vless2"},"outbound_order":[],"global_ack":false,"global_ack_digest":""}],
+        \\"default_acl_mode":"follow","default_gate":{"ports":"all","ingress_mode":"chnroute",
+        \\"udp":false,"quic_block":true,"custom_ports":"","legacy_udp_port_coupling":false},
+        \\"remaining_xray":{"rules":[],"default_target":{"kind":"main"},"outbound_order":[],"global_ack":false,"global_ack_digest":""}},
+        \\"mainMode":2,"proxyIpv6":false,"nodes":[
+        \\{"id":"1","identity":"nv1","type":6,"shuntSupported":false},
+        \\{"id":"2","identity":"vless2","type":4,"shuntSupported":true}],
+        \\"mainId":"1","presets":[],"rulesetRev":"fixture",
+        \\"capabilities":{"ipv6Ready":false,"ipv6Deferred":false,"ipsetV6":false,"xtMacV4":true,"xtMacV6":false,
+        \\"isLite":false,"dnsPlan":"chinadns-ng","dnsGroupsUsed":0,"dnsGroupsMax":20,
+        \\"supportedSidecars":["ssr","anytls","tuic"],"unsupportedProtocols":["naive"]}}
+    );
+    const b_naive_mixed = try planner.build(a, mixed_naive);
+    try std.testing.expect(!b_naive_mixed.compiled.plan.ok);
+    try std.testing.expectEqualStrings("unsupported_node", b_naive_mixed.compiled.plan.errors[0].code);
 }

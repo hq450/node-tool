@@ -97,8 +97,9 @@ const Builder = struct {
         // blanket port-53 rule would also capture unrelated device traffic.
         try self.add(.{ .ruleTag = "fss_socks_in", .inboundTag = &.{"socks-in"}, .outboundTag = self.main }, "__system__", "socks-in", "socks");
         try self.add(.{ .ruleTag = "fss_api_in", .inboundTag = &.{"api-in"}, .outboundTag = "api" }, "__system__", "api-in", "api");
-        if (p.mainMode != 7) {
-            // C3: no shared/dedicated trees while all mode-7 cards sleep.
+        const uses_xray = p.mainMode == 7 or p.resources.xrayCards > 0;
+        if (!uses_xray) {
+            // Pure kernel mode (no active mode-7 device cards).
             if (p.routing.trees.len != 0 or p.listeners.len > 1) return error.InvalidRoute;
             if (p.listeners.len != 0)
                 try self.add(.{ .ruleTag = "fss_current_main", .inboundTag = &.{"redir-in"}, .outboundTag = self.main }, "__system__", "redir-in", "main");
@@ -169,8 +170,9 @@ fn inbounds(a: Allocator, p: *const Plan) ![]const Value {
         .protocol = "dokodemo-door",
         .settings = .{ .address = "127.0.0.1" },
     });
+    const uses_xray = p.mainMode == 7 or p.resources.xrayCards > 0;
     for (p.listeners, rows[2..]) |l, *row| {
-        if (p.mainMode != 7) {
+        if (!uses_xray) {
             if (!l.tcp or !eq(l.inboundTag, "redir-in") or l.port != 3333 or !eq(l.protocol, "current-core")) return error.InvalidRoute;
         } else if (!l.tcp or !l.udp or !l.followRedirect or !l.routeOnly or !eq(l.protocol, "dokodemo-door")) return error.InvalidRoute;
         row.* = try valueOf(a, .{
@@ -240,9 +242,10 @@ pub fn verifyCompiled(a: Allocator, snapshot: Value, compiled: *const planner.Co
         try writer.writeByte('\n');
         return null;
     }
+    const uses_xray = p.mainMode == 7 or p.resources.xrayCards > 0;
     const non_shunt_ok = cold and p.outbounds.len >= 1 and eq(p.outbounds[0].nodeId, p.mainId) and
         (p.outbounds.len == 1 or (p.outbounds.len == 2 and eq(p.outbounds[0].protocol, "chain") and eq(p.outbounds[1].nodeId, p.outbounds[0].relayId)));
-    if (p.mainMode != 7 and !non_shunt_ok) return error.Inactive;
+    if (!uses_xray and !non_shunt_ok) return error.Inactive;
     // Release the canonical JSON scratch before rendering the three outputs.
     const plan_digest = blk: {
         var temp = std.heap.ArenaAllocator.init(std.heap.c_allocator);

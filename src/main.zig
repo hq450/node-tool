@@ -14,7 +14,7 @@ const shunt_ondemand = @import("shunt_ondemand.zig");
 const shunt_preview = @import("shunt_preview.zig");
 const ip_address = @import("ip_address.zig");
 
-const app_version = "0.1.59";
+const app_version = "0.1.60";
 const webtest_cache_gen_rev = "20261216_no_global_tfo";
 const shunt_cache_gen_rev = "20261221_tuic_eager";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
@@ -6066,6 +6066,56 @@ fn buildWebtestLeafNodeArtifactNative(allocator: std.mem.Allocator, node: NodeRe
         return try buildWebtestAnyTlsNative(allocator, node, node_dir, meta_dir, runtime_cfg, obfs_start_ports.get(node.id));
     }
     return false;
+}
+
+fn percentEncodeAlloc(a: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out = std.ArrayList(u8){};
+    const hex = "0123456789ABCDEF";
+    for (text) |c| {
+        const unreserved = std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~';
+        if (unreserved) {
+            try out.append(a, c);
+        } else {
+            try out.append(a, '%');
+            try out.append(a, hex[c >> 4]);
+            try out.append(a, hex[c & 0x0f]);
+        }
+    }
+    return try out.toOwnedSlice(a);
+}
+
+pub fn naiveStandaloneJson(a: std.mem.Allocator, raw: std.json.Value, port: u16) !std.json.Value {
+    if (raw != .object) return error.InvalidMaterial;
+    var row = try raw.object.cloneWithAllocator(a);
+    try normalizeLegacyB64Fields(a, &row, jsonScalarToText(a, row.get("_source")));
+    const prot_raw = jsonScalarToText(a, row.get("naive_prot"));
+    const prot = if (prot_raw.len == 0) "https" else prot_raw;
+    if (!std.mem.eql(u8, prot, "https") and !std.mem.eql(u8, prot, "quic")) return error.InvalidMaterial;
+    const host_1 = jsonScalarToText(a, row.get("naive_server"));
+    const host_raw = if (host_1.len != 0) host_1 else jsonScalarToText(a, row.get("server"));
+    const port_1 = jsonScalarToText(a, row.get("naive_port"));
+    const port_2 = if (port_1.len != 0) port_1 else jsonScalarToText(a, row.get("port"));
+    const port_raw = if (port_2.len != 0) port_2 else "443";
+    const user_raw = jsonScalarToText(a, row.get("naive_user"));
+    const pass_raw = jsonScalarToText(a, row.get("naive_pass"));
+    if (host_raw.len == 0 or port_raw.len == 0) return error.InvalidMaterial;
+    for (host_raw) |c| if (c <= 0x20 or c == '@' or c == '/' or c == '?' or c == '#') return error.InvalidMaterial;
+    for (user_raw) |c| if (c < 0x20 or c == 0x7f or c == ':') return error.InvalidMaterial;
+    for (pass_raw) |c| if (c < 0x20 or c == 0x7f) return error.InvalidMaterial;
+    const pnum = std.fmt.parseInt(u16, port_raw, 10) catch return error.InvalidMaterial;
+    if (pnum == 0) return error.InvalidMaterial;
+    const host = if (std.mem.indexOfScalar(u8, host_raw, ':') != null and host_raw[0] != '[')
+        try std.fmt.allocPrint(a, "[{s}]", .{host_raw})
+    else
+        host_raw;
+    const enc_user = try percentEncodeAlloc(a, user_raw);
+    const enc_pass = try percentEncodeAlloc(a, pass_raw);
+    const listen = try std.fmt.allocPrint(a, "socks://127.0.0.1:{d}", .{port});
+    const proxy = try std.fmt.allocPrint(a, "{s}://{s}:{s}@{s}:{d}", .{ prot, enc_user, enc_pass, host, pnum });
+    var obj = std.json.ObjectMap.init(a);
+    try obj.put("listen", .{ .string = listen });
+    try obj.put("proxy", .{ .string = proxy });
+    return .{ .object = obj };
 }
 
 pub fn shuntLeaf(a: std.mem.Allocator, raw: std.json.Value, port: ?u16) !ShuntMaterial {

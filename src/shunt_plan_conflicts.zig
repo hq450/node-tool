@@ -246,7 +246,7 @@ pub fn analyze(arena: Allocator, profiles: Value, main_mode: u8, v4mac: bool, v6
     var result: std.ArrayList(Conflict) = .empty;
     for (cards, 0..) |card, pos| {
         if (!card.object.get("enabled").?.bool) continue;
-        if (main_mode != 7 and profile.number(card.object.get("mode").?) == 7) continue;
+        _ = main_mode;
         const scope = try Scope.read(arena, card, v4mac, v6mac);
         if (!scope.v4 and !scope.v6) continue;
         scopes[pos] = scope;
@@ -276,7 +276,8 @@ test "unsigned IPv4 union spans both halves and ignores paused and dormant prefi
     try std.testing.expectEqualStrings("high", both[0].blockers[0].deviceId);
     try std.testing.expectEqualStrings("low", both[0].blockers[1].deviceId);
     const one = try analyze(a, doc, 2, true, true);
-    try std.testing.expectEqualStrings("partial_overlap", one[0].kind);
+    try std.testing.expectEqual(1, one.len);
+    try std.testing.expectEqualStrings("full_shadow", one[0].kind);
 }
 
 test "real joint bindings and independent family capability" {

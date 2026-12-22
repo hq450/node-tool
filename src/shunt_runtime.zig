@@ -149,7 +149,16 @@ fn compile(a: Allocator, input: Value, output: Text, bins: Text, dat: ?Text, wri
     if (p.xrayListsDigest.len == 0) return error.InvalidMaterial;
     if (p.resources.ssr > (if (@sizeOf(usize) == 4) @as(usize, 2) else 3) or
         p.resources.tuic > (if (@sizeOf(usize) == 4) @as(usize, 1) else 2)) return error.AbiQuota;
-    try executable(a, bins, "xray");
+    const uses_xray_shunt = p.mainMode == 7 or p.resources.xrayCards > 0;
+    const main_proto: Text = if (p.outbounds.len >= 1 and eq(p.outbounds[0].nodeId, p.mainId)) p.outbounds[0].protocol else "";
+    const is_standalone = !uses_xray_shunt and (eq(main_proto, "ssr") or eq(main_proto, "tuic") or eq(main_proto, "anytls") or eq(main_proto, "naive"));
+    const standalone_bin: Text = if (eq(main_proto, "ssr")) "rss-local" else if (eq(main_proto, "tuic")) "tuic-client" else if (eq(main_proto, "anytls")) "anytls-zig" else if (eq(main_proto, "naive")) "naive" else "";
+    if (is_standalone) {
+        try executable(a, bins, standalone_bin);
+        if (p.listeners.len > 0) try executable(a, bins, "ipt2socks");
+    } else {
+        try executable(a, bins, "xray");
+    }
     var nodes: std.StringHashMapUnmanaged(*Value) = .empty;
     for (snap.object.get("nodes").?.array.items) |*row| try nodes.put(a, get(row.*, "id"), row);
     var groups: std.StringArrayHashMapUnmanaged(Group) = .empty;
@@ -194,26 +203,53 @@ fn compile(a: Allocator, input: Value, output: Text, bins: Text, dat: ?Text, wri
         try exports.append(a, .{ .name = g.config, .bytes = config });
     }
     var rendered = std.json.Array.init(a);
+    var standalone_bytes: Text = "";
     const bound = try a.dupe(@import("shunt_plan_outbounds.zig").Outbound, p.outbounds);
-    for (bound) |*o| {
-        const row = nodes.get(o.nodeId).?;
-        const chain_node = eq(o.protocol, "chain");
-        const id = if (chain_node) o.landingId else o.nodeId;
-        const record = nodes.get(id) orelse return error.InvalidChain;
-        if (chain_node) {
-            for ([_]Text{ "chain_relay_identity", "chain_landing_identity" }) |k| {
-                if ((try ctx.read(row.*, k, "")).len == 0) return error.InvalidChain;
+    if (is_standalone) {
+        if (bound.len != 1) return error.InvalidMaterial;
+        const main_row = nodes.get(bound[0].nodeId).?;
+        if (eq(main_proto, "naive")) {
+            const naive_val = try main.naiveStandaloneJson(a, main_row.*, p.system.socksPort);
+            standalone_bytes = try json(a, naive_val);
+            bound[0].configDigest = try migration.canonicalDigest(a, naive_val);
+        } else {
+            const material = try main.shuntLeaf(a, main_row.*, p.system.socksPort);
+            const helper_val = material.helper orelse return error.InvalidMaterial;
+            if (eq(main_proto, "anytls")) {
+                var arr = std.json.Array.init(a);
+                try arr.append(helper_val);
+                var wrap = std.json.ObjectMap.init(a);
+                try wrap.put("endpoints", .{ .array = arr });
+                const wrap_val = Value{ .object = wrap };
+                standalone_bytes = try json(a, wrap_val);
+                bound[0].configDigest = try migration.canonicalDigest(a, wrap_val);
+            } else {
+                standalone_bytes = try json(a, helper_val);
+                bound[0].configDigest = try migration.canonicalDigest(a, helper_val);
             }
-            const relay = nodes.get(o.relayId) orelse return error.InvalidChain;
-            if (main.effectiveEndpointValue(a, relay.*).server.len == 0 or main.effectiveEndpointValue(a, record.*).server.len == 0) return error.InvalidChain;
         }
-        const leaf = try leaves.getOrPut(a, id);
-        if (!leaf.found_existing) leaf.value_ptr.* = (try main.shuntLeaf(a, record.*, null)).outbound.?;
-        const item = if (chain_node) try chain(a, leaf.value_ptr.*, o.tag, o.relayId) else leaf.value_ptr.*;
-        if (!eq(try ctx.read(item, "tag", ""), o.tag)) return error.InvalidMaterial;
-        o.configDigest = try migration.canonicalDigest(a, item);
-        try row.object.put("configDigest", .{ .string = o.configDigest });
-        try rendered.append(item);
+        try main_row.object.put("configDigest", .{ .string = bound[0].configDigest });
+    } else {
+        for (bound) |*o| {
+            const row = nodes.get(o.nodeId).?;
+            const chain_node = eq(o.protocol, "chain");
+            const id = if (chain_node) o.landingId else o.nodeId;
+            const record = nodes.get(id) orelse return error.InvalidChain;
+            if (chain_node) {
+                for ([_]Text{ "chain_relay_identity", "chain_landing_identity" }) |k| {
+                    if ((try ctx.read(row.*, k, "")).len == 0) return error.InvalidChain;
+                }
+                const relay = nodes.get(o.relayId) orelse return error.InvalidChain;
+                if (main.effectiveEndpointValue(a, relay.*).server.len == 0 or main.effectiveEndpointValue(a, record.*).server.len == 0) return error.InvalidChain;
+            }
+            const leaf = try leaves.getOrPut(a, id);
+            if (!leaf.found_existing) leaf.value_ptr.* = (try main.shuntLeaf(a, record.*, null)).outbound.?;
+            const item = if (chain_node) try chain(a, leaf.value_ptr.*, o.tag, o.relayId) else leaf.value_ptr.*;
+            if (!eq(try ctx.read(item, "tag", ""), o.tag)) return error.InvalidMaterial;
+            o.configDigest = try migration.canonicalDigest(a, item);
+            try row.object.put("configDigest", .{ .string = o.configDigest });
+            try rendered.append(item);
+        }
     }
     // configDigest is an output of leaf materialization. Its only field
     // in a native plan is Outbound.configDigest. Migration evidence also
@@ -234,9 +270,33 @@ fn compile(a: Allocator, input: Value, output: Text, bins: Text, dat: ?Text, wri
     const request_digest = if (dat) |assets| blk: {
         const ingress = try ctx.required(input, "ingress");
         const verified = try xray.verifyCompiled(a, snap, &compiled, writer, true) orelse return false;
-        var cold = try xray.renderVerified(a, verified, try ctx.required(snap, "xrayLists"), .{ .array = rendered });
-        cold[2].name = "cold.receipt";
-        try exports.appendSlice(a, &cold);
+        if (is_standalone) {
+            const has_redir = final.listeners.len > 0;
+            try exports.append(a, .{ .name = "standalone.json", .bytes = standalone_bytes });
+            try exports.append(a, .{
+                .name = "core.json",
+                .bytes = try json(a, .{
+                    .mode = "standalone",
+                    .protocol = main_proto,
+                    .binary = standalone_bin,
+                    .nodeId = final.mainId,
+                    .config = "standalone.json",
+                    .socksPort = final.system.socksPort,
+                    .redirPort = if (has_redir) final.listeners[0].port else @as(u16, 0),
+                    .udp = if (has_redir) final.listeners[0].udp else false,
+                    .ipv6 = if (has_redir) final.listeners[0].ipv6 else false,
+                }),
+            });
+            try exports.append(a, .{
+                .name = "cold.receipt",
+                .bytes = try json(a, .{ .ok = true, .mode = "standalone", .planDigest = verified.plan_digest, .rules = @as(usize, 0), .outbounds = @as(usize, 1) }),
+            });
+        } else {
+            try exports.append(a, .{ .name = "core.json", .bytes = try json(a, .{ .mode = "xray" }) });
+            var cold = try xray.renderVerified(a, verified, try ctx.required(snap, "xrayLists"), .{ .array = rendered });
+            cold[2].name = "cold.receipt";
+            try exports.appendSlice(a, &cold);
+        }
         try dual.appendIngress(a, verified, ingress, &exports);
         var od = try ondemand.renderPlan(a, &final, verified.plan_digest, bins, assets);
         od[7].name = "ondemand.receipt";
@@ -251,6 +311,7 @@ fn compile(a: Allocator, input: Value, output: Text, bins: Text, dat: ?Text, wri
     const summary = try json(a, .{
         .ok = true,
         .version = 1,
+        .standalone = is_standalone,
         .groups = groups.values(),
         .outbounds = final.outbounds.len,
         .processes = final.resources.sidecarProcesses,

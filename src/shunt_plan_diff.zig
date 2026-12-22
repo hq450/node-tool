@@ -397,9 +397,12 @@ pub fn compare(a: Allocator, running: *const compiled.Compiled, candidate: *cons
         try devices.append(a, deleted);
     }
     const mode_changed = left.mainMode != right.mainMode;
-    const non_xray_main = !mode_changed and left.mainMode != 7 and actions.main and (!xrayNativeMain(left) or !xrayNativeMain(right));
+    const uses_xray_left = left.mainMode == 7 or left.resources.xrayCards > 0;
+    const uses_xray_right = right.mainMode == 7 or right.resources.xrayCards > 0;
+    const core_kind_changed = (uses_xray_left != uses_xray_right) and (!xrayNativeMain(left) or !xrayNativeMain(right));
+    const non_xray_main = !mode_changed and !uses_xray_right and (actions.main or actions.endpoints) and (!xrayNativeMain(left) or !xrayNativeMain(right));
     const sidecar_cold = actions.sidecars and sidecarNeedsCold(left, right, l.helpers, r.helpers);
-    const tier = actions.tier(mode_changed or non_xray_main or sidecar_cold);
+    const tier = actions.tier(mode_changed or core_kind_changed or non_xray_main or sidecar_cold);
     if (tier != 0 and devices.items.len == 0) try devices.append(a, .{
         .id = "__system__",
         .name = "系统服务",

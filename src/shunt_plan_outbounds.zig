@@ -175,12 +175,13 @@ pub fn collect(a: Allocator, input: Value, mode: u8, caps: ctx.Capabilities, dir
     const main = ctx.get(input, "mainId");
     const system = Owner{ .deviceId = "__main__", .ruleId = "__main__", .role = "system" };
     try d.add(main, system);
+    const uses_xray = mode == 7 or projection.xrayCards > 0;
     if (d.nodes.get(main)) |n| {
         const udp = !eq(protocol(n), "naive") and !(eq(protocol(n), "ss") and eq(try ctx.read(n, "ss_obfs", ""), "tls"));
         if (!udp and (projection.ipv4.requiresUdpRoute or projection.ipv6.requiresUdpRoute))
             try log.fail(.{ .code = "udp_unsupported", .nodeId = main, .message = "主节点不支持已请求的 UDP 转发。" });
         for (projection.listeners) |listener| {
-            if (mode != 7 or eq(listener.inboundTag, "direct-main-in")) {
+            if (eq(listener.inboundTag, "redir-in") or eq(listener.inboundTag, "direct-main-in")) {
                 for (listener.owners) |owner| try d.add(main, .{ .deviceId = owner, .ruleId = "__main__", .role = "main" });
             }
         }
@@ -207,7 +208,7 @@ pub fn collect(a: Allocator, input: Value, mode: u8, caps: ctx.Capabilities, dir
         const id = ctx.get(n, "id");
         const proto = protocol(n);
         const tag = try std.mem.concat(a, u8, &.{ "proxy", id });
-        try d.checkNode(n, mode == 7 or !eq(main, id));
+        try d.checkNode(n, uses_xray or !eq(main, id));
         out.* = .{
             .nodeId = id,
             .identity = try ctx.read(n, "identity", ""),
@@ -218,7 +219,7 @@ pub fn collect(a: Allocator, input: Value, mode: u8, caps: ctx.Capabilities, dir
             .relayId = target.relay,
             .landingId = target.landing,
         };
-        if (mode != 7 and eq(main, id)) continue;
+        if (!uses_xray and eq(main, id)) continue;
         if (eq(proto, "anytls")) anytls += 1 else if (eq(proto, "tuic")) tuic += 1 else if (eq(proto, "ssr")) ssr += 1 else continue;
         if (!ctx.includes(caps.supportedSidecars, proto)) try log.fail(.{
             .code = "sidecar_unavailable",

@@ -155,7 +155,6 @@ fn protection(card: Value, available: bool) Text {
 pub fn risks(a: Allocator, compiled: *const plan.Compiled, input: Value, current: Stamp, log: *ctx.Log) ![]const Risk {
     const doc = compiled.document;
     const p = &compiled.plan;
-    if (p.mainMode != 7) return &.{};
     const available = try cnAvailable(a, input);
     var output: std.ArrayList(Risk) = .empty;
     // No acknowledgement, clock, display order or human labels in the
@@ -167,7 +166,7 @@ pub fn risks(a: Allocator, compiled: *const plan.Compiled, input: Value, current
     for (0..cards.len + 1) |i| {
         const fallback = i == cards.len;
         if (fallback) {
-            if (p.defaultAclMode != .string) continue;
+            if (p.mainMode != 7 or p.defaultAclMode != .string) continue;
         } else {
             const d = p.devices[i];
             if (d.state != .active) continue;

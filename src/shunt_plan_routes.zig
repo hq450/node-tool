@@ -433,7 +433,15 @@ const Builder = struct {
 /// Inputs borrow the same request arena. Only the B03 main tag is ordered:
 /// it is registered first, even if no rule references the main node.
 pub fn compile(a: Allocator, profiles: Value, resolved: resolver.Report, main_mode: u8, ipv6: bool, v6mac: bool, v4mac: bool) !Result {
-    if (main_mode != 7) return .{};
+    const cards = profiles.object.get("devices").?.array.items;
+    var has_xray = false;
+    for (cards) |c| {
+        if (c.object.get("enabled").?.bool and profile.number(c.object.get("mode").?) == 7) {
+            has_xray = true;
+            break;
+        }
+    }
+    if (main_mode != 7 and !has_xray) return .{};
     if (!resolved.ok or !eq(resolved.mainStatus, "exact") or resolved.physicalTags.len == 0) return error.InvalidResolution;
     var b = Builder{
         .a = a,
@@ -451,14 +459,16 @@ pub fn compile(a: Allocator, profiles: Value, resolved: resolver.Report, main_mo
 
     const default_gate = profiles.object.get("default_gate").?;
     const follows = profiles.object.get("default_acl_mode").? == .string;
-    const cards = profiles.object.get("devices").?.array.items;
     var pinned: std.ArrayList(Text) = .empty;
     var shared: std.ArrayList(Text) = .empty;
+    var redir: std.ArrayList(Text) = .empty;
     var pin4 = false;
     var pin6 = false;
-    var shared4 = follows;
-    var shared6 = ipv6 and follows;
-    b.pool4 = follows and onDemand(default_gate);
+    var redir4 = main_mode != 7 and follows;
+    var redir6 = main_mode != 7 and ipv6 and follows;
+    var shared4 = main_mode == 7 and follows;
+    var shared6 = main_mode == 7 and ipv6 and follows;
+    b.pool4 = main_mode == 7 and follows and onDemand(default_gate);
     b.pool6 = shared6 and onDemand(default_gate);
     // Determine consumers first. Even a v4-only contributor's hostname can
     // fill the shared v6 set when another on-demand entrance supports v6.
@@ -473,7 +483,11 @@ pub fn compile(a: Allocator, profiles: Value, resolved: resolver.Report, main_mo
                 b.pool6 = b.pool6 or v6;
             }
         } else if (mode != 0) {
-            if (eq(get(c, "outbound_policy"), "follow_shunt")) {
+            if (main_mode != 7) {
+                try redir.append(a, get(c, "id"));
+                redir4 = redir4 or v4;
+                redir6 = redir6 or v6;
+            } else if (eq(get(c, "outbound_policy"), "follow_shunt")) {
                 try shared.append(a, get(c, "id"));
                 shared4 = shared4 or v4;
                 shared6 = shared6 or v6;
@@ -498,25 +512,38 @@ pub fn compile(a: Allocator, profiles: Value, resolved: resolver.Report, main_mo
             .exposesGate = true,
         }, c);
     }
-    if (follows) try shared.append(a, remaining);
-    if (shared.items.len > 0) try b.addTree(.{
-        .cardId = remaining,
-        .inboundTag = "tproxy-in",
-        .owners = shared.items,
-        .ipv4 = shared4,
-        .ipv6 = shared6,
-        .ondemand = onDemand(default_gate),
-        .exposesGate = follows,
-    }, profiles.object.get("remaining_xray").?);
-    if (pinned.items.len > 0) try b.addTree(.{
-        .cardId = "__main__",
-        .inboundTag = "direct-main-in",
-        .owners = pinned.items,
-        .ipv4 = pin4,
-        .ipv6 = pin6,
-        .ondemand = false,
-        .exposesGate = false,
-    }, null);
+    if (main_mode == 7) {
+        if (follows) try shared.append(a, remaining);
+        if (shared.items.len > 0) try b.addTree(.{
+            .cardId = remaining,
+            .inboundTag = "tproxy-in",
+            .owners = shared.items,
+            .ipv4 = shared4,
+            .ipv6 = shared6,
+            .ondemand = onDemand(default_gate),
+            .exposesGate = follows,
+        }, profiles.object.get("remaining_xray").?);
+        if (pinned.items.len > 0) try b.addTree(.{
+            .cardId = "__main__",
+            .inboundTag = "direct-main-in",
+            .owners = pinned.items,
+            .ipv4 = pin4,
+            .ipv6 = pin6,
+            .ondemand = false,
+            .exposesGate = false,
+        }, null);
+    } else {
+        if (follows) try redir.append(a, remaining);
+        if (redir.items.len > 0) try b.addTree(.{
+            .cardId = "__main__",
+            .inboundTag = "redir-in",
+            .owners = redir.items,
+            .ipv4 = redir4,
+            .ipv6 = redir6,
+            .ondemand = false,
+            .exposesGate = false,
+        }, null);
+    }
     return b.finish();
 }
 
@@ -607,7 +634,12 @@ test "plan routes: OR, C6, stable distinct tags and shared dual-stack projection
     try std.testing.expectEqual(2, single.dns.static.len);
     try std.testing.expect(!single.dns.dynamic[0].ipv6);
     try std.testing.expect(single.dns.filterOnDemandAAAA and !result.dns.filterOnDemandAAAA);
-    try std.testing.expectEqual(0, (try compile(a, doc, refs, 2, true, true, true)).trees.len);
+    // Mode 2 with active mode-7 device cards now compiles those device trees
+    // (default_acl_mode=0 here so no redir-in tree is emitted).
+    const mixed = try compile(a, doc, refs, 2, true, true, true);
+    try std.testing.expectEqual(2, mixed.trees.len);
+    try check("in_a_b", mixed.trees[0].inboundTag);
+    try check("in_a", mixed.trees[1].inboundTag);
     const cards = doc.object.get("devices").?.array.items;
     try cards[0].object.put("enabled", .{ .bool = false });
     try cards[1].object.put("match_mode", .{ .string = "mac" });

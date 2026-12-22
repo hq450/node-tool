@@ -211,9 +211,9 @@ const Builder = struct {
         const fwd = mode != 0;
         const pin = !fallback and mode != 7 and eq(get(card, "outbound_policy"), "pin_main");
         const dedicated = !fallback and mode == 7;
-        const tag: Text = if (!fwd) "" else if (self.main != 7) "redir-in" else if (dedicated)
+        const tag: Text = if (!fwd) "" else if (dedicated)
             try std.mem.concat(self.a, u8, &.{ "in_", id })
-        else if (pin) "direct-main-in" else "tproxy-in";
+        else if (self.main != 7) "redir-in" else if (pin) "direct-main-in" else "tproxy-in";
         const port: u16 = if (!fwd) 0 else if (dedicated) self.slots.byId.get(id).?.port orelse 0 else if (eq(tag, "direct-main-in")) 3335 else 3333;
         if (port != 0) {
             const item = try self.groups.getOrPut(self.a, tag);
@@ -286,8 +286,8 @@ pub fn project(a: Allocator, input: Value, doc: Value, main: u8, caps: Capabilit
     for (cards, devices) |card, *d| {
         const mode: u8 = @intCast(profile.number(card.object.get("mode").?).?);
         const paused = !card.object.get("enabled").?.bool;
-        const dormant = mode == 7 and main != 7;
-        const active = !paused and !dormant;
+        const dormant = false;
+        const active = !paused;
         const id = get(card, "id");
         const v4 = active and (eq(get(card, "match_mode"), "ip") or caps.xtMacV4);
         const wants6 = active and eq(get(card, "ipv6_mode"), "mac");
@@ -328,6 +328,7 @@ pub fn project(a: Allocator, input: Value, doc: Value, main: u8, caps: Capabilit
         .code = "udp_route_unavailable",
         .message = "IPv4 UDP 需要 TPROXY 和策略路由，当前能力不足。",
     });
+    const uses_xray = main == 7 or dedicated > 0;
     const listeners = try a.alloc(Listener, b.groups.count());
     var fds: usize = 0;
     for (b.groups.values(), listeners) |group, *listener| {
@@ -339,10 +340,10 @@ pub fn project(a: Allocator, input: Value, doc: Value, main: u8, caps: Capabilit
             .owners = group.owners.items,
             .ipv4 = group.ipv4,
             .ipv6 = group.ipv6,
-            .udp = main == 7 or v4.requiresUdpRoute or v6.requiresUdpRoute,
-            .routeOnly = main == 7,
-            .followRedirect = main == 7,
-            .protocol = if (main == 7) "dokodemo-door" else "current-core",
+            .udp = uses_xray or v4.requiresUdpRoute or v6.requiresUdpRoute,
+            .routeOnly = uses_xray,
+            .followRedirect = uses_xray,
+            .protocol = if (uses_xray) "dokodemo-door" else "current-core",
         };
         fds += if (listener.udp) @as(usize, 2) else 1;
     }
