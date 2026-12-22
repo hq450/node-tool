@@ -8,6 +8,7 @@ const ctx = @import("shunt_plan_context.zig");
 const kernel = @import("shunt_plan_kernel.zig");
 const fields = @import("shunt_fields.zig");
 const outbound = @import("shunt_plan_outbounds.zig");
+const groups_mod = @import("shunt_groups.zig");
 const routes = @import("shunt_plan_routes.zig");
 const conflicts = @import("shunt_plan_conflicts.zig");
 const Allocator = ctx.Allocator;
@@ -44,6 +45,8 @@ pub const Resources = struct {
     lowerBound: bool,
     routingEntries: usize,
     targets: usize,
+    nodeGroups: usize = 0,
+    activeGroups: usize = 0,
     sidecars: usize,
     sidecarProcesses: usize,
     ssr: usize,
@@ -64,6 +67,7 @@ pub const Resources = struct {
         try log.quota("maxRules", r.logicalRules, lim.maxRules);
         try log.quota("maxPhysicalRules", r.physicalRules, lim.maxPhysicalRules);
         try log.quota("maxTargets", r.targets, lim.maxTargets);
+        try log.quota("maxGroups", r.nodeGroups, lim.maxGroups);
         try log.quota("maxSidecars", r.sidecars, lim.maxSidecars);
         try log.quota("maxSidecarProcesses", r.sidecarProcesses, lim.maxSidecarProcesses);
         try log.quota("maxTuic", r.tuic, lim.maxTuic);
@@ -86,6 +90,9 @@ pub const Plan = struct {
     rulesetRev: Text,
     mainMode: u8,
     mainId: Text,
+    mainTargetKind: Text = "main",
+    mainGroupId: Text = "",
+    mainOutboundTag: Text = "",
     proxyIpv6: bool,
     blacklistPolicy: Text,
     xrayListsDigest: Text = "",
@@ -100,6 +107,9 @@ pub const Plan = struct {
     references: resolver.Report,
     outbounds: []const outbound.Outbound,
     sidecars: []const outbound.Sidecar,
+    nodeGroups: []const groups_mod.ResolvedGroup = &.{},
+    activeGroups: usize = 0,
+    observatory: groups_mod.Observatory = .{},
     routingCompiled: bool,
     routing: routes.Result,
     dnsFilterAAAA: bool,
@@ -211,7 +221,8 @@ fn compilePlan(a: Allocator, input: Value, doc: Value) !Plan {
     const directory = try resolver.Directory.init(a, input);
     const refs = try resolver.scanIndexed(a, input, k.effective, directory);
     try checkRefs(refs, &log);
-    const inventory = try outbound.collect(a, input, main, caps, &directory, refs, k, &log);
+    const grp = try groups_mod.resolveAll(a, input, k.effective, main, caps, limits, &directory, &log);
+    const inventory = try outbound.collect(a, input, main, caps, &directory, refs, k, grp, &log);
     const overlaps = try conflicts.analyze(a, doc, main, caps.xtMacV4, six and caps.xtMacV6);
     for (overlaps) |c| try log.warn(.{
         .code = c.kind,
@@ -247,6 +258,8 @@ fn compilePlan(a: Allocator, input: Value, doc: Value) !Plan {
         .physicalRules = demand.physicalRules,
         .routingEntries = routing.totalEntries,
         .targets = inventory.outbounds.len,
+        .nodeGroups = grp.groups.len,
+        .activeGroups = grp.activeCount,
         .sidecars = inventory.sidecars.len,
         .sidecarProcesses = inventory.processes,
         .ssr = inventory.ssr,
@@ -269,6 +282,9 @@ fn compilePlan(a: Allocator, input: Value, doc: Value) !Plan {
         .rulesetRev = refs.rulesetRev,
         .mainMode = main,
         .mainId = ctx.get(input, "mainId"),
+        .mainTargetKind = grp.mainTargetKind,
+        .mainGroupId = grp.mainGroupId,
+        .mainOutboundTag = grp.mainOutboundTag,
         .proxyIpv6 = ipv6.bool,
         .blacklistPolicy = ctx.get(doc, "blacklist_policy"),
         .xrayListsDigest = try listsDigest(a, input.object.get("xrayLists")),
@@ -282,6 +298,9 @@ fn compilePlan(a: Allocator, input: Value, doc: Value) !Plan {
         .references = refs,
         .outbounds = inventory.outbounds,
         .sidecars = inventory.sidecars,
+        .nodeGroups = grp.groups,
+        .activeGroups = grp.activeCount,
+        .observatory = grp.observatory,
         .routingCompiled = refs.ok,
         .routing = routing,
         .dnsFilterAAAA = !six,
@@ -342,5 +361,7 @@ test {
     _ = routes;
     _ = kernel;
     _ = outbound;
+    _ = groups_mod;
+    _ = @import("shunt_regex.zig");
     _ = ctx;
 }

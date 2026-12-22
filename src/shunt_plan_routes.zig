@@ -450,7 +450,15 @@ pub fn compile(a: Allocator, profiles: Value, resolved: resolver.Report, main_mo
             break;
         }
     }
-    if (main_mode != 7 and !has_xray) return .{};
+    var has_main_group = false;
+    if (profiles.object.get("main_target")) |mt| {
+        if (mt == .object) {
+            if (mt.object.get("kind")) |kv| {
+                if (kv == .string and eq(kv.string, "group")) has_main_group = true;
+            }
+        }
+    }
+    if (main_mode != 7 and !has_xray and !has_main_group) return .{};
     if (!resolved.ok or !eq(resolved.mainStatus, "exact") or resolved.physicalTags.len == 0) return error.InvalidResolution;
     var b = Builder{
         .a = a,

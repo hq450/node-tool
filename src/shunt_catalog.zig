@@ -174,6 +174,32 @@ fn rotateTarget(t: *Value, id: Text, new_id: Text, was: Text, now: Text) !void {
         }
     }
 }
+fn rotateMember(m: *Value, id: Text, new_id: Text, was: Text, now: Text) !void {
+    if (m.* != .object) return;
+    if (eq(try read(m.*, "identity", ""), was)) {
+        const cur_id = try read(m.*, "node_id", "");
+        if (cur_id.len == 0 or eq(cur_id, id)) {
+            try m.object.put("identity", .{ .string = now });
+            if (new_id.len != 0) try m.object.put("node_id", .{ .string = new_id });
+        }
+    }
+}
+fn rotateGroups(doc: *Value, id: Text, new_id: Text, was: Text, now: Text) !void {
+    const gv = doc.object.getPtr("node_groups") orelse return;
+    if (gv.* != .array) return;
+    for (gv.array.items) |*g| {
+        if (g.* != .object) continue;
+        if (g.object.getPtr("members")) |mv| if (mv.* == .array) {
+            for (mv.array.items) |*m| try rotateMember(m, id, new_id, was, now);
+        };
+        if (g.object.getPtr("pinned_members")) |pmv| if (pmv.* == .array) {
+            for (pmv.array.items) |*m| try rotateMember(m, id, new_id, was, now);
+        };
+        if (g.object.getPtr("fallback_target")) |ft| if (ft.* == .object) {
+            try rotateTarget(ft, id, new_id, was, now);
+        };
+    }
+}
 fn rotateTree(a: Allocator, t: *Value, id: Text, new_id: Text, was: Text, now: Text) !void {
     for (t.object.getPtr("rules").?.array.items) |*rule| try rotateTarget(rule.object.getPtr("target").?, id, new_id, was, now);
     try rotateTarget(t.object.getPtr("default_target").?, id, new_id, was, now);
@@ -232,6 +258,7 @@ fn rotate(a: Allocator, doc: *Value, snap: *Value, old: Value, dir: refs.Directo
         if (eq(main, id)) ident.* = after;
         for (doc.object.getPtr("devices").?.array.items) |*card| try rotateTree(a, card, id, new_id, before, after);
         try rotateTree(a, doc.object.getPtr("remaining_xray").?, id, new_id, before, after);
+        try rotateGroups(doc, id, new_id, before, after);
         for (snap.object.getPtr("nodes").?.array.items) |*dep| {
             if (profile.number(try required(dep.*, "type")) != 10) continue;
             inline for (.{ "relay", "landing" }) |role| {

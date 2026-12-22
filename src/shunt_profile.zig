@@ -14,11 +14,15 @@ pub const version = 2;
 pub const max_input = 16 * 1024 * 1024;
 const max_depth = 32;
 const max_safe_integer = 9007199254740991;
-const reserved = [_]Text{ "remaining", "remaining_xray", "default_kernel", "__default__", "__main__", "__blacklist__", "__ondemand_direct__" };
+const reserved = [_]Text{ "remaining", "remaining_xray", "default_kernel", "__default__", "__main__", "__blacklist__", "__ondemand_direct__", "__group__" };
 const tree_keys = [_]Text{ "rules", "default_target", "outbound_order", "global_ack", "global_ack_digest" };
 const member_keys = [_]Text{ "id", "label", "enabled", "match_mode", "ip", "mac", "mac_hint", "ipv6_mode" };
 const device_keys = tree_keys ++ [_]Text{ "id", "enabled", "name", "icon", "mode", "members", "outbound_policy", "gate", "port_slot" };
 const rule_keys = [_]Text{ "id", "enabled", "name", "match_type", "preset_id", "custom_domains", "custom_ips", "protocol", "network", "port", "target" };
+const group_keys = [_]Text{ "id", "name", "enabled", "strategy", "source_mode", "members", "pinned_members", "selector", "probe", "fallback_mode", "fallback_target" };
+const group_member_keys = [_]Text{ "node_id", "identity", "label_snapshot" };
+const group_selector_keys = [_]Text{ "groups", "include_regex", "exclude_regex", "protocols", "max_members" };
+const group_probe_keys = [_]Text{ "url", "interval_sec", "timeout_ms", "sampling" };
 const protocols = [_]Text{ "bittorrent", "quic", "tls", "http" };
 
 pub const Status = enum { ok, not_initialized, empty, corrupted, future_schema, @"error" };
@@ -99,6 +103,7 @@ pub fn positiveId(s: Text) bool {
 
 fn orderKey(s: Text) bool {
     if (oneOf(s, &.{ "direct", "block", "main" })) return true;
+    if (std.mem.startsWith(u8, s, "group:")) return validId(s[6..]);
     if (!std.mem.startsWith(u8, s, "node:")) return false;
     const rest = s[5..];
     if (std.mem.indexOfScalar(u8, rest, '@')) |at| {
@@ -187,7 +192,14 @@ const Validator = struct {
 
     fn target(self: *Validator, t: Value, base: Text) !void {
         if (t != .object) return self.invalid(base, "", "type", "需要出站对象");
-        const kind = try self.choice(t, base, "kind", &.{ "direct", "main", "block", "node" });
+        const kind = try self.choice(t, base, "kind", &.{ "direct", "main", "block", "node", "group" });
+        if (eq(kind, "group")) {
+            try self.object(t, base, &.{ "kind", "group_id", "label_snapshot" });
+            const gid = try self.text(t, base, "group_id", true);
+            if (!validId(gid)) return self.invalid(base, "group_id", "invalid_id", "节点分组 ID 无效");
+            _ = try self.text(t, base, "label_snapshot", false);
+            return;
+        }
         if (!eq(kind, "node")) return self.object(t, base, &.{"kind"});
         try self.object(t, base, &.{ "kind", "node_id", "identity", "label_snapshot" });
         const raw = t.object.get("node_id") orelse .null;
@@ -198,6 +210,80 @@ const Validator = struct {
             return self.invalid(base, "node_id", "invalid_target", "节点编号须为正整数字符串");
         if (id.len == 0 and trim(identity).len == 0)
             return self.invalid(base, "", "invalid_target", "缺少节点编号或稳定身份");
+    }
+
+    fn groupMember(self: *Validator, m: Value, base: Text) !void {
+        if (m != .object) return self.invalid(base, "", "type", "需要分组成员对象");
+        try self.object(m, base, &group_member_keys);
+        const raw = m.object.get("node_id") orelse .null;
+        const id = if (raw == .string) raw.string else "";
+        const identity = try self.text(m, base, "identity", false);
+        _ = try self.text(m, base, "label_snapshot", false);
+        if (m.object.contains("node_id") and id.len > 0 and !positiveId(id))
+            return self.invalid(base, "node_id", "invalid_target", "节点编号须为正整数字符串");
+        if (id.len == 0 and trim(identity).len == 0)
+            return self.invalid(base, "", "invalid_target", "缺少节点编号或稳定身份");
+    }
+
+    fn nodeGroup(self: *Validator, g: Value, base: Text) !void {
+        if (g != .object) return self.invalid(base, "", "type", "需要节点分组对象");
+        try self.checkId(g, base, false);
+        try self.object(g, base, &group_keys);
+        _ = try self.choice(g, base, "strategy", &.{ "failover", "least_ping", "least_load", "round_robin" });
+        _ = try self.choice(g, base, "source_mode", &.{ "manual", "dynamic" });
+        const members = try self.list(g, base, "members", false);
+        for (members, 0..) |m, i| {
+            try self.groupMember(m, try std.fmt.allocPrint(self.arena, "{s}.members[{d}]", .{ base, i }));
+        }
+        const pinned = try self.list(g, base, "pinned_members", false);
+        for (pinned, 0..) |m, i| {
+            try self.groupMember(m, try std.fmt.allocPrint(self.arena, "{s}.pinned_members[{d}]", .{ base, i }));
+        }
+        if (g.object.get("selector")) |sv| {
+            if (sv != .null) {
+                try self.object(sv, try self.path(base, "selector"), &group_selector_keys);
+                const sbase = try self.path(base, "selector");
+                for (try self.list(sv, sbase, "groups", false), 0..) |item, i| {
+                    if (item != .string or !singleLine(item.string))
+                        return self.invalid(sbase, try std.fmt.allocPrint(self.arena, "groups[{d}]", .{i}), "type", "需要单行字符串");
+                }
+                for (try self.list(sv, sbase, "protocols", false), 0..) |item, i| {
+                    if (item != .string or !singleLine(item.string))
+                        return self.invalid(sbase, try std.fmt.allocPrint(self.arena, "protocols[{d}]", .{i}), "type", "需要单行字符串");
+                }
+                _ = try self.text(sv, sbase, "include_regex", false);
+                _ = try self.text(sv, sbase, "exclude_regex", false);
+                if (sv.object.get("max_members")) |mv| {
+                    const n = number(mv) orelse -1;
+                    if (n < 1 or n > 64) return self.invalid(sbase, "max_members", "invalid_range", "成员上限须在 1–64 之间");
+                }
+            }
+        }
+        if (g.object.get("probe")) |pv| {
+            if (pv != .null) {
+                const pbase = try self.path(base, "probe");
+                try self.object(pv, pbase, &group_probe_keys);
+                _ = try self.text(pv, pbase, "url", false);
+                if (pv.object.get("interval_sec")) |iv| {
+                    const n = number(iv) orelse -1;
+                    if (n < 15 or n > 600) return self.invalid(pbase, "interval_sec", "invalid_range", "探测间隔须在 15–600 秒之间");
+                }
+                if (pv.object.get("timeout_ms")) |tv| {
+                    const n = number(tv) orelse -1;
+                    if (n < 500 or n > 15000) return self.invalid(pbase, "timeout_ms", "invalid_range", "探测超时须在 500–15000 毫秒之间");
+                }
+                if (pv.object.get("sampling")) |sv| {
+                    const n = number(sv) orelse -1;
+                    if (n < 1 or n > 10) return self.invalid(pbase, "sampling", "invalid_range", "采样窗口须在 1–10 之间");
+                }
+            }
+        }
+        if (g.object.contains("fallback_mode")) {
+            _ = try self.choice(g, base, "fallback_mode", &.{ "first_member", "direct", "block", "main", "node" });
+        }
+        if (g.object.get("fallback_target")) |ft| {
+            if (ft != .null) try self.target(ft, try self.path(base, "fallback_target"));
+        }
     }
 
     fn list(self: *Validator, obj: Value, base: Text, key: Text, mandatory: bool) ![]const Value {
@@ -317,10 +403,29 @@ const Validator = struct {
     }
 
     fn document(self: *Validator, root: Value) !void {
-        try self.object(root, "", &.{ "version", "rev", "updated_at", "blacklist_policy", "migration_meta", "default_acl_mode", "default_gate", "devices", "remaining_xray" });
+        try self.object(root, "", &.{ "version", "rev", "updated_at", "blacklist_policy", "migration_meta", "default_acl_mode", "default_gate", "devices", "remaining_xray", "node_groups", "main_target" });
         for ([_]Text{ "rev", "updated_at" }) |key| {
             if (number(try self.required(root, "", key)) == null)
                 return self.invalid("", key, "type", "需要非负安全整数");
+        }
+        if (root.object.get("main_target")) |mt| {
+            if (mt != .null) {
+                if (mt != .object) return self.invalid("", "main_target", "type", "主出口目标需要对象");
+                const k = try self.choice(mt, "main_target", "kind", &.{ "main", "group" });
+                if (eq(k, "group")) {
+                    try self.object(mt, "main_target", &.{ "kind", "group_id", "label_snapshot" });
+                    const gid = try self.text(mt, "main_target", "group_id", true);
+                    if (!validId(gid)) return self.invalid("main_target", "group_id", "invalid_id", "主出口节点分组 ID 无效");
+                    _ = try self.text(mt, "main_target", "label_snapshot", false);
+                } else {
+                    try self.object(mt, "main_target", &.{"kind"});
+                }
+            }
+        }
+        const groups = try self.list(root, "", "node_groups", false);
+        for (groups, 0..) |g, i| {
+            defer self.device_id = null;
+            try self.nodeGroup(g, try std.fmt.allocPrint(self.arena, "node_groups[{d}]", .{i}));
         }
         if (root.object.get("migration_meta")) |meta| {
             if (meta != .null) {
@@ -369,8 +474,11 @@ fn addDefault(obj: *Value, key: Text, value: Value) !void {
 }
 
 fn normalizeTarget(t: *Value) !void {
-    if (eq(t.object.get("kind").?.string, "node")) {
+    const kind = t.object.get("kind").?.string;
+    if (eq(kind, "node")) {
         try addDefault(t, "identity", .{ .string = "" });
+        try addDefault(t, "label_snapshot", .{ .string = "" });
+    } else if (eq(kind, "group")) {
         try addDefault(t, "label_snapshot", .{ .string = "" });
     }
 }
@@ -390,6 +498,25 @@ fn normalize(arena: Allocator, root: *Value) !void {
     // Optional display/unused fields only. Do not invent identities, timestamps,
     // selections, slot allocations or fallbacks. Never sort either array.
     try addDefault(root, "migration_meta", .null);
+    if (root.object.getPtr("node_groups")) |gv| {
+        for (gv.array.items) |*g| {
+            try addDefault(g, "name", .{ .string = "" });
+            try addDefault(g, "members", .{ .array = std.json.Array.init(arena) });
+            try addDefault(g, "pinned_members", .{ .array = std.json.Array.init(arena) });
+            try addDefault(g, "fallback_mode", .{ .string = "first_member" });
+            for (g.object.getPtr("members").?.array.items) |*m| {
+                try addDefault(m, "identity", .{ .string = "" });
+                try addDefault(m, "label_snapshot", .{ .string = "" });
+            }
+            for (g.object.getPtr("pinned_members").?.array.items) |*m| {
+                try addDefault(m, "identity", .{ .string = "" });
+                try addDefault(m, "label_snapshot", .{ .string = "" });
+            }
+            if (g.object.getPtr("fallback_target")) |ft| {
+                if (ft.* == .object) try normalizeTarget(ft);
+            }
+        }
+    }
     try normalizeTree(arena, root.object.getPtr("remaining_xray").?);
     for (root.object.getPtr("devices").?.array.items) |*c| {
         try addDefault(c, "name", .{ .string = "" });

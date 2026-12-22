@@ -45,6 +45,7 @@ pub const Actions = struct {
     main: bool = false,
     listeners: bool = false,
     setLayout: bool = false,
+    observatory: bool = false,
     endpoints: bool = false,
     replaced: bool = false,
     sidecars: bool = false,
@@ -57,7 +58,7 @@ pub const Actions = struct {
     dns: bool = false,
 
     fn tier(self: Actions, cold_tier: bool) u8 {
-        if (cold_tier or self.listeners or self.setLayout) return 4;
+        if (cold_tier or self.listeners or self.setLayout or self.observatory) return 4;
         if (self.dns) return 3;
         if (self.firewall or self.staticSets or self.endpoints or self.replaced or self.main or self.sidecars or self.chains) return 2;
         return if (self.routing) 1 else 0;
@@ -124,6 +125,8 @@ const Projection = struct {
     regular: Index = .empty,
     dynamic: Index = .empty,
     fixed: Index = .empty,
+    balancersSig: Text = "",
+    observatorySig: Text = "",
 
     fn add(self: *Projection, a: Allocator, id: Text, name: Text, body: Value, scope: Scope) !void {
         var row = Row{ .scope = scope, .name = name, .body = try canonical(a, body) };
@@ -187,8 +190,15 @@ const Projection = struct {
                 .outboundTag = ref.outboundTag,
             });
         }
-        const main_tag = try std.mem.concat(a, u8, &.{ "proxy", p.mainId });
+        const main_tag = if (p.mainOutboundTag.len > 0) p.mainOutboundTag else try std.mem.concat(a, u8, &.{ "proxy", p.mainId });
         const endpoint = result.endpoints.get(main_tag) orelse "";
+        var bal_list: std.ArrayList(Text) = .empty;
+        for (p.nodeGroups) |g| {
+            if (!g.active) continue;
+            try bal_list.append(a, try auth.hash(a, .{ g.balancerTag, g.strategy, g.selectors, g.fallbackTag }));
+        }
+        result.balancersSig = try auth.hash(a, bal_list.items);
+        result.observatorySig = try auth.hash(a, p.observatory);
         for (result.rows.values()) |*row| {
             row.scope.targets = row.targets.items;
             if (row.scope.mode == 0) row.scope.defaultTag = "direct";
@@ -362,15 +372,16 @@ pub fn compare(a: Allocator, running: *const compiled.Compiled, candidate: *cons
     const left = &running.plan;
     const right = &candidate.plan;
     var actions = Actions{
-        .main = left.mainMode != right.mainMode or !eq(left.mainId, right.mainId),
+        .main = left.mainMode != right.mainMode or !eq(left.mainId, right.mainId) or !eq(left.mainOutboundTag, right.mainOutboundTag),
         .listeners = !sameMap(l.listeners, r.listeners),
         .setLayout = !try sameLayout(a, left.ipv4, right.ipv4, false) or !try sameLayout(a, left.ipv6, right.ipv6, true),
+        .observatory = !eq(l.observatorySig, r.observatorySig),
         .endpoints = !sameMap(l.endpoints, r.endpoints),
         .sidecars = !sameMap(l.helpers, r.helpers),
         .chains = !sameMap(l.chains, r.chains),
         .dnsPolicy = !eq(left.capabilities.dnsPlan, right.capabilities.dnsPlan) or left.dnsFilterAAAA != right.dnsFilterAAAA,
         .demandPool = !sameMap(l.dynamic, r.dynamic) or !sameMap(l.fixed, r.fixed),
-        .routing = !sameMap(l.trees, r.trees),
+        .routing = !sameMap(l.trees, r.trees) or !eq(l.balancersSig, r.balancersSig) or !eq(left.mainOutboundTag, right.mainOutboundTag),
         .staticSets = !sameMap(l.fixed, r.fixed),
         .dns = !sameMap(l.dynamic, r.dynamic) or !sameMap(l.ordinary, r.ordinary) or !sameMap(l.regular, r.regular) or
             !eq(left.capabilities.dnsPlan, right.capabilities.dnsPlan) or left.dnsFilterAAAA != right.dnsFilterAAAA or
@@ -397,8 +408,8 @@ pub fn compare(a: Allocator, running: *const compiled.Compiled, candidate: *cons
         try devices.append(a, deleted);
     }
     const mode_changed = left.mainMode != right.mainMode;
-    const uses_xray_left = left.mainMode == 7 or left.resources.xrayCards > 0;
-    const uses_xray_right = right.mainMode == 7 or right.resources.xrayCards > 0;
+    const uses_xray_left = left.mainMode == 7 or left.resources.xrayCards > 0 or left.activeGroups > 0;
+    const uses_xray_right = right.mainMode == 7 or right.resources.xrayCards > 0 or right.activeGroups > 0;
     const core_kind_changed = (uses_xray_left != uses_xray_right) and (!xrayNativeMain(left) or !xrayNativeMain(right));
     const non_xray_main = !mode_changed and !uses_xray_right and (actions.main or actions.endpoints) and (!xrayNativeMain(left) or !xrayNativeMain(right));
     const sidecar_cold = actions.sidecars and sidecarNeedsCold(left, right, l.helpers, r.helpers);
@@ -417,7 +428,7 @@ pub fn compare(a: Allocator, running: *const compiled.Compiled, candidate: *cons
         try services.append(a, resolverName(right.capabilities.dnsPlan));
     }
     if (actions.firewall or actions.setLayout or actions.staticSets or !sameMap(l.dynamic, r.dynamic)) try services.append(a, "防火墙与地址集合");
-    if (actions.main or actions.listeners or actions.setLayout or actions.endpoints or actions.routing) try services.append(a, "代理核心");
+    if (actions.main or actions.listeners or actions.setLayout or actions.observatory or actions.endpoints or actions.routing) try services.append(a, "代理核心");
     if (actions.sidecars) try services.append(a, "旁路进程");
     return .{ .tier = tier, .changedServices = services.items, .actions = actions, .affectedDevices = devices.items, .changedRuleCount = changed, .hasAnyDiff = tier > 0 or !eq(prev.document, next.document) };
 }

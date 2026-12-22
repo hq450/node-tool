@@ -366,7 +366,15 @@ pub fn project(a: Allocator, input: Value, doc: Value, main: u8, caps: Capabilit
         .code = "udp_route_unavailable",
         .message = "IPv4 UDP 需要 TPROXY 和策略路由，当前能力不足。",
     });
-    const uses_xray = main == 7 or dedicated > 0;
+    var has_main_group = false;
+    if (doc.object.get("main_target")) |mt| {
+        if (mt == .object) {
+            if (mt.object.get("kind")) |kv| {
+                if (kv == .string and eq(kv.string, "group")) has_main_group = true;
+            }
+        }
+    }
+    const uses_xray = main == 7 or dedicated > 0 or has_main_group;
     const listeners = try a.alloc(Listener, b.groups.count());
     var fds: usize = 0;
     for (b.groups.values(), listeners) |group, *listener| {

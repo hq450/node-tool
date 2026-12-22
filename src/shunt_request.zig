@@ -20,11 +20,21 @@ pub fn check(a: ctx.Allocator, bytes: ctx.Text, in: ctx.Value, out: *std.Io.Writ
     const preset = eq(method, "readPreset") or eq(method, "savePreset") or eq(method, "deletePreset");
     const load = eq(method, "loadProfiles");
     const status = eq(method, "getApplyStatus");
+    const probe_groups = eq(method, "probeGroups");
+    const override_group = eq(method, "overrideGroup");
     const commit = eq(method, "saveProfiles") or eq(method, "applyChanges");
     const doc = commit or eq(method, "planChanges");
-    if (!preset and !doc and !load and !status and !eq(method, "discardDraft")) return error.InvalidRequest;
-    if (in.object.count() != @as(usize, if (preset) 4 else if (load or status) 2 else if (commit) 6 else if (doc) 4 else 3)) return error.InvalidRequest;
-    if (!load and !status) {
+    if (!preset and !doc and !load and !status and !probe_groups and !override_group and !eq(method, "discardDraft")) return error.InvalidRequest;
+    const expected_count: usize = if (preset or override_group) 4 else if (load or status or probe_groups) 2 else if (commit) 6 else if (doc) 4 else 3;
+    if (in.object.count() != expected_count) return error.InvalidRequest;
+    if (override_group) {
+        const gid = try ctx.read(in, "groupId", "");
+        const tgt = try ctx.read(in, "targetTag", "");
+        if (!idOk(gid)) return error.InvalidRequest;
+        if (tgt.len > 0) {
+            if (!std.mem.startsWith(u8, tgt, "proxy") or !profile.positiveId(tgt[5..])) return error.InvalidRequest;
+        }
+    } else if (!load and !status and !probe_groups) {
         const base = profile.number(try ctx.required(in, "baseRev")) orelse return error.InvalidRevision;
         if (preset) {
             const row = try ctx.required(in, "preset");

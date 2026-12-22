@@ -149,7 +149,7 @@ fn compile(a: Allocator, input: Value, output: Text, bins: Text, dat: ?Text, wri
     if (p.xrayListsDigest.len == 0) return error.InvalidMaterial;
     if (p.resources.ssr > (if (@sizeOf(usize) == 4) @as(usize, 2) else 3) or
         p.resources.tuic > (if (@sizeOf(usize) == 4) @as(usize, 1) else 2)) return error.AbiQuota;
-    const uses_xray_shunt = p.mainMode == 7 or p.resources.xrayCards > 0;
+    const uses_xray_shunt = p.mainMode == 7 or p.resources.xrayCards > 0 or p.activeGroups > 0;
     const main_proto: Text = if (p.outbounds.len >= 1 and eq(p.outbounds[0].nodeId, p.mainId)) p.outbounds[0].protocol else "";
     const is_standalone = !uses_xray_shunt and (eq(main_proto, "ssr") or eq(main_proto, "tuic") or eq(main_proto, "anytls") or eq(main_proto, "naive"));
     const standalone_bin: Text = if (eq(main_proto, "ssr")) "rss-local" else if (eq(main_proto, "tuic")) "tuic-client" else if (eq(main_proto, "anytls")) "anytls-zig" else if (eq(main_proto, "naive")) "naive" else "";
@@ -292,7 +292,15 @@ fn compile(a: Allocator, input: Value, output: Text, bins: Text, dat: ?Text, wri
                 .bytes = try json(a, .{ .ok = true, .mode = "standalone", .planDigest = verified.plan_digest, .rules = @as(usize, 0), .outbounds = @as(usize, 1) }),
             });
         } else {
-            try exports.append(a, .{ .name = "core.json", .bytes = try json(a, .{ .mode = "xray" }) });
+            var active_balancers: std.ArrayList(Text) = .empty;
+            for (final.nodeGroups) |g| {
+                if (g.active) try active_balancers.append(a, g.balancerTag);
+            }
+            try exports.append(a, .{ .name = "core.json", .bytes = try json(a, .{
+                .mode = "xray",
+                .observatory = final.observatory.enabled,
+                .balancers = active_balancers.items,
+            }) });
             var cold = try xray.renderVerified(a, verified, try ctx.required(snap, "xrayLists"), .{ .array = rendered });
             cold[2].name = "cold.receipt";
             try exports.appendSlice(a, &cold);

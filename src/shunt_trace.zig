@@ -481,6 +481,10 @@ const Walk = struct {
         self.result.inboundPort = e.port;
         try self.step(try std.fmt.allocPrint(self.a, "进入 {s}，端口 {d}。", .{ e.inboundTag, e.port }));
         if (self.plan.routing.trees.len == 0 or eq(e.inboundTag, "redir-in")) {
+            if (eq(self.plan.mainTargetKind, "group") and self.plan.mainOutboundTag.len > 0) {
+                try self.step(try std.fmt.allocPrint(self.a, "经当前代理核心走主节点分组 {s}。", .{self.plan.mainOutboundTag}));
+                return self.finish(.proxy, self.plan.mainOutboundTag);
+            }
             for (self.plan.outbounds) |node| {
                 if (eq(node.nodeId, self.plan.mainId)) {
                     try self.step("经当前代理核心走主节点。");

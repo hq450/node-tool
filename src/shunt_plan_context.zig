@@ -138,6 +138,8 @@ pub const Limits = struct {
     maxRules: u32 = 64,
     maxPhysicalRules: ?u32 = null,
     maxTargets: u32 = 16,
+    maxGroups: u32 = 16,
+    maxGroupMembers: u32 = 12,
     maxSidecars: u32 = 4,
     maxSidecarProcesses: ?u32 = null,
     maxTuic: u32 = 1,
@@ -150,7 +152,8 @@ pub const Limits = struct {
         const is64 = includes(&.{ "aarch64", "arm64", "hnd_v8", "ipq64", "mtk", "x86_64", "amd64" }, caps.arch);
         const tuic: u32 = if (is64) 2 else 1;
         const ssr: u32 = if (is64) 3 else 2;
-        var limits = Limits{ .maxTuic = tuic, .maxSsr = ssr, .isLite = caps.isLite };
+        const grp_members: u32 = if (is64) 12 else 8;
+        var limits = Limits{ .maxTuic = tuic, .maxSsr = ssr, .maxGroupMembers = grp_members, .isLite = caps.isLite };
         if (raw) |v| {
             if (v != .object) return error.InvalidContext;
             for (v.object.keys(), v.object.values()) |key, value| {

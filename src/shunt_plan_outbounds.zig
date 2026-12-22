@@ -6,6 +6,7 @@ const chain_source = @import("chain_source.zig");
 const ctx = @import("shunt_plan_context.zig");
 const refs = @import("shunt_resolver.zig");
 const kernel = @import("shunt_plan_kernel.zig");
+const groups_mod = @import("shunt_groups.zig");
 const profile = @import("shunt_profile.zig");
 const Value = ctx.Value;
 const Text = ctx.Text;
@@ -169,21 +170,33 @@ const Dependencies = struct {
     }
 };
 
-pub fn collect(a: Allocator, input: Value, mode: u8, caps: ctx.Capabilities, directory: *const refs.Directory, resolved: refs.Report, projection: kernel.Projection, log: *ctx.Log) !Inventory {
+pub fn collect(a: Allocator, input: Value, mode: u8, caps: ctx.Capabilities, directory: *const refs.Directory, resolved: refs.Report, projection: kernel.Projection, grp: groups_mod.Result, log: *ctx.Log) !Inventory {
     var d = Dependencies{ .a = a, .caps = caps, .directory = directory, .log = log };
     for (input.object.get("nodes").?.array.items) |n| try d.nodes.put(a, ctx.get(n, "id"), n);
     const main = ctx.get(input, "mainId");
     const system = Owner{ .deviceId = "__main__", .ruleId = "__main__", .role = "system" };
-    try d.add(main, system);
-    const uses_xray = mode == 7 or projection.xrayCards > 0;
-    if (d.nodes.get(main)) |n| {
-        const udp = !eq(protocol(n), "naive") and !(eq(protocol(n), "ss") and eq(try ctx.read(n, "ss_obfs", ""), "tls"));
-        if (!udp and (projection.ipv4.requiresUdpRoute or projection.ipv6.requiresUdpRoute))
-            try log.fail(.{ .code = "udp_unsupported", .nodeId = main, .message = "主节点不支持已请求的 UDP 转发。" });
-        for (projection.listeners) |listener| {
-            if (eq(listener.inboundTag, "redir-in") or eq(listener.inboundTag, "direct-main-in")) {
-                for (listener.owners) |owner| try d.add(main, .{ .deviceId = owner, .ruleId = "__main__", .role = "main" });
+    const main_is_group = eq(grp.mainTargetKind, "group");
+    const uses_xray = mode == 7 or projection.xrayCards > 0 or grp.activeCount > 0;
+    if (!main_is_group) {
+        try d.add(main, system);
+        if (d.nodes.get(main)) |n| {
+            const udp = !eq(protocol(n), "naive") and !(eq(protocol(n), "ss") and eq(try ctx.read(n, "ss_obfs", ""), "tls"));
+            if (!udp and (projection.ipv4.requiresUdpRoute or projection.ipv6.requiresUdpRoute))
+                try log.fail(.{ .code = "udp_unsupported", .nodeId = main, .message = "主节点不支持已请求的 UDP 转发。" });
+            for (projection.listeners) |listener| {
+                if (eq(listener.inboundTag, "redir-in") or eq(listener.inboundTag, "direct-main-in")) {
+                    for (listener.owners) |owner| try d.add(main, .{ .deviceId = owner, .ruleId = "__main__", .role = "main" });
+                }
             }
+        }
+    }
+    for (grp.groups) |g| {
+        if (!g.active) continue;
+        for (g.memberNodeIds) |nid| {
+            try d.add(nid, .{ .deviceId = "__group__", .ruleId = g.id, .role = "group_member" });
+        }
+        if (g.fallbackNodeId.len > 0) {
+            try d.add(g.fallbackNodeId, .{ .deviceId = "__group__", .ruleId = g.id, .role = "group_fallback" });
         }
     }
     for (resolved.references) |ref| {
@@ -192,6 +205,9 @@ pub fn collect(a: Allocator, input: Value, mode: u8, caps: ctx.Capabilities, dir
             .ruleId = ref.ruleId,
             .role = ref.kind,
         });
+    }
+    if (d.targets.count() == 0 and main.len > 0 and d.nodes.contains(main)) {
+        try d.add(main, system);
     }
     const initial = d.targets.count();
     for (0..initial) |i| {

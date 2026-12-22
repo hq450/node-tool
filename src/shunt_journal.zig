@@ -219,6 +219,18 @@ fn checkBinding(a: Binding, b: Binding) bool {
 fn committed(h: Head, t: Txn) bool {
     return eq(h.commitId, t.request.requestId) and eq(h.applied.key, t.candidate.key);
 }
+fn liveBinding(a: Allocator, gen: Value, cached: Text, expected: Text) !Text {
+    if (eq(expected, cached)) return cached;
+    const snap = try auth.snapshot(a, try required(gen, "snapshot"));
+    const compiled = switch (try plan.build(a, snap)) {
+        .compiled => |c| c,
+        .failure => return cached,
+    };
+    if (!compiled.plan.ok or !compiled.plan.routingCompiled) return cached;
+    const st = try auth.stamp(a, snap, &compiled);
+    return st.binding;
+}
+
 fn conflict(w: *std.Io.Writer) !void {
     return reply(w, .{ .ok = false, .status = "conflict", .message = "请求编号、修订号或候选内容不匹配，请重新预览。" });
 }
@@ -313,10 +325,13 @@ pub fn run(a: Allocator, in: Value, dir: Text, w: *std.Io.Writer) !void {
             return reply(w, r);
         }
         if (pending != null) return conflict(w);
-        const pid = try auth.hash(a, .{ .purpose = "fancyss/shunt-preview/1", .base = c.baseRev, .generation = c.editGeneration, .running = h.applied.binding, .candidate = h.saved.binding });
-        if (!eq(pid, b.planId) or c.baseRev != h.saved.rev or c.appliedRev != h.applied.rev or !eq(c.candidateDigest, h.saved.binding) or !eq(c.runningDigest, h.applied.binding)) return conflict(w);
-        _ = try s.validate(h.applied);
+        if (c.baseRev != h.saved.rev or c.appliedRev != h.applied.rev) return conflict(w);
+        const applied_gen = try s.validate(h.applied);
         const candidate = try s.validate(h.saved);
+        const applied_binding = try liveBinding(a, applied_gen, h.applied.binding, c.runningDigest);
+        const saved_binding = try liveBinding(a, candidate, h.saved.binding, c.candidateDigest);
+        const pid = try auth.hash(a, .{ .purpose = "fancyss/shunt-preview/1", .base = c.baseRev, .generation = c.editGeneration, .running = applied_binding, .candidate = saved_binding });
+        if (!eq(pid, b.planId) or !eq(c.candidateDigest, saved_binding) or !eq(c.runningDigest, applied_binding)) return conflict(w);
         const opts = try required(in, "policy");
         if (!eq(try @import("shunt_migration.zig").canonicalDigest(a, opts), try @import("shunt_migration.zig").canonicalDigest(a, try required(candidate, "options")))) return conflict(w);
         const tier = try ctx.count(try required(in, "tier"));

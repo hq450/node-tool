@@ -46,6 +46,7 @@ pub const Reference = struct {
     identity: Text = "",
     outboundTag: Text = "",
     candidates: []const Text = &.{},
+    groupId: Text = "",
     presetId: Text = "",
     presetStatus: Text = "",
 };
@@ -201,6 +202,8 @@ const Scan = struct {
     arena: Allocator,
     directory: Directory,
     catalog: Catalog,
+    groups: std.StringHashMapUnmanaged(bool) = .empty, // group_id -> enabled
+    main_group_id: Text = "",
     references: std.ArrayList(Reference) = .empty,
     tags: std.StringArrayHashMapUnmanaged(void) = .empty,
     presets: std.StringArrayHashMapUnmanaged(Preset) = .empty,
@@ -235,11 +238,38 @@ const Scan = struct {
             .kind = t.object.get("kind").?.string,
             .presetId = preset,
         };
-        self.directory.resolve(
-            &ref,
-            if (t.object.get("node_id")) |v| v.string else "",
-            if (t.object.get("identity")) |v| v.string else "",
-        );
+        if (eq(ref.kind, "group")) {
+            const gid = if (t.object.get("group_id")) |v| (if (v == .string) v.string else "") else "";
+            ref.groupId = gid;
+            if (self.groups.get(gid)) |enabled| {
+                if (enabled) {
+                    ref.status = .exact;
+                    ref.outboundTag = try std.mem.concat(self.arena, u8, &.{ "bal_", gid });
+                } else {
+                    ref.status = .unsupported;
+                }
+            } else {
+                ref.status = .missing;
+            }
+        } else if (eq(ref.kind, "main") and self.main_group_id.len > 0) {
+            ref.groupId = self.main_group_id;
+            if (self.groups.get(self.main_group_id)) |enabled| {
+                if (enabled) {
+                    ref.status = .exact;
+                    ref.outboundTag = try std.mem.concat(self.arena, u8, &.{ "bal_", self.main_group_id });
+                } else {
+                    ref.status = .unsupported;
+                }
+            } else {
+                ref.status = .missing;
+            }
+        } else {
+            self.directory.resolve(
+                &ref,
+                if (t.object.get("node_id")) |v| v.string else "",
+                if (t.object.get("identity")) |v| v.string else "",
+            );
+        }
         // Many rules can refer to the same long string or duplicate identity.
         // Bound output amplification before writing any part of the report.
         if (ref.candidates.len > self.candidates_left) return error.TooLarge;
@@ -288,6 +318,29 @@ pub fn scanIndexed(arena: Allocator, input: Value, doc: Value, directory: Direct
         .directory = directory,
         .catalog = try Catalog.init(arena, try required(input, "presets"), custom),
     };
+    if (doc.object.get("node_groups")) |gv| {
+        if (gv == .array) {
+            for (gv.array.items) |g| {
+                if (g == .object) {
+                    if (g.object.get("id")) |idv| {
+                        const en = if (g.object.get("enabled")) |ev| (ev == .bool and ev.bool) else false;
+                        if (idv == .string) try scan.groups.put(arena, idv.string, en);
+                    }
+                }
+            }
+        }
+    }
+    if (doc.object.get("main_target")) |mt| {
+        if (mt == .object) {
+            if (mt.object.get("kind")) |kv| {
+                if (kv == .string and eq(kv.string, "group")) {
+                    if (mt.object.get("group_id")) |gidv| {
+                        if (gidv == .string) scan.main_group_id = gidv.string;
+                    }
+                }
+            }
+        }
+    }
     // System probes, SOCKS and active Xray device cards depend on main even
     // when mainMode != 7.
     var has_xray_device = false;
@@ -298,7 +351,20 @@ pub fn scanIndexed(arena: Allocator, input: Value, doc: Value, directory: Direct
         }
     }
     var main_status: Text = "inactive";
-    if (mode == 7 or has_xray_device) {
+    if (scan.main_group_id.len > 0) {
+        if (scan.groups.get(scan.main_group_id)) |en| {
+            if (en) {
+                main_status = "exact";
+                try scan.tags.put(arena, try std.mem.concat(arena, u8, &.{ "bal_", scan.main_group_id }), {});
+            } else {
+                main_status = "unsupported";
+                scan.ok = false;
+            }
+        } else {
+            main_status = "missing";
+            scan.ok = false;
+        }
+    } else if (mode == 7 or has_xray_device) {
         var main = Reference{ .cardId = "", .ruleId = "", .kind = "main", .active = true };
         scan.directory.resolve(&main, "", "");
         main_status = @tagName(main.status);

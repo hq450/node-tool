@@ -4,6 +4,7 @@
 const std = @import("std");
 const ctx = @import("shunt_plan_context.zig");
 const planner = @import("shunt_plan.zig");
+const groups_mod = @import("shunt_groups.zig");
 const profile = @import("shunt_profile.zig");
 const fields = @import("shunt_fields.zig");
 const routes = @import("shunt_plan_routes.zig");
@@ -48,13 +49,28 @@ const Rule = struct {
     type: Text = "field",
     ruleTag: Text,
     inboundTag: Texts,
-    outboundTag: Text,
+    outboundTag: ?Text = null,
+    balancerTag: ?Text = null,
     network: ?Text = null,
     port: ?Text = null,
     domain: ?Texts = null,
     ip: ?Texts = null,
     protocol: ?Texts = null,
 };
+
+fn assignTarget(rule: *Rule, target_tag: Text) void {
+    if (groups_mod.isBalancerTag(target_tag)) {
+        rule.balancerTag = target_tag;
+        rule.outboundTag = null;
+    } else {
+        rule.outboundTag = target_tag;
+        rule.balancerTag = null;
+    }
+}
+
+fn ruleTargetTag(rule: Rule) Text {
+    return rule.balancerTag orelse rule.outboundTag orelse "";
+}
 
 const Origin = struct {
     ruleTag: Text,
@@ -73,14 +89,15 @@ const Builder = struct {
     seen: std.StringHashMapUnmanaged(void) = .empty,
 
     fn add(self: *Builder, rule: Rule, card: Text, id: Text, branch: Text) !void {
-        if (rule.inboundTag.len == 0 or rule.outboundTag.len == 0 or
+        const tgt = ruleTargetTag(rule);
+        if (rule.inboundTag.len == 0 or tgt.len == 0 or
             (rule.ip != null and rule.domain != null)) return error.InvalidRoute;
         if ((try self.seen.getOrPut(self.a, rule.ruleTag)).found_existing) return error.InvalidRoute;
         try self.rules.append(self.a, rule);
         try self.index.append(self.a, .{
             .ruleTag = rule.ruleTag,
             .inboundTag = rule.inboundTag,
-            .outboundTag = rule.outboundTag,
+            .outboundTag = tgt,
             .cardId = card,
             .ruleId = id,
             .branch = branch,
@@ -95,14 +112,19 @@ const Builder = struct {
         const black_ip = try list(self.a, lists, "blackCidrs", false);
         // ChinaDNS and local probes use the loopback SOCKS listener. A
         // blanket port-53 rule would also capture unrelated device traffic.
-        try self.add(.{ .ruleTag = "fss_socks_in", .inboundTag = &.{"socks-in"}, .outboundTag = self.main }, "__system__", "socks-in", "socks");
+        var socks_rule = Rule{ .ruleTag = "fss_socks_in", .inboundTag = &.{"socks-in"} };
+        assignTarget(&socks_rule, self.main);
+        try self.add(socks_rule, "__system__", "socks-in", "socks");
         try self.add(.{ .ruleTag = "fss_api_in", .inboundTag = &.{"api-in"}, .outboundTag = "api" }, "__system__", "api-in", "api");
-        const uses_xray = p.mainMode == 7 or p.resources.xrayCards > 0;
+        const uses_xray = p.mainMode == 7 or p.resources.xrayCards > 0 or p.activeGroups > 0;
         if (!uses_xray) {
-            // Pure kernel mode (no active mode-7 device cards).
+            // Pure kernel mode (no active mode-7 device cards or node groups).
             if (p.routing.trees.len != 0 or p.listeners.len > 1) return error.InvalidRoute;
-            if (p.listeners.len != 0)
-                try self.add(.{ .ruleTag = "fss_current_main", .inboundTag = &.{"redir-in"}, .outboundTag = self.main }, "__system__", "redir-in", "main");
+            if (p.listeners.len != 0) {
+                var main_rule = Rule{ .ruleTag = "fss_current_main", .inboundTag = &.{"redir-in"} };
+                assignTarget(&main_rule, self.main);
+                try self.add(main_rule, "__system__", "redir-in", "main");
+            }
             return;
         }
         const trees = p.routing.trees;
@@ -122,10 +144,10 @@ const Builder = struct {
                 var rule = Rule{
                     .ruleTag = e.ruleTag,
                     .inboundTag = scope,
-                    .outboundTag = e.outboundTag,
                     .network = e.network,
                     .port = if (e.port.len == 0) null else e.port,
                 };
+                assignTarget(&rule, e.outboundTag);
                 switch (e.kind) {
                     .blacklist => {
                         // This placeholder can expand into zero, one or two
@@ -170,7 +192,7 @@ fn inbounds(a: Allocator, p: *const Plan) ![]const Value {
         .protocol = "dokodemo-door",
         .settings = .{ .address = "127.0.0.1" },
     });
-    const uses_xray = p.mainMode == 7 or p.resources.xrayCards > 0;
+    const uses_xray = p.mainMode == 7 or p.resources.xrayCards > 0 or p.activeGroups > 0;
     for (p.listeners, rows[2..]) |l, *row| {
         if (!uses_xray) {
             if (!l.tcp or !eq(l.inboundTag, "redir-in") or l.port != 3333 or !eq(l.protocol, "current-core")) return error.InvalidRoute;
@@ -242,7 +264,7 @@ pub fn verifyCompiled(a: Allocator, snapshot: Value, compiled: *const planner.Co
         try writer.writeByte('\n');
         return null;
     }
-    const uses_xray = p.mainMode == 7 or p.resources.xrayCards > 0;
+    const uses_xray = p.mainMode == 7 or p.resources.xrayCards > 0 or p.activeGroups > 0;
     const non_shunt_ok = cold and p.outbounds.len >= 1 and eq(p.outbounds[0].nodeId, p.mainId) and
         (p.outbounds.len == 1 or (p.outbounds.len == 2 and eq(p.outbounds[0].protocol, "chain") and eq(p.outbounds[1].nodeId, p.outbounds[0].relayId)));
     if (!uses_xray and !non_shunt_ok) return error.Inactive;
@@ -278,21 +300,84 @@ fn compileCandidate(a: Allocator, input: Value, dir: Text, writer: *std.Io.Write
     return true;
 }
 
+fn buildBalancers(a: Allocator, p: *const Plan) !?[]const Value {
+    if (p.activeGroups == 0) return null;
+    var list_bal: std.ArrayList(Value) = .empty;
+    for (p.nodeGroups) |g| {
+        if (!g.active or g.selectors.len == 0) continue;
+        const st_type: Text = if (eq(g.strategy, "failover"))
+            "failover"
+        else if (eq(g.strategy, "least_ping"))
+            "leastPing"
+        else if (eq(g.strategy, "least_load"))
+            "leastLoad"
+        else
+            "roundRobin";
+        const item = if (eq(g.strategy, "least_load"))
+            try valueOf(a, .{
+                .tag = g.balancerTag,
+                .selector = g.selectors,
+                .strategy = .{
+                    .type = st_type,
+                    .settings = .{
+                        .expected = @as(u32, 1),
+                        .baselines = [_]Text{ "500ms", "1s" },
+                        .maxRTT = "3s",
+                        .tolerance = @as(f64, 0.25),
+                    },
+                },
+                .fallbackTag = g.fallbackTag,
+            })
+        else
+            try valueOf(a, .{
+                .tag = g.balancerTag,
+                .selector = g.selectors,
+                .strategy = .{ .type = st_type },
+                .fallbackTag = g.fallbackTag,
+            });
+        try list_bal.append(a, item);
+    }
+    if (list_bal.items.len == 0) return null;
+    return list_bal.items;
+}
+
+fn buildBurstObservatory(a: Allocator, p: *const Plan) !?Value {
+    if (!p.observatory.enabled or p.observatory.subjectSelector.len == 0) return null;
+    const iv = try std.fmt.allocPrint(a, "{d}s", .{p.observatory.intervalSec});
+    const to = try std.fmt.allocPrint(a, "{d}ms", .{p.observatory.timeoutMs});
+    return try valueOf(a, .{
+        .subjectSelector = p.observatory.subjectSelector,
+        .pingConfig = .{
+            .destination = p.observatory.destination,
+            .interval = iv,
+            .sampling = p.observatory.sampling,
+            .timeout = to,
+            .httpMethod = "HEAD",
+        },
+    });
+}
+
 pub fn renderVerified(a: Allocator, verified: Verified, lists: Value, artifacts: Value) ![3]files.Artifact {
     const p = &verified.plan;
     const plan_digest = verified.plan_digest;
     const stamp = verified.stamp;
-    const main = try std.mem.concat(a, u8, &.{ "proxy", p.mainId });
+    const main = if (p.mainOutboundTag.len > 0) p.mainOutboundTag else try std.mem.concat(a, u8, &.{ "proxy", p.mainId });
     var b = Builder{ .a = a, .main = main };
     try b.render(p, lists);
+    const balancers = try buildBalancers(a, p);
+    const burst_obs = try buildBurstObservatory(a, p);
+    const services_with_obs = [_]Text{ "StatsService", "HandlerService", "RoutingService", "ObservatoryService" };
+    const services_plain = [_]Text{ "StatsService", "HandlerService", "RoutingService" };
+    const services: []const Text = if (burst_obs != null) &services_with_obs else &services_plain;
     const config = try json(a, .{
         .log = .{ .access = "none", .@"error" = "none", .loglevel = "warning" },
-        .api = .{ .tag = "api", .services = .{ "StatsService", "HandlerService", "RoutingService" } },
+        .api = .{ .tag = "api", .services = services },
         .stats = struct {}{},
         .policy = .{ .system = .{ .statsOutboundUplink = true, .statsOutboundDownlink = true } },
+        .burstObservatory = burst_obs,
         .inbounds = try inbounds(a, p),
         .outbounds = try outbounds(a, p, artifacts),
-        .routing = .{ .domainStrategy = "AsIs", .rules = b.rules.items },
+        .routing = .{ .domainStrategy = "AsIs", .balancers = balancers, .rules = b.rules.items },
     }, .{ .emit_null_optional_fields = false });
     const index = try json(a, b.index.items, .{});
     const receipt = try json(a, .{
