@@ -1,20 +1,13 @@
 const std = @import("std");
 const shunt_profile = @import("shunt_profile.zig");
 const shunt_resolver = @import("shunt_resolver.zig");
-const shunt_legacy_acl = @import("shunt_legacy_acl.zig");
-const shunt_migration = @import("shunt_migration.zig");
 const shunt_journal = @import("shunt_journal.zig");
 const shunt_plan = @import("shunt_plan.zig");
-const shunt_xray = @import("shunt_xray.zig");
 const shunt_runtime = @import("shunt_runtime.zig");
-const shunt_tcp = @import("shunt_tcp.zig");
-const shunt_udp = @import("shunt_udp.zig");
-const shunt_dual = @import("shunt_dual.zig");
-const shunt_ondemand = @import("shunt_ondemand.zig");
 const shunt_preview = @import("shunt_preview.zig");
 const ip_address = @import("ip_address.zig");
 
-const app_version = "0.1.60";
+const app_version = "0.1.61";
 const webtest_cache_gen_rev = "20261216_no_global_tfo";
 const shunt_cache_gen_rev = "20261221_tuic_eager";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
@@ -26,10 +19,8 @@ var posix_cksum_table: ?[256]u32 = null;
 const Command = enum {
     list,
     stat,
-    find,
     current_env,
     airport_domains,
-    find_duplicates,
     export_sources,
     prune_export_sources,
     sync_refs,
@@ -40,41 +31,21 @@ const Command = enum {
     node2json,
     sync_source,
     json2node,
-    add_node,
     delete_node,
     delete_nodes,
-    dedupe,
     compact_ids,
     warm_cache,
-    runtime_artifact,
-    build_config,
     validate_chain,
-    reorder,
-    plan,
     migrate_legacy,
     normalize_secrets,
-    node_stamp,
     airport_dns_runtime,
-    build_shunt_config,
-    shunt_profile_validate,
-    shunt_profile_resolve,
-    shunt_legacy_acl,
-    shunt_profile_migrate,
     shunt_plan,
-    shunt_xray,
-    shunt_cold,
-    shunt_runtime,
     shunt_bundle,
-    shunt_tcp,
-    shunt_udp,
-    shunt_dual,
-    shunt_ondemand,
     shunt_journal,
     shunt_request,
     shunt_digest,
     shunt_preview,
     shunt_confirm,
-    shunt_trace,
     version,
 };
 
@@ -810,16 +781,10 @@ fn run() !void {
         .normalize_secrets => {
             try runNormalizeSecrets(allocator, options.query);
         },
-        .node_stamp => {
-            try runNodeStamp(allocator, options.query);
-        },
         .airport_dns_runtime => {
             try runAirportDnsRuntime(allocator, options.query);
         },
-        .shunt_profile_validate, .shunt_profile_resolve, .shunt_legacy_acl, .shunt_profile_migrate, .shunt_plan, .shunt_xray, .shunt_cold, .shunt_runtime, .shunt_bundle, .shunt_tcp, .shunt_udp, .shunt_dual, .shunt_ondemand, .shunt_journal, .shunt_request, .shunt_digest, .shunt_preview, .shunt_confirm, .shunt_trace => try runShuntProfile(allocator, options.query, options.command),
-        .build_shunt_config => {
-            try runBuildShuntConfig(allocator, options.query);
-        },
+        .shunt_plan, .shunt_bundle, .shunt_journal, .shunt_request, .shunt_digest, .shunt_preview, .shunt_confirm => try runShuntProfile(allocator, options.query, options.command),
         .prune_export_sources => {
             try runPruneExportSources(allocator, options.query);
         },
@@ -839,7 +804,7 @@ fn run() !void {
         .validate_jsonl => {
             try runValidateJsonl(allocator, options.query);
         },
-        .list, .stat, .find, .airport_domains, .export_sources, .webtest_groups, .node2json => {
+        .list, .stat, .airport_domains, .export_sources, .webtest_groups, .node2json => {
             var nodes = try loadSchema2Nodes(allocator, options.query.socket_path);
             defer freeNodeSlice(allocator, nodes);
             try filterNodeSliceInPlace(allocator, &nodes, options.query);
@@ -850,7 +815,6 @@ fn run() !void {
             switch (options.command) {
                 .list => try runList(allocator, nodes, options.query),
                 .stat => try runStat(allocator, nodes, options.query),
-                .find => try runFind(allocator, nodes, options.query),
                 .airport_domains => try runAirportDomains(allocator, nodes, options.query),
                 .export_sources => try runExportSources(allocator, nodes, options.query),
                 .webtest_groups => try runWebtestGroups(allocator, nodes, options.query),
@@ -858,54 +822,20 @@ fn run() !void {
                 else => unreachable,
             }
         },
-        .runtime_artifact => {
-            const all_nodes = try loadSchema2Nodes(allocator, options.query.socket_path);
-            defer freeNodeSlice(allocator, all_nodes);
-            var selected = try loadSchema2Nodes(allocator, options.query.socket_path);
-            defer freeNodeSlice(allocator, selected);
-            try filterNodeSliceInPlace(allocator, &selected, options.query);
-            if (options.query.ids_file) |ids_file| {
-                try filterNodeSliceByIdsFileInPlace(allocator, &selected, ids_file);
-            }
-            try runRuntimeArtifact(allocator, all_nodes, selected, options.query);
-        },
-        .build_config => {
-            try runBuildConfig(allocator, options.query);
-        },
         .validate_chain => {
             const all_nodes = try loadSchema2Nodes(allocator, options.query.socket_path);
             defer freeNodeSlice(allocator, all_nodes);
             try runValidateChain(allocator, all_nodes, options.query);
         },
-        .find_duplicates => {
-            var state = try loadSchema2State(allocator, options.query.socket_path);
-            defer state.deinit(allocator);
-            try runFindDuplicates(allocator, &state, options.query);
-        },
-        .sync_source, .json2node, .add_node, .delete_node, .delete_nodes, .compact_ids => {
+        .sync_source, .json2node, .delete_node, .delete_nodes, .compact_ids => {
             var state = try loadSchema2State(allocator, options.query.socket_path);
             defer state.deinit(allocator);
             switch (options.command) {
                 .sync_source => try runSyncSource(allocator, &state, options.query),
                 .json2node => try runJson2Node(allocator, &state, options.query),
-                .add_node => try runAddNode(allocator, &state, options.query),
                 .delete_node => try runDeleteNode(allocator, &state, options.query),
                 .delete_nodes => try runDeleteNodes(allocator, &state, options.query),
                 .compact_ids => try runCompactIds(allocator, &state, options.query),
-                else => unreachable,
-            }
-        },
-        .dedupe => {
-            var state = try loadSchema2State(allocator, options.query.socket_path);
-            defer state.deinit(allocator);
-            try runDedupe(allocator, &state, options.query);
-        },
-        .reorder, .plan => {
-            var state = try loadSchema2State(allocator, options.query.socket_path);
-            defer state.deinit(allocator);
-            switch (options.command) {
-                .reorder => try runReorder(allocator, &state, options.query),
-                .plan => try runPlan(allocator, &state, options.query),
                 else => unreachable,
             }
         },
@@ -924,10 +854,8 @@ fn parseArgs(args: []const []const u8) !Options {
         if (std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "--help")) return error.HelpRequested;
         if (std.mem.eql(u8, args[1], "list")) break :blk Command.list;
         if (std.mem.eql(u8, args[1], "stat")) break :blk Command.stat;
-        if (std.mem.eql(u8, args[1], "find")) break :blk Command.find;
         if (std.mem.eql(u8, args[1], "current-env")) break :blk Command.current_env;
         if (std.mem.eql(u8, args[1], "airport-domains")) break :blk Command.airport_domains;
-        if (std.mem.eql(u8, args[1], "find-duplicates")) break :blk Command.find_duplicates;
         if (std.mem.eql(u8, args[1], "export-sources")) break :blk Command.export_sources;
         if (std.mem.eql(u8, args[1], "prune-export-sources")) break :blk Command.prune_export_sources;
         if (std.mem.eql(u8, args[1], "sync-refs")) break :blk Command.sync_refs;
@@ -938,53 +866,30 @@ fn parseArgs(args: []const []const u8) !Options {
         if (std.mem.eql(u8, args[1], "node2json")) break :blk Command.node2json;
         if (std.mem.eql(u8, args[1], "sync-source")) break :blk Command.sync_source;
         if (std.mem.eql(u8, args[1], "json2node")) break :blk Command.json2node;
-        if (std.mem.eql(u8, args[1], "add-node")) break :blk Command.add_node;
         if (std.mem.eql(u8, args[1], "delete-node")) break :blk Command.delete_node;
         if (std.mem.eql(u8, args[1], "delete-nodes")) break :blk Command.delete_nodes;
-        if (std.mem.eql(u8, args[1], "dedupe")) break :blk Command.dedupe;
         if (std.mem.eql(u8, args[1], "compact-ids")) break :blk Command.compact_ids;
         if (std.mem.eql(u8, args[1], "warm-cache")) break :blk Command.warm_cache;
-        if (std.mem.eql(u8, args[1], "runtime-artifact")) break :blk Command.runtime_artifact;
-        if (std.mem.eql(u8, args[1], "build-config")) break :blk Command.build_config;
         if (std.mem.eql(u8, args[1], "validate-chain")) break :blk Command.validate_chain;
-        if (std.mem.eql(u8, args[1], "reorder")) break :blk Command.reorder;
-        if (std.mem.eql(u8, args[1], "plan")) break :blk Command.plan;
         if (std.mem.eql(u8, args[1], "migrate-legacy")) break :blk Command.migrate_legacy;
         if (std.mem.eql(u8, args[1], "normalize-secrets")) break :blk Command.normalize_secrets;
-        if (std.mem.eql(u8, args[1], "node-stamp")) break :blk Command.node_stamp;
         if (std.mem.eql(u8, args[1], "airport-dns-runtime")) break :blk Command.airport_dns_runtime;
-        if (std.mem.eql(u8, args[1], "shunt-profile-validate")) break :blk Command.shunt_profile_validate;
-        if (std.mem.eql(u8, args[1], "shunt-profile-resolve")) break :blk Command.shunt_profile_resolve;
-        if (std.mem.eql(u8, args[1], "shunt-legacy-acl")) break :blk Command.shunt_legacy_acl;
-        if (std.mem.eql(u8, args[1], "shunt-tcp4")) break :blk Command.shunt_tcp;
-        if (std.mem.eql(u8, args[1], "shunt-udp4")) break :blk Command.shunt_udp;
-        if (std.mem.eql(u8, args[1], "shunt-dual")) break :blk Command.shunt_dual;
         if (std.mem.eql(u8, args[1], "shunt-request")) break :blk Command.shunt_request;
         if (std.mem.eql(u8, args[1], "shunt-digest")) break :blk Command.shunt_digest;
         if (std.mem.eql(u8, args[1], "shunt-journal")) break :blk Command.shunt_journal;
-        if (std.mem.eql(u8, args[1], "shunt-ondemand")) break :blk Command.shunt_ondemand;
         if (std.mem.eql(u8, args[1], "shunt-bundle")) break :blk Command.shunt_bundle;
-        if (std.mem.eql(u8, args[1], "shunt-runtime")) break :blk Command.shunt_runtime;
-        if (std.mem.eql(u8, args[1], "shunt-xray")) break :blk Command.shunt_xray;
-        if (std.mem.eql(u8, args[1], "shunt-cold")) break :blk Command.shunt_cold;
         if (std.mem.eql(u8, args[1], "shunt-plan")) break :blk Command.shunt_plan;
         if (std.mem.eql(u8, args[1], "shunt-preview")) break :blk Command.shunt_preview;
         if (std.mem.eql(u8, args[1], "shunt-confirm")) break :blk Command.shunt_confirm;
-        if (std.mem.eql(u8, args[1], "shunt-trace")) break :blk Command.shunt_trace;
-        if (std.mem.eql(u8, args[1], "shunt-profile-migrate")) break :blk Command.shunt_profile_migrate;
-        if (std.mem.eql(u8, args[1], "build-shunt-config")) break :blk Command.build_shunt_config;
         if (std.mem.eql(u8, args[1], "version")) break :blk Command.version;
         return error.InvalidArguments;
     };
 
     var query = QueryOptions{};
     // These offline commands have no socket or live output path. Only the
-    // migrator and candidate compiler accept a private export directory.
-    const exporting = command == .shunt_profile_migrate or command == .shunt_xray or command == .shunt_cold or command == .shunt_runtime or command == .shunt_bundle or command == .shunt_tcp or command == .shunt_udp or command == .shunt_dual or command == .shunt_ondemand or command == .shunt_journal;
-    if (command == .shunt_profile_validate or command == .shunt_profile_resolve or
-        command == .shunt_legacy_acl or exporting or command == .shunt_plan or
-        command == .shunt_preview or command == .shunt_confirm or command == .shunt_trace or command == .shunt_request or command == .shunt_digest)
-    {
+    // bundle compiler and journal accept a private export directory.
+    const exporting = command == .shunt_bundle or command == .shunt_journal;
+    if (exporting or command == .shunt_plan or command == .shunt_preview or command == .shunt_confirm or command == .shunt_request or command == .shunt_digest) {
         if (args.len == 3 and (std.mem.eql(u8, args[2], "--help") or std.mem.eql(u8, args[2], "-h"))) {
             try printCommandUsage(command, std.fs.File.stdout().deprecatedWriter());
             std.process.exit(0);
@@ -992,13 +897,13 @@ fn parseArgs(args: []const []const u8) !Options {
         var pos: usize = 2;
         while (pos < args.len) : (pos += 1) {
             const option = args[pos];
-            if ((command == .shunt_ondemand or command == .shunt_bundle) and std.mem.eql(u8, option, "--dat-dir")) {
+            if (command == .shunt_bundle and std.mem.eql(u8, option, "--dat-dir")) {
                 pos += 1;
                 if (pos == args.len or query.dat_dir != null or !std.fs.path.isAbsolute(args[pos])) return error.InvalidArguments;
                 query.dat_dir = args[pos];
                 continue;
             }
-            if ((command == .shunt_runtime or command == .shunt_bundle or command == .shunt_ondemand) and std.mem.eql(u8, option, "--bin-dir")) {
+            if (command == .shunt_bundle and std.mem.eql(u8, option, "--bin-dir")) {
                 pos += 1;
                 if (pos == args.len or query.bin_dir != null or !std.fs.path.isAbsolute(args[pos])) return error.InvalidArguments;
                 query.bin_dir = args[pos];
@@ -2042,7 +1947,7 @@ fn runCompactIds(allocator: std.mem.Allocator, state: *SchemaState, query: Query
             });
             var client = try SkipdClient.connect(query.socket_path);
             defer client.deinit();
-            try runSyncRefsCore(allocator, &client, state, &refs, query, std.io.null_writer);
+            try runSyncRefsCore(allocator, &client, state, &refs, query, null);
         }
     }
 
@@ -3256,25 +3161,8 @@ fn runShuntProfile(allocator: std.mem.Allocator, query: QueryOptions, command: C
 
     var buffer: [4096]u8 = undefined;
     var output = std.fs.File.stdout().writerStreaming(&buffer);
-    if ((command == .shunt_preview or command == .shunt_confirm or command == .shunt_trace) and document == .value) {
-        const ok = try shunt_preview.run(arena.allocator(), document.value, &output.interface, switch (command) {
-            .shunt_preview => .preview,
-            .shunt_confirm => .confirm,
-            .shunt_trace => .trace,
-            else => unreachable,
-        });
-        try output.interface.flush();
-        if (!ok) return error.ProfileRejected;
-        return;
-    }
-    if ((command == .shunt_tcp or command == .shunt_udp or command == .shunt_dual) and document == .value) {
-        const render = switch (command) {
-            .shunt_tcp => &shunt_tcp.run,
-            .shunt_udp => &shunt_udp.run,
-            .shunt_dual => &shunt_dual.run,
-            else => unreachable,
-        };
-        const ok = try render(arena.allocator(), document.value, query.output_dir.?, &output.interface);
+    if ((command == .shunt_preview or command == .shunt_confirm) and document == .value) {
+        const ok = try shunt_preview.run(arena.allocator(), document.value, &output.interface, if (command == .shunt_preview) .preview else .confirm);
         try output.interface.flush();
         if (!ok) return error.ProfileRejected;
         return;
@@ -3291,20 +3179,8 @@ fn runShuntProfile(allocator: std.mem.Allocator, query: QueryOptions, command: C
         try output.interface.flush();
         return;
     }
-    if (command == .shunt_ondemand and document == .value) {
-        const ok = try shunt_ondemand.run(arena.allocator(), document.value, query.output_dir.?, query.bin_dir orelse "/koolshare/bin", query.dat_dir orelse "/koolshare/ss/rules_ng2/dat", &output.interface);
-        try output.interface.flush();
-        if (!ok) return error.ProfileRejected;
-        return;
-    }
-    if ((command == .shunt_runtime or command == .shunt_bundle) and document == .value) {
-        const ok = try shunt_runtime.run(arena.allocator(), document.value, query.output_dir.?, query.bin_dir orelse "/koolshare/bin", if (command == .shunt_bundle) query.dat_dir orelse "/koolshare/ss/rules_ng2/dat" else null, &output.interface);
-        try output.interface.flush();
-        if (!ok) return error.ProfileRejected;
-        return;
-    }
-    if ((command == .shunt_xray or command == .shunt_cold) and document == .value) {
-        const ok = try shunt_xray.run(arena.allocator(), document.value, query.output_dir.?, &output.interface, command == .shunt_cold);
+    if (command == .shunt_bundle and document == .value) {
+        const ok = try shunt_runtime.run(arena.allocator(), document.value, query.output_dir.?, query.bin_dir orelse "/koolshare/bin", query.dat_dir orelse "/koolshare/ss/rules_ng2/dat", &output.interface);
         try output.interface.flush();
         if (!ok) return error.ProfileRejected;
         return;
@@ -3315,45 +3191,17 @@ fn runShuntProfile(allocator: std.mem.Allocator, query: QueryOptions, command: C
         if (!ok) return error.ProfileRejected;
         return;
     }
-    if (command == .shunt_profile_migrate and document == .value) {
-        const ok = try shunt_migration.run(arena.allocator(), try data, document.value, query.output_dir.?, &output.interface);
-        try output.interface.flush();
-        if (!ok) return error.ProfileRejected;
-        return;
-    }
-    if (command == .shunt_legacy_acl) {
-        const rejected = switch (document) {
-            .failure => |failure| failure,
-            .value => |value| if (shunt_legacy_acl.inspect(arena.allocator(), value)) |acl| {
-                try std.json.Stringify.value(acl, .{}, &output.interface);
-                try output.interface.writeByte('\n');
-                try output.interface.flush();
-                return;
-            } else |err| shunt_legacy_acl.failure(err),
-        };
-        try rejected.write(&output.interface);
-        try output.interface.flush();
-        return error.ProfileRejected;
-    }
-    const result: shunt_resolver.Result = switch (document) {
-        .failure => |failure| .{ .validation = failure },
-        .value => |value| if (command == .shunt_profile_validate)
-            .{ .validation = shunt_profile.validateValue(arena.allocator(), value) catch
-                shunt_profile.Result.failure(.@"error", "memory", "校验资源不足") }
-        else
-            shunt_resolver.resolve(arena.allocator(), value) catch |err| .{ .validation = switch (err) {
-                error.OutOfMemory => shunt_profile.Result.failure(.@"error", "memory", "解析资源不足"),
-                error.TooLarge => shunt_profile.Result.failure(.@"error", "too_large", "引用结果超过容量限制"),
-                else => shunt_profile.Result.failure(.corrupted, "invalid_catalog", "节点、预设目录或解析上下文无效"),
-            } },
+    const rejected = switch (document) {
+        .failure => |failure| failure,
+        .value => shunt_profile.Result.failure(.@"error", "invalid_command", "无效的分流命令"),
     };
-    const ok = try result.write(&output.interface);
+    try rejected.write(&output.interface);
     try output.interface.flush();
-    if (!ok) return error.ProfileRejected;
+    return error.ProfileRejected;
 }
 
-test "preview, confirmation and trace accept snapshot input only" {
-    for ([_][]const u8{ "shunt-preview", "shunt-confirm", "shunt-trace" }) |cmd| {
+test "preview and confirmation accept snapshot input only" {
+    for ([_][]const u8{ "shunt-preview", "shunt-confirm" }) |cmd| {
         try std.testing.expect((try parseArgs(&.{ "node-tool", cmd, "--stdin" })).query.stdin_input);
         try std.testing.expectEqualStrings("draft 2.json", (try parseArgs(&.{ "node-tool", cmd, "--file", "draft 2.json" })).query.input.?);
         for ([_][]const u8{ "--socket", "--output", "--output-dir", "--plan", "--source" }) |option|
@@ -3372,38 +3220,16 @@ test "shunt-plan accepts only snapshot input" {
     try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "node-tool", cmd, "--stdin", "--file", "test" }));
 }
 
-test "migration accepts exactly one temporary destination and has no live options" {
-    const cmd = "shunt-profile-migrate";
-    const args = (try parseArgs(&.{ "node-tool", cmd, "--output-dir", "/tmp/new", "--file", "test input" })).query;
-    try std.testing.expectEqualStrings("/tmp/new", args.output_dir.?);
-    try std.testing.expectEqualStrings("test input", args.input.?);
-    try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "node-tool", cmd, "--stdin" }));
-    try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "node-tool", cmd, "--output-dir", "/tmp/a", "--output-dir", "/tmp/b" }));
-    try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "node-tool", cmd, "--output-dir", "/tmp/a", "--socket", "skipd" }));
-    try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "node-tool", cmd, "--file", "a", "--output-dir", "/tmp/a", "--stdin" }));
-}
-
-test "shunt-profile-validate input is unambiguous" {
-    try std.testing.expect((try parseArgs(&.{ "node-tool", "shunt-profile-resolve" })).query.stdin_input);
-    try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "node-tool", "shunt-profile-resolve", "--socket", "bad" }));
-    try std.testing.expect((try parseArgs(&.{ "node-tool", "shunt-profile-validate" })).query.stdin_input);
-    try std.testing.expectEqualStrings("a b", (try parseArgs(&.{ "node-tool", "shunt-profile-validate", "--file", "a b" })).query.input.?);
-    try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "node-tool", "shunt-profile-validate", "--stdin", "--file", "a" }));
-    try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "node-tool", "shunt-profile-validate", "--output", "a" }));
-}
-
 test {
     _ = shunt_profile;
-    _ = shunt_resolver;
-    _ = shunt_legacy_acl;
-    _ = shunt_migration;
+    _ = @import("shunt_resolver.zig");
+    _ = @import("shunt_legacy_acl.zig");
+    _ = @import("shunt_migration.zig");
     _ = shunt_plan;
-    _ = shunt_xray;
+    _ = @import("shunt_xray.zig");
     _ = shunt_runtime;
-    _ = shunt_tcp;
-    _ = shunt_udp;
-    _ = shunt_dual;
-    _ = shunt_ondemand;
+    _ = @import("shunt_dual.zig");
+    _ = @import("shunt_ondemand.zig");
     _ = shunt_journal;
     _ = shunt_preview;
     _ = @import("shunt_migration_files.zig");
@@ -9839,10 +9665,8 @@ fn printUsage(writer: anytype) !void {
         "Usage:\n" ++
             "  node-tool list [options]\n" ++
             "  node-tool stat [options]\n" ++
-            "  node-tool find [options]\n" ++
             "  node-tool current-env [options]\n" ++
             "  node-tool airport-domains [options]\n" ++
-            "  node-tool find-duplicates [options]\n" ++
             "  node-tool export-sources [options]\n" ++
             "  node-tool prune-export-sources [options]\n" ++
             "  node-tool sync-refs [options]\n" ++
@@ -9853,39 +9677,21 @@ fn printUsage(writer: anytype) !void {
             "  node-tool node2json [options]\n" ++
             "  node-tool sync-source [options]\n" ++
             "  node-tool json2node [options]\n" ++
-            "  node-tool add-node [options]\n" ++
             "  node-tool delete-node [options]\n" ++
             "  node-tool delete-nodes [options]\n" ++
-            "  node-tool dedupe [options]\n" ++
             "  node-tool compact-ids [options]\n" ++
             "  node-tool warm-cache [options]\n" ++
-            "  node-tool runtime-artifact [options]\n" ++
-            "  node-tool build-config [options]\n" ++
             "  node-tool validate-chain [options]\n" ++
-            "  node-tool reorder [options]\n" ++
-            "  node-tool plan [options]\n" ++
             "  node-tool migrate-legacy [options]\n" ++
             "  node-tool normalize-secrets [options]\n" ++
-            "  node-tool node-stamp [options]\n" ++
             "  node-tool airport-dns-runtime [options]\n" ++
-            "  node-tool build-shunt-config [options]\n" ++
-            "  node-tool shunt-profile-validate [--file path | --stdin]\n" ++
-            "  node-tool shunt-profile-resolve [--file path | --stdin]\n" ++
-            "  node-tool shunt-legacy-acl [--file path | --stdin]\n" ++
             "  node-tool shunt-journal --output-dir <private>/shunt-ledger --stdin\n" ++
             "  node-tool shunt-plan [--file path | --stdin]\n" ++
-            "  node-tool shunt-tcp4 --output-dir /tmp/private/tcp4 [--file path | --stdin]\n" ++
-            "  node-tool shunt-udp4 --output-dir /tmp/private/udp4 [--file path | --stdin]\n" ++
-            "  node-tool shunt-dual --output-dir /tmp/private/dual [--file path | --stdin]\n" ++
-            "  node-tool shunt-ondemand --output-dir /tmp/private/ondemand [--bin-dir dir] [--dat-dir dir] [--file path | --stdin]\n" ++
             "  node-tool shunt-bundle --output-dir /tmp/private/material [--bin-dir path] [--dat-dir path] [--file path | --stdin]\n" ++
-            "  node-tool shunt-runtime --output-dir /tmp/private/runtime [--bin-dir path] [--file path | --stdin]\n" ++
-            "  node-tool shunt-xray --output-dir /tmp/private/candidate [--file path | --stdin]\n" ++
-            "  node-tool shunt-cold --output-dir /tmp/private/candidate [--file path | --stdin]\n" ++
             "  node-tool shunt-preview [--file path | --stdin]\n" ++
             "  node-tool shunt-confirm [--file path | --stdin]\n" ++
-            "  node-tool shunt-trace [--file path | --stdin]\n" ++
-            "  node-tool shunt-profile-migrate --output-dir /tmp/directory [--file path | --stdin]\n" ++
+            "  node-tool shunt-request --stdin\n" ++
+            "  node-tool shunt-digest --stdin\n" ++
             "  node-tool version\n",
     );
 }
@@ -9894,10 +9700,8 @@ fn printCommandUsage(command: Command, writer: anytype) !void {
     switch (command) {
         .list => try writer.writeAll("Usage: node-tool list [--ids 1,2,3] [--source user|subscribe] [--source-tag tag] [--profile-id value] [--effective] [--airport-identity value] [--protocol type] [--name keyword] [--identity value] [--format table|json|jsonl] [--socket path]\n"),
         .stat => try writer.writeAll("Usage: node-tool stat [--ids 1,2,3] [--source user|subscribe] [--source-tag tag] [--profile-id value] [--effective] [--airport-identity value] [--protocol type] [--name keyword] [--identity value] [--format text|json|summary] [--socket path]\n"),
-        .find => try writer.writeAll("Usage: node-tool find [--name keyword] [--identity value] [--source-tag tag] [--profile-id value] [--airport-identity value] [--protocol type] [--format table|json|jsonl] [--socket path]\n"),
         .current_env => try writer.writeAll("Usage: node-tool current-env [--ids 23 | --identity xxx_yyy] [--fields name,type,server] [--socket path]\n"),
         .airport_domains => try writer.writeAll("Usage: node-tool airport-domains [--ids 1,2,3] [--source user|subscribe] [--source-tag tag] [--profile-id value] [--airport-identity value] [--group name] [--protocol type] [--name keyword] [--identity value] [--format text|json] [--socket path]\n"),
-        .find_duplicates => try writer.writeAll("Usage: node-tool find-duplicates [--match identity|config|all] [--format text|json|shell] [--socket path]\n"),
         .export_sources => try writer.writeAll("Usage: node-tool export-sources --output-dir /tmp/fancyss_subs --meta /tmp/fancyss_subs/local_split_meta.tsv [--accounts /tmp/fancyss_subs/accounts.json] [--all-jsonl /tmp/fancyss_subs/ss_nodes_spl.txt] [--source user|subscribe] [--source-tag tag] [--profile-id value] [--airport-identity value] [--group name] [--protocol type] [--name keyword] [--identity value] [--format text|json|shell] [--socket path]\n"),
         .prune_export_sources => try writer.writeAll("Usage: node-tool prune-export-sources --meta /tmp/fancyss_subs/local_split_meta.tsv --active-source-tags /tmp/fancyss_subs/active_source_tags.txt [--format text|json|shell]\n"),
         .sync_refs => try writer.writeAll("Usage: node-tool sync-refs [--plan /tmp/plan.tsv] [--old-current-id id] [--old-current-name name] [--old-failover-id id] [--old-failover-name name] [--format shell|text] [--socket path]\n"),
@@ -9908,41 +9712,21 @@ fn printCommandUsage(command: Command, writer: anytype) !void {
         .node2json => try writer.writeAll("Usage: node-tool node2json [--schema2] [--ids 1,2,3] [--source user|subscribe] [--source-tag tag] [--profile-id value] [--airport-identity value] [--name keyword] [--identity value] [--format json|jsonl] [--canonical] [--socket path]\n"),
         .sync_source => try writer.writeAll("Usage: node-tool sync-source --source-tag tag [--input nodes.jsonl | --stdin] [--reuse-ids] [--normalized-output file] [--plan-output file] [--plan-format shell|json|text] [--dry-run] [--socket path]\n"),
         .json2node => try writer.writeAll("Usage: node-tool json2node [--input nodes.jsonl | --stdin] [--mode append|replace] [--reuse-ids] [--source user|subscribe] [--normalized-output file] [--plan-output file] [--plan-format shell|json|text] [--dry-run] [--socket path]\n"),
-        .add_node => try writer.writeAll("Usage: node-tool add-node [--input node.json | --stdin] [--position tail|head|before:<id>|after:<id>] [--source user|subscribe] [--dry-run] [--socket path]\n"),
         .delete_node => try writer.writeAll("Usage: node-tool delete-node [--ids 23 | --identity xxx_yyy | --name keyword] [--dry-run] [--socket path]\n"),
         .delete_nodes => try writer.writeAll("Usage: node-tool delete-nodes [--ids 1,2,3 | --identity xxx_yyy | --name keyword | --source-tag tag | --profile-id value | --source user|subscribe | --group name | --airport-identity value | --protocol type | --all-subscribe | --all] [--dry-run] [--socket path]\n"),
-        .dedupe => try writer.writeAll("Usage: node-tool dedupe [--match identity|config|all] [--dry-run] [--socket path]\n"),
         .compact_ids => try writer.writeAll("Usage: node-tool compact-ids [--dry-run] [--socket path]\n"),
         .warm_cache => try writer.writeAll("Usage: node-tool warm-cache [--env] [--json] [--direct-domains] [--webtest] [--ids 1,2,3 | --ids-file /tmp/ids.txt] [--source user|subscribe] [--source-tag tag] [--profile-id value] [--effective] [--airport-identity value] [--group name] [--protocol type] [--name keyword] [--identity value] [--socket path]\n"),
-        .runtime_artifact => try writer.writeAll("Usage: node-tool runtime-artifact --profile webtest|shunt --output-dir /tmp/fancyss_runtime [--ids 1,2,3 | --ids-file /tmp/ids.txt] [--source user|subscribe] [--source-tag tag] [--profile-id value] [--effective] [--airport-identity value] [--group name] [--protocol type] [--name keyword] [--identity value] [--socket path]\n"),
-        .build_config => try writer.writeAll("Usage: node-tool build-config --id <node_id> --output /koolshare/ss/xray.json [--obfs-port <port>] [--chain-dir <dir>] [--node-json-file <path>] [--socket path]\n"),
         .validate_chain => try writer.writeAll("Usage: node-tool validate-chain --relay-id <id> --landing-id <id> [--resolve-dns] [--socket path]\n"),
-        .reorder => try writer.writeAll("Usage: node-tool reorder [--ids 5,3,1 | --sort name|created|updated|id|protocol] [--source user|subscribe] [--source-tag tag] [--profile-id value] [--airport-identity value] [--group name] [--protocol type] [--name keyword] [--identity value] [--dry-run] [--socket path]\n"),
-        .plan => try writer.writeAll("Usage: node-tool plan [--input nodes.jsonl | --stdin] [--mode append|replace] [--reuse-ids] [--source user|subscribe] [--format json|text|shell] [--socket path]\n"),
         .migrate_legacy => try writer.writeAll("Usage: node-tool migrate-legacy [--meta /tmp/legacy_subscribe_sources.tsv] [--dry-run] [--socket path]\n"),
         .normalize_secrets => try writer.writeAll("Usage: node-tool normalize-secrets [--force] [--anytls-only] [--dry-run] [--socket path]\n"),
-        .node_stamp => try writer.writeAll("Usage: node-tool node-stamp [--id <id> | --ids 1,2,3] [--socket path]\n"),
         .airport_dns_runtime => try writer.writeAll("Usage: node-tool airport-dns-runtime [--conf-dir /koolshare/configs/fancyss] [--airport-domains path] [--output-dir /tmp] [--current-airport id]\n"),
-        .shunt_profile_validate => try writer.writeAll("Usage: node-tool shunt-profile-validate [--file path | --input path | --stdin] (default: stdin)\n"),
-        .shunt_profile_resolve => try writer.writeAll("Usage: node-tool shunt-profile-resolve [--file path | --input path | --stdin] (default: stdin)\n"),
-        .shunt_legacy_acl => try writer.writeAll("Usage: node-tool shunt-legacy-acl [--file path | --input path | --stdin] (default: stdin)\n"),
-        .shunt_tcp => try writer.writeAll("Usage: node-tool shunt-tcp4 --output-dir /tmp/private/tcp4 [--file path | --stdin]\n"),
-        .shunt_udp => try writer.writeAll("Usage: node-tool shunt-udp4 --output-dir /tmp/private/udp4 [--file path | --stdin]\n"),
-        .shunt_dual => try writer.writeAll("Usage: node-tool shunt-dual --output-dir /tmp/private/dual [--file path | --stdin]\n"),
         .shunt_request => try writer.writeAll("Usage: node-tool shunt-request --stdin\n"),
         .shunt_digest => try writer.writeAll("Usage: node-tool shunt-digest --stdin\n"),
         .shunt_journal => try writer.writeAll("Usage: node-tool shunt-journal --output-dir <private>/shunt-ledger --stdin\nArchive operations: archive-install, archive-info, archive-load, archive-boot, archive-save, archive-discard, archive-normalize, archive-export, archive-restore\n"),
-        .shunt_ondemand => try writer.writeAll("Usage: node-tool shunt-ondemand --output-dir /tmp/private/ondemand [--bin-dir dir] [--dat-dir dir] [--file path | --stdin]\n"),
         .shunt_bundle => try writer.writeAll("Usage: node-tool shunt-bundle --output-dir /tmp/private/material [--bin-dir dir] [--dat-dir dir] [--file path | --stdin]\n"),
-        .shunt_runtime => try writer.writeAll("Usage: node-tool shunt-runtime --output-dir /tmp/private/runtime [--bin-dir path] [--file path | --stdin]\n"),
-        .shunt_xray => try writer.writeAll("Usage: node-tool shunt-xray --output-dir /tmp/private/candidate [--file path | --input path | --stdin]\n"),
-        .shunt_cold => try writer.writeAll("Usage: node-tool shunt-cold --output-dir /tmp/private/candidate [--file path | --input path | --stdin]\n"),
         .shunt_plan => try writer.writeAll("Usage: node-tool shunt-plan [--file path | --input path | --stdin] (default: stdin)\n"),
         .shunt_preview => try writer.writeAll("Usage: node-tool shunt-preview [--file path | --input path | --stdin] (default: stdin)\n"),
         .shunt_confirm => try writer.writeAll("Usage: node-tool shunt-confirm [--file path | --input path | --stdin] (default: stdin)\n"),
-        .shunt_trace => try writer.writeAll("Usage: node-tool shunt-trace [--file path | --input path | --stdin] (default: stdin)\n"),
-        .shunt_profile_migrate => try writer.writeAll("Usage: node-tool shunt-profile-migrate --output-dir /tmp/directory [--file path | --input path | --stdin] (default: stdin)\n"),
-        .build_shunt_config => try writer.writeAll("Usage: node-tool build-shunt-config --id <node_id> --output /koolshare/ss/xray.json [--default-target id|DIRECT] [--runtime-dir /tmp/fancyss_shunt] [--backend geodata|plain] [--presets-file path] [--anytls-conf path] [--tuic-limit n] [--ssr-limit n] [--arch-label str] [--node-json-file path] [--socket path]\n"),
         .version => try writer.writeAll("Usage: node-tool version\n"),
     }
 }
@@ -9991,24 +9775,6 @@ test "parse current-env args" {
     try std.testing.expect(options.command == .current_env);
     try std.testing.expect(std.mem.eql(u8, options.query.ids_csv.?, "23"));
     try std.testing.expect(std.mem.eql(u8, options.query.fields.?, "name,type,server"));
-}
-
-test "parse runtime artifact args" {
-    const args = [_][]const u8{
-        "node-tool",
-        "runtime-artifact",
-        "--profile",
-        "shunt",
-        "--output-dir",
-        "/tmp/fancyss_runtime",
-        "--ids-file",
-        "/tmp/runtime_ids.txt",
-    };
-    const options = try parseArgs(&args);
-    try std.testing.expect(options.command == .runtime_artifact);
-    try std.testing.expect(std.mem.eql(u8, options.query.profile.?, "shunt"));
-    try std.testing.expect(std.mem.eql(u8, options.query.output_dir.?, "/tmp/fancyss_runtime"));
-    try std.testing.expect(std.mem.eql(u8, options.query.ids_file.?, "/tmp/runtime_ids.txt"));
 }
 
 test "parse json2node plan output args" {
@@ -11594,7 +11360,10 @@ fn runSyncRefs(allocator: std.mem.Allocator, state: *SchemaState, query: QueryOp
     var client = try SkipdClient.connect(query.socket_path);
     defer client.deinit();
 
-    try runSyncRefsCore(allocator, &client, state, &plan, query, std.fs.File.stdout().deprecatedWriter());
+    var out_buf = std.ArrayList(u8){};
+    defer out_buf.deinit(allocator);
+    try runSyncRefsCore(allocator, &client, state, &plan, query, &out_buf);
+    if (out_buf.items.len > 0) try std.fs.File.stdout().writeAll(out_buf.items);
 }
 
 fn runSyncRefsCore(
@@ -11603,7 +11372,7 @@ fn runSyncRefsCore(
     state: *const SchemaState,
     plan: *const ParsedPlanRefs,
     query: QueryOptions,
-    out_writer: anytype,
+    out_buf: ?*std.ArrayList(u8),
 ) !void {
 
     var notices = std.ArrayList(RefNoticeItem){};
@@ -11740,16 +11509,19 @@ fn runSyncRefsCore(
     try client.removeKey(allocator, "fss_reference_notice_ts");
 
     // 5. Emit machine-readable shell output
-    for (unresolved_labels.items) |lbl| {
-        try out_writer.print("unresolved_rule\t{s}\n", .{lbl});
+    if (out_buf) |buf| {
+        const out_writer = buf.writer(allocator);
+        for (unresolved_labels.items) |lbl| {
+            try out_writer.print("unresolved_rule\t{s}\n", .{lbl});
+        }
+        try out_writer.print("summary\t{d}\t{d}\t{d}\t{d}\t{d}\n", .{
+            changed_default,
+            changed_rules,
+            synced_identities,
+            unresolved,
+            notices.items.len,
+        });
     }
-    try out_writer.print("summary\t{d}\t{d}\t{d}\t{d}\t{d}\n", .{
-        changed_default,
-        changed_rules,
-        synced_identities,
-        unresolved,
-        notices.items.len,
-    });
 }
 
 fn isDigitsOnly(s: []const u8) bool {
@@ -11866,7 +11638,7 @@ fn runInlineSyncRefsAfterWrite(
     } else {
         var parsed_plan = try parsedPlanRefsFromSummaryAlloc(allocator, summary);
         defer parsed_plan.deinit(allocator);
-        try runSyncRefsCore(allocator, &client, state, &parsed_plan, query, out_w);
+        try runSyncRefsCore(allocator, &client, state, &parsed_plan, query, &out_buf);
     }
 
     if (query.refs_output) |refs_path| {

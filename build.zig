@@ -11,6 +11,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .single_threaded = true,
         .strip = optimize != .Debug,
+        .unwind_tables = if (optimize == .Debug) null else .none,
     });
 
     root_module.addCSourceFile(.{ .file = b.path("src/vendor/musl_sha256.c") });

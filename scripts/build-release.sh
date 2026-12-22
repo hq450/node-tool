@@ -181,6 +181,7 @@ build_target() {
     "$ZIG_BIN" build-exe "$ROOT_DIR/src/main.zig" "$ROOT_DIR/src/vendor/musl_sha256.c" \
         -O ReleaseSmall \
         -fstrip \
+        -fno-unwind-tables \
         -fsingle-threaded \
         -lc \
         -target "$zig_target" \

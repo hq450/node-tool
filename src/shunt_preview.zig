@@ -4,13 +4,12 @@ const std = @import("std");
 const ctx = @import("shunt_plan_context.zig");
 const planner = @import("shunt_plan.zig");
 const token = @import("shunt_confirmation.zig");
-const tracer = @import("shunt_trace.zig");
 const profile = @import("shunt_profile.zig");
 const Allocator = ctx.Allocator;
 const Value = ctx.Value;
 const Text = ctx.Text;
 const eq = ctx.eq;
-pub const Operation = enum { preview, confirm, trace };
+pub const Operation = enum { preview, confirm };
 
 fn fields(input: Value, keys: []const Text) !void {
     if (input != .object) return error.InvalidContext;
@@ -21,24 +20,6 @@ fn fields(input: Value, keys: []const Text) !void {
     }
 }
 
-fn queries(input: Value) ![]const Value {
-    const list = input.object.get("queries") orelse return &.{};
-    if (list != .array or list.array.items.len > 256) return error.InvalidQuery;
-    return list.array.items;
-}
-
-fn traceable(p: *const planner.Plan) bool {
-    if (!p.routingCompiled) return false;
-    for (p.errors) |e| {
-        if (eq(e.code, "migration_missing") or eq(e.code, "migration_mismatch") or
-            eq(e.code, "main_unavailable") or eq(e.code, "invalid_chain") or
-            eq(e.code, "chain_endpoint") or eq(e.code, "slot_exhausted") or
-            eq(e.code, "chain_same_server") or eq(e.code, "chain_same_source") or eq(e.code, "unsupported_node") or
-            eq(e.code, "sidecar_unavailable")) return false;
-    }
-    return true;
-}
-
 fn send(value: anytype, out: *std.Io.Writer) !bool {
     var buf: [2048]u8 = undefined;
     var size = std.Io.Writer.Discarding.init(&buf);
@@ -47,35 +28,6 @@ fn send(value: anytype, out: *std.Io.Writer) !bool {
     try std.json.Stringify.value(value, .{}, out);
     try out.writeByte('\n');
     return value.ok;
-}
-
-fn packet(a: Allocator, built: *const planner.Compiled, raw: Value) !tracer.Result {
-    if (built.xray_lists) |lists| {
-        if (raw != .object or raw.object.contains("xrayLists")) return error.InvalidQuery;
-        var q = try raw.object.cloneWithAllocator(a);
-        try q.put("xrayLists", lists);
-        return tracer.trace(a, &built.plan, .{ .object = q });
-    }
-    return tracer.trace(a, &built.plan, raw);
-}
-
-fn traceOnly(a: Allocator, input: Value, out: *std.Io.Writer) !bool {
-    try fields(input, &.{ "snapshot", "queries" });
-    const items = try queries(input);
-    if (items.len == 0) return error.InvalidQuery;
-    const built = try planner.build(a, try token.snapshot(a, try ctx.required(input, "snapshot")));
-    const p = switch (built) {
-        .failure => |issue| {
-            try issue.write(out);
-            return false;
-        },
-        .compiled => |compiled| compiled.plan,
-    };
-    var results: std.ArrayList(tracer.Result) = .empty;
-    if (traceable(&p)) {
-        for (items) |q| try results.append(a, try packet(a, &built.compiled, q));
-    }
-    return send(.{ .ok = p.ok, .traces = results.items, .errors = p.errors, .warnings = p.warnings }, out);
 }
 
 fn fail(err: anyerror, out: *std.Io.Writer) !bool {
@@ -93,7 +45,6 @@ fn fail(err: anyerror, out: *std.Io.Writer) !bool {
 }
 
 const diff = @import("shunt_plan_diff.zig");
-const TracePair = struct { running: ?tracer.Result, candidate: tracer.Result };
 const labels = [_]Text{
     "Tier 0 · 无需重载服务",
     "Tier 1 · 仅更新 Xray 路由",
@@ -162,17 +113,6 @@ fn preview(a: Allocator, input: Value, output: *std.Io.Writer, confirming: bool)
         }
     }
 
-    const items = try queries(input);
-    var traces: std.ArrayList(TracePair) = .empty;
-    if (traceable(&next.plan) and (previous == null or traceable(&previous.?.plan))) {
-        for (items) |q| {
-            const split = q == .object and (q.object.contains("running") or q.object.contains("candidate"));
-            if (split) try fields(q, &.{ "running", "candidate" });
-            const result = try packet(a, &next, if (split) try ctx.required(q, "candidate") else q);
-            const prior = if (previous) |*old| try packet(a, old, if (split) try ctx.required(q, "running") else q) else null;
-            try traces.append(a, .{ .running = prior, .candidate = result });
-        }
-    }
     const tier: ?u8 = if (changes) |c| c.tier else null;
     const ok = proposed != null;
     const status: Text = if (conflict) "conflict" else if (!ok) "blocked" else if (verify) "confirmed" else "preview";
@@ -204,14 +144,14 @@ fn preview(a: Allocator, input: Value, output: *std.Io.Writer, confirming: bool)
         .warnings = log.warnings.items,
         .risks = risks,
         .quota = next.plan.resources,
-        .traces = traces.items,
+        .traces = &[_]u8{},
         .runningPlan = if (previous) |*old| &old.plan else null,
         .candidatePlan = &next.plan,
     }, output);
 }
 
 pub fn run(a: Allocator, input: Value, out: *std.Io.Writer, op: Operation) !bool {
-    const result = if (op == .trace) traceOnly(a, input, out) else preview(a, input, out, op == .confirm);
+    const result = preview(a, input, out, op == .confirm);
     return result catch |err| switch (err) {
         error.WriteFailed => error.WriteFailed,
         else => fail(err, out),
@@ -219,7 +159,6 @@ pub fn run(a: Allocator, input: Value, out: *std.Io.Writer, op: Operation) !bool
 }
 
 test {
-    _ = tracer;
     _ = token;
     _ = diff;
 }
