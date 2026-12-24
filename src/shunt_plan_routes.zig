@@ -5,6 +5,7 @@
 const std = @import("std");
 const resolver = @import("shunt_resolver.zig");
 const profile = @import("shunt_profile.zig");
+const groups_mod = @import("shunt_groups.zig");
 const trim = @import("shunt_fields.zig").trimField;
 const Allocator = std.mem.Allocator;
 const Text = []const u8;
@@ -442,6 +443,10 @@ const Builder = struct {
 /// Inputs borrow the same request arena. Only the B03 main tag is ordered:
 /// it is registered first, even if no rule references the main node.
 pub fn compile(a: Allocator, profiles: Value, resolved: resolver.Report, main_mode: u8, ipv6: bool, v6mac: bool, v4mac: bool) !Result {
+    return compileWithGroups(a, profiles, resolved, null, main_mode, ipv6, v6mac, v4mac);
+}
+
+pub fn compileWithGroups(a: Allocator, profiles: Value, resolved: resolver.Report, grp: ?groups_mod.Result, main_mode: u8, ipv6: bool, v6mac: bool, v4mac: bool) !Result {
     const cards = profiles.object.get("devices").?.array.items;
     var has_xray = false;
     for (cards) |c| {
@@ -460,13 +465,24 @@ pub fn compile(a: Allocator, profiles: Value, resolved: resolver.Report, main_mo
     }
     if (main_mode != 7 and !has_xray and !has_main_group) return .{};
     if (!resolved.ok or !eq(resolved.mainStatus, "exact") or resolved.physicalTags.len == 0) return error.InvalidResolution;
+    const effective_main = if (grp) |g| (if (g.mainOutboundTag.len > 0) g.mainOutboundTag else resolved.physicalTags[0]) else resolved.physicalTags[0];
     var b = Builder{
         .a = a,
-        .main = resolved.physicalTags[0],
+        .main = effective_main,
         .legacy = eq(get(profiles, "blacklist_policy"), "legacy_before_user_rules"),
     };
-    for (resolved.references) |ref| {
-        if (!ref.active) continue;
+    for (resolved.references) |raw_ref| {
+        if (!raw_ref.active) continue;
+        var ref = raw_ref;
+        if (ref.groupId.len > 0) {
+            if (grp) |gres| {
+                if (gres.byId(ref.groupId)) |g| {
+                    if (eq(g.strategy, "manual") and g.selectedTag.len > 0) {
+                        ref.outboundTag = g.selectedTag;
+                    }
+                }
+            }
+        }
         if ((ref.status != .exact and ref.status != .rebound) or ref.outboundTag.len == 0) return error.InvalidResolution;
         if (eq(ref.ruleId, "__default__")) {
             try b.defaults.putNoClobber(a, ref.cardId, ref);

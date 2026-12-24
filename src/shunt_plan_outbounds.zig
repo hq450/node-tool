@@ -192,8 +192,14 @@ pub fn collect(a: Allocator, input: Value, mode: u8, caps: ctx.Capabilities, dir
     }
     for (grp.groups) |g| {
         if (!g.active) continue;
-        for (g.memberNodeIds) |nid| {
-            try d.add(nid, .{ .deviceId = "__group__", .ruleId = g.id, .role = "group_member" });
+        if (eq(g.strategy, "manual")) {
+            if (g.selectedNodeId.len > 0) {
+                try d.add(g.selectedNodeId, .{ .deviceId = "__group__", .ruleId = g.id, .role = "group_member" });
+            }
+        } else {
+            for (g.memberNodeIds) |nid| {
+                try d.add(nid, .{ .deviceId = "__group__", .ruleId = g.id, .role = "group_member" });
+            }
         }
         if (g.fallbackNodeId.len > 0) {
             try d.add(g.fallbackNodeId, .{ .deviceId = "__group__", .ruleId = g.id, .role = "group_fallback" });

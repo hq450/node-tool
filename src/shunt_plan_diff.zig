@@ -46,6 +46,7 @@ pub const Actions = struct {
     listeners: bool = false,
     setLayout: bool = false,
     observatory: bool = false,
+    balancers: bool = false,
     endpoints: bool = false,
     replaced: bool = false,
     sidecars: bool = false,
@@ -58,7 +59,7 @@ pub const Actions = struct {
     dns: bool = false,
 
     fn tier(self: Actions, cold_tier: bool) u8 {
-        if (cold_tier or self.listeners or self.setLayout or self.observatory) return 4;
+        if (cold_tier or self.listeners or self.setLayout or self.observatory or self.balancers) return 4;
         if (self.dns) return 3;
         if (self.firewall or self.staticSets or self.endpoints or self.replaced or self.main or self.sidecars or self.chains) return 2;
         return if (self.routing) 1 else 0;
@@ -194,7 +195,7 @@ const Projection = struct {
         const endpoint = result.endpoints.get(main_tag) orelse "";
         var bal_list: std.ArrayList(Text) = .empty;
         for (p.nodeGroups) |g| {
-            if (!g.active) continue;
+            if (!g.active or eq(g.strategy, "manual")) continue;
             try bal_list.append(a, try auth.hash(a, .{ g.balancerTag, g.strategy, g.selectors, g.fallbackTag }));
         }
         result.balancersSig = try auth.hash(a, bal_list.items);
@@ -376,6 +377,7 @@ pub fn compare(a: Allocator, running: *const compiled.Compiled, candidate: *cons
         .listeners = !sameMap(l.listeners, r.listeners),
         .setLayout = !try sameLayout(a, left.ipv4, right.ipv4, false) or !try sameLayout(a, left.ipv6, right.ipv6, true),
         .observatory = !eq(l.observatorySig, r.observatorySig),
+        .balancers = !eq(l.balancersSig, r.balancersSig),
         .endpoints = !sameMap(l.endpoints, r.endpoints),
         .sidecars = !sameMap(l.helpers, r.helpers),
         .chains = !sameMap(l.chains, r.chains),

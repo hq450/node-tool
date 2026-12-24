@@ -229,7 +229,7 @@ fn compilePlan(a: Allocator, input: Value, doc: Value) !Plan {
         .deviceId = c.deviceId,
         .message = "上方设备与本行的匹配范围可能重叠，详见逐族覆盖证据。",
     });
-    const routing = if (refs.ok) try routes.compile(a, k.effective, refs, main, six, six and caps.xtMacV6, caps.xtMacV4) else routes.Result{};
+    const routing = if (refs.ok) try routes.compileWithGroups(a, k.effective, refs, grp, main, six, six and caps.xtMacV6, caps.xtMacV4) else routes.Result{};
     if (!refs.ok) try log.fail(.{ .code = "routing_unresolved", .message = "活动引用无效，未生成可误用的部分路由或 DNS 候选。" });
     const dns = routing.dns;
     if (dns.contributors.len > 1) try log.warn(.{

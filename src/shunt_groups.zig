@@ -38,13 +38,15 @@ pub const ResolvedGroup = struct {
     id: Text,
     name: Text,
     balancerTag: Text,
-    strategy: Text, // failover | least_ping | least_load | round_robin
+    strategy: Text, // failover | least_ping | least_load | round_robin | manual
     sourceMode: Text, // manual | dynamic
     enabled: bool,
     active: bool,
     memberNodeIds: []const Text,
     memberTags: []const Text,
     selectors: []const Text, // exact "=proxy<id>"
+    selectedNodeId: Text = "",
+    selectedTag: Text = "",
     fallbackTag: Text,
     fallbackNodeId: Text = "",
     probeUrl: Text,
@@ -247,7 +249,6 @@ pub fn resolveAll(
     for (all_nodes) |row| try nodes_by_id.put(a, ctx.get(row, "id"), row);
 
     const referenced = try collectReferencedGroups(a, doc, main_mode);
-    const hard_member_cap: usize = @max(@as(usize, 1), @as(usize, limits.maxGroupMembers));
 
     var resolved = std.ArrayList(ResolvedGroup).empty;
     var obs_tags: std.StringArrayHashMapUnmanaged(void) = .empty;
@@ -267,6 +268,11 @@ pub fn resolveAll(
         const source_mode = ctx.get(g, "source_mode");
         const is_ref = referenced.contains(gid);
         const active = enabled and is_ref;
+        const strat_cap: u32 = if (eq(strategy, "round_robin"))
+            @min(limits.maxGroupMembers, limits.maxRoundRobinMembers)
+        else
+            limits.maxGroupMembers;
+        const hard_member_cap: usize = @max(@as(usize, 1), @as(usize, strat_cap));
 
         // Probe settings
         var p_url: Text = default_probe_url;
@@ -305,7 +311,7 @@ pub fn resolveAll(
             var exc_pat: Text = "";
             if (g.object.get("selector")) |sv| {
                 if (sv == .object) {
-                    const req_max = readU32(sv, "max_members", @intCast(hard_member_cap), 1, 64);
+                    const req_max = readU32(sv, "max_members", @intCast(hard_member_cap), 1, 256);
                     max_members = @min(@as(usize, req_max), hard_member_cap);
                     if (sv.object.get("groups")) |gv| if (gv == .array) {
                         group_filters = gv.array.items;
@@ -387,9 +393,31 @@ pub fn resolveAll(
             }
         }
 
+        // Resolve selected_member for manual strategy (falls back to first resolved member)
+        var selected_node_id: Text = "";
+        var selected_tag: Text = "";
+        if (eq(strategy, "manual") and member_ids.items.len > 0) {
+            if (g.object.get("selected_member")) |sm| {
+                if (sm == .object) {
+                    const raw_id = if (sm.object.get("node_id")) |v| (if (v == .string) v.string else "") else "";
+                    const raw_ident = if (sm.object.get("identity")) |v| (if (v == .string) v.string else "") else "";
+                    var ref = refs.Reference{ .cardId = "__group__", .ruleId = gid, .kind = "node", .active = active };
+                    dir.resolve(&ref, raw_id, raw_ident);
+                    if (ref.status.valid() and ref.nodeId.len > 0 and seen.contains(ref.nodeId)) {
+                        selected_node_id = ref.nodeId;
+                        selected_tag = try std.mem.concat(a, u8, &.{ "proxy", ref.nodeId });
+                    }
+                }
+            }
+            if (selected_node_id.len == 0) {
+                selected_node_id = member_ids.items[0];
+                selected_tag = member_tags.items[0];
+            }
+        }
+
         // Resolve fallbackTag
         const fb_mode = try ctx.read(g, "fallback_mode", "first_member");
-        var fb_tag: Text = if (member_tags.items.len > 0) member_tags.items[0] else "";
+        var fb_tag: Text = if (selected_tag.len > 0) selected_tag else if (member_tags.items.len > 0) member_tags.items[0] else "";
         var fb_node_id: Text = "";
         if (eq(fb_mode, "direct")) {
             fb_tag = "direct";
@@ -423,19 +451,22 @@ pub fn resolveAll(
         }
 
         const btag = try balancerTag(a, gid);
+        const needs_observatory = active and member_ids.items.len > 1 and !eq(strategy, "manual");
         if (active and member_ids.items.len > 0) {
             active_count += 1;
-            for (selectors.items) |sel| try obs_tags.put(a, sel, {});
-            if (!obs_url_set) {
-                obs_url = p_url;
-                obs_url_set = true;
+            if (needs_observatory) {
+                for (selectors.items) |sel| try obs_tags.put(a, sel, {});
+                if (!obs_url_set) {
+                    obs_url = p_url;
+                    obs_url_set = true;
+                }
+                if (!obs_interval_set or p_interval < obs_interval) {
+                    obs_interval = p_interval;
+                    obs_interval_set = true;
+                }
+                if (p_timeout > obs_timeout) obs_timeout = p_timeout;
+                if (p_sampling > obs_sampling) obs_sampling = p_sampling;
             }
-            if (!obs_interval_set or p_interval < obs_interval) {
-                obs_interval = p_interval;
-                obs_interval_set = true;
-            }
-            if (p_timeout > obs_timeout) obs_timeout = p_timeout;
-            if (p_sampling > obs_sampling) obs_sampling = p_sampling;
         }
 
         try resolved.append(a, .{
@@ -449,6 +480,8 @@ pub fn resolveAll(
             .memberNodeIds = member_ids.items,
             .memberTags = member_tags.items,
             .selectors = selectors.items,
+            .selectedNodeId = selected_node_id,
+            .selectedTag = selected_tag,
             .fallbackTag = fb_tag,
             .fallbackNodeId = fb_node_id,
             .probeUrl = p_url,
@@ -482,7 +515,7 @@ pub fn resolveAll(
             };
             if (found_main) |fg| {
                 if (fg.active) {
-                    main_out = fg.balancerTag;
+                    main_out = if (eq(fg.strategy, "manual") and fg.selectedTag.len > 0) fg.selectedTag else fg.balancerTag;
                 }
             } else {
                 try log.fail(.{ .code = "main_group_missing", .deviceId = main_gid, .message = "全局主出口绑定的节点分组不存在。" });
@@ -587,4 +620,118 @@ test "resolveAll builds manual failover, dynamic regex groups, shared observator
     try std.testing.expect(res.observatory.enabled);
     try std.testing.expectEqual(@as(usize, 4), res.observatory.subjectSelector.len);
     try std.testing.expectEqual(@as(u32, 45), res.observatory.intervalSec);
+}
+
+test "resolveAll supports manual strategy selected_member and skips observatory for manual or single-member groups" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const raw_input =
+        \\{
+        \\  "mainMode": 7, "mainId": "1", "rulesetRev": "r1", "proxyIpv6": false,
+        \\  "capabilities": {"arch":"aarch64","isLite":false,"ipv6Ready":false,"ipv6Deferred":false,"xtMacV4":true,"xtMacV6":false,"ipsetV6":false,"dnsPlan":"chinadns-ng","dnsGroupsUsed":2,"dnsGroupsMax":20,"supportedSidecars":["tuic","anytls","ssr"],"unsupportedProtocols":[]},
+        \\  "presets": [{"id":"ai","site":["ai"],"ip":[]}],
+        \\  "nodes": [
+        \\    {"id":"1","type":4,"name":"US 01","group":"self","identity":"id_1"},
+        \\    {"id":"2","type":8,"name":"JP 01","group":"self","identity":"id_2"},
+        \\    {"id":"3","type":4,"name":"SG 01","group":"self","identity":"id_3"}
+        \\  ],
+        \\  "profiles": {
+        \\    "version": 2, "rev": 1, "updated_at": 1, "blacklist_policy": "after_user_rules",
+        \\    "default_acl_mode": "follow",
+        \\    "default_gate": {"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":true,"quic_block":true,"legacy_udp_port_coupling":false},
+        \\    "main_target": {"kind":"group","group_id":"grp_manual"},
+        \\    "node_groups": [
+        \\      {"id":"grp_manual","name":"Manual Pick","enabled":true,"strategy":"manual","source_mode":"manual",
+        \\       "members":[{"node_id":"1","identity":"id_1"},{"node_id":"2","identity":"id_2"}],
+        \\       "selected_member":{"node_id":"2","identity":"id_2"}},
+        \\      {"id":"grp_single","name":"Single Failover","enabled":true,"strategy":"failover","source_mode":"manual",
+        \\       "members":[{"node_id":"3","identity":"id_3"}]}
+        \\    ],
+        \\    "devices": [],
+        \\    "remaining_xray": {
+        \\      "rules": [{"id":"r1","enabled":true,"name":"AI","match_type":"preset","preset_id":"ai","network":"tcp,udp","port":"","target":{"kind":"group","group_id":"grp_single"}}],
+        \\      "default_target": {"kind":"main"}, "outbound_order": ["group:grp_single","main"], "global_ack": false, "global_ack_digest": ""
+        \\    }
+        \\  }
+        \\}
+    ;
+    const input = try std.json.parseFromSliceLeaky(Value, a, raw_input, .{});
+    const checked = try profile.validateValue(a, input.object.get("profiles").?);
+    try std.testing.expectEqual(profile.Status.ok, checked.status);
+    const doc = checked.profiles.?;
+    const caps = try ctx.Capabilities.parse(a, input.object.get("capabilities").?);
+    const limits = try ctx.Limits.parse(null, caps);
+    const dir = try refs.Directory.init(a, input);
+    var log = ctx.Log{ .arena = a };
+    const res = try resolveAll(a, input, doc, 7, caps, limits, &dir, &log);
+    try std.testing.expectEqual(@as(usize, 0), log.errors.items.len);
+    try std.testing.expectEqual(@as(usize, 2), res.activeCount);
+    // manual strategy resolves directly to selectedTag for mainOutboundTag
+    try std.testing.expectEqualStrings("proxy2", res.mainOutboundTag);
+    const gm = res.byId("grp_manual").?;
+    try std.testing.expectEqualStrings("2", gm.selectedNodeId);
+    try std.testing.expectEqualStrings("proxy2", gm.selectedTag);
+    try std.testing.expectEqualStrings("proxy2", gm.fallbackTag);
+    // Neither manual group nor 1-member failover group enables burstObservatory
+    try std.testing.expect(!res.observatory.enabled);
+    try std.testing.expectEqual(@as(usize, 0), res.observatory.subjectSelector.len);
+}
+
+test "per-strategy member cap: round_robin conservative vs single-exit large pool" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Build 80 native SS nodes on 32-bit arm (maxGroupMembers=64, maxRoundRobinMembers=12)
+    var nodes_buf = std.ArrayList(u8).empty;
+    try nodes_buf.appendSlice(a, "[");
+    for (1..81) |i| {
+        if (i > 1) try nodes_buf.appendSlice(a, ",");
+        try nodes_buf.writer(a).print("{{\"id\":\"{d}\",\"identity\":\"id_{d}\",\"name\":\"HK-{d}\",\"type\":0,\"group\":\"airportA\",\"server\":\"1.1.1.1\",\"port\":\"443\"}}", .{ i, i, i });
+    }
+    try nodes_buf.appendSlice(a, "]");
+
+    const raw_input = try std.fmt.allocPrint(a,
+        \\{{
+        \\  "mainMode": 7, "mainId": "1", "proxyIpv6": false, "rulesetRev": "r1",
+        \\  "capabilities": {{"arch":"arm","isLite":false,"ipv6Ready":false,"ipv6Deferred":false,"xtMacV4":true,"xtMacV6":false,"ipsetV6":false,"dnsPlan":"chinadns-ng","dnsGroupsUsed":1,"dnsGroupsMax":8,"supportedSidecars":["ssr","anytls","tuic"],"unsupportedProtocols":[]}},
+        \\  "presets": [{{"id":"ai","site":["ai"],"ip":[]}},{{"id":"google","site":["google"],"ip":[]}}],
+        \\  "nodes": {s},
+        \\  "profiles": {{
+        \\    "version": 2, "rev": 1, "updated_at": 1, "blacklist_policy": "after_user_rules",
+        \\    "default_acl_mode": "follow",
+        \\    "default_gate": {{"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":true,"quic_block":true,"legacy_udp_port_coupling":false}},
+        \\    "node_groups": [
+        \\      {{"id":"grp_big","name":"BigPool","enabled":true,"strategy":"least_load","source_mode":"dynamic","selector":{{"groups":["airportA"],"include_regex":"","exclude_regex":"","protocols":[],"max_members":80}}}},
+        \\      {{"id":"grp_rr","name":"RRPool","enabled":true,"strategy":"round_robin","source_mode":"dynamic","selector":{{"groups":["airportA"],"include_regex":"","exclude_regex":"","protocols":[],"max_members":80}}}}
+        \\    ],
+        \\    "devices": [],
+        \\    "remaining_xray": {{
+        \\      "rules": [
+        \\        {{"id":"r1","enabled":true,"name":"R1","match_type":"preset","preset_id":"ai","network":"tcp,udp","port":"","target":{{"kind":"group","group_id":"grp_big"}}}},
+        \\        {{"id":"r2","enabled":true,"name":"R2","match_type":"preset","preset_id":"google","network":"tcp,udp","port":"","target":{{"kind":"group","group_id":"grp_rr"}}}}
+        \\      ],
+        \\      "default_target": {{"kind":"main"}}, "outbound_order": ["group:grp_big","group:grp_rr","main"], "global_ack": false, "global_ack_digest": ""
+        \\    }}
+        \\  }}
+        \\}}
+    , .{nodes_buf.items});
+
+    const input = try std.json.parseFromSliceLeaky(Value, a, raw_input, .{});
+    const checked = try profile.validateValue(a, input.object.get("profiles").?);
+    try std.testing.expectEqual(profile.Status.ok, checked.status);
+    const doc = checked.profiles.?;
+    const caps = try ctx.Capabilities.parse(a, input.object.get("capabilities").?);
+    const limits = try ctx.Limits.parse(null, caps);
+    try std.testing.expectEqual(@as(u32, 64), limits.maxGroupMembers);
+    try std.testing.expectEqual(@as(u32, 12), limits.maxRoundRobinMembers);
+    try std.testing.expectEqual(@as(u32, 128), limits.maxTargets);
+
+    const dir = try refs.Directory.init(a, input);
+    var log = ctx.Log{ .arena = a };
+    const res = try resolveAll(a, input, doc, 7, caps, limits, &dir, &log);
+    try std.testing.expectEqual(@as(usize, 0), log.errors.items.len);
+    try std.testing.expectEqual(@as(usize, 64), res.byId("grp_big").?.memberNodeIds.len);
+    try std.testing.expectEqual(@as(usize, 12), res.byId("grp_rr").?.memberNodeIds.len);
 }

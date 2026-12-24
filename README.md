@@ -291,7 +291,7 @@ PY
 | --- | --- |
 | `proxyIpv6` | 必填布尔值，记录用户选择。有效 IPv6 和代理 AAAA 另行计算 |
 | `capabilities` | 按 FssBridgeV2 提供 `ipv6Ready`、`ipv6Deferred`、`xtMacV4`、`xtMacV6`、`ipsetV6`、`dnsPlan`、`dnsGroupsUsed`、`dnsGroupsMax`、`isLite`、`supportedSidecars`、`unsupportedProtocols`。`arch` 建议用实际包平台或 ABI 名。B01 兼容快照可省略 `ip6tables`、`tproxyV4`、`tproxyV6`、`policyRoutingV4`、`policyRoutingV6`，省略时假定可用，正式宿主应提供实测值 |
-| `limits` | 可部分提供 `maxDevices`、`maxKernelCards`、`maxXrayCards`、`maxRules`、`maxTargets`、`maxSidecars`，缺项用开发基准 56、32、24、64、16、4 并提示。可另设 `maxPhysicalRules`、`maxSidecarProcesses`、`maxListenerFds`、`maxTuic`、`maxSsr`、`maxAnytls`。均为非负整数。若给 `isLite` 须与能力一致 |
+| `limits` | 可部分提供 `maxDevices`、`maxKernelCards`、`maxXrayCards`、`maxRules`、`maxTargets`、`maxSidecars`，缺项用开发基准 56、32、24、64、48(64位)/24(32位)、16(64位)/8(32位) 并提示。可另设 `maxPhysicalRules`、`maxSidecarProcesses`、`maxListenerFds`、`maxTuic`、`maxSsr`、`maxAnytls`。均为非负整数。若给 `isLite` 须与能力一致 |
 | `catalogRev` | 可选的节点目录修订。节点的 `configDigest` 可用于记录配置指纹。不要提供密码、订阅或节点原始配置 |
 | `slots`、`occupiedPorts` | 可选的 `{"设备ID":3341}` 本机已提交绑定与外部占用或待回收的端口数组。按 ID 复用已有槽位，保留暂停及休眠绑定。新槽位按 ID 稳定试排，双栈共用。宿主应传入当前设备的真实槽位表 |
 | `xrayLists` | B11 候选必须具备四份完整用户名单。普通诊断可省略。提供时按 `whiteDomains`、`whiteCidrs`、`blackDomains`、`blackCidrs` 给出数组，空名单显式写 `[]`。计划仅输出 `xrayListsDigest`，名单变化会影响预览和确认 |

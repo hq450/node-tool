@@ -300,42 +300,49 @@ fn compileCandidate(a: Allocator, input: Value, dir: Text, writer: *std.Io.Write
     return true;
 }
 
+fn buildBalancerItem(a: Allocator, g: groups_mod.ResolvedGroup) !?Value {
+    if (!g.active or g.selectors.len == 0 or eq(g.strategy, "manual")) return null;
+    const single = g.selectors.len <= 1;
+    const st_type: Text = if (single)
+        "roundRobin"
+    else if (eq(g.strategy, "failover"))
+        "failover"
+    else if (eq(g.strategy, "least_ping"))
+        "leastPing"
+    else if (eq(g.strategy, "least_load"))
+        "leastLoad"
+    else
+        "roundRobin";
+    return if (!single and eq(g.strategy, "least_load"))
+        try valueOf(a, .{
+            .tag = g.balancerTag,
+            .selector = g.selectors,
+            .strategy = .{
+                .type = st_type,
+                .settings = .{
+                    .expected = @as(u32, 1),
+                    .maxRTT = "3s",
+                    .tolerance = @as(f64, 0.25),
+                },
+            },
+            .fallbackTag = g.fallbackTag,
+        })
+    else
+        try valueOf(a, .{
+            .tag = g.balancerTag,
+            .selector = g.selectors,
+            .strategy = .{ .type = st_type },
+            .fallbackTag = g.fallbackTag,
+        });
+}
+
 fn buildBalancers(a: Allocator, p: *const Plan) !?[]const Value {
     if (p.activeGroups == 0) return null;
     var list_bal: std.ArrayList(Value) = .empty;
     for (p.nodeGroups) |g| {
-        if (!g.active or g.selectors.len == 0) continue;
-        const st_type: Text = if (eq(g.strategy, "failover"))
-            "failover"
-        else if (eq(g.strategy, "least_ping"))
-            "leastPing"
-        else if (eq(g.strategy, "least_load"))
-            "leastLoad"
-        else
-            "roundRobin";
-        const item = if (eq(g.strategy, "least_load"))
-            try valueOf(a, .{
-                .tag = g.balancerTag,
-                .selector = g.selectors,
-                .strategy = .{
-                    .type = st_type,
-                    .settings = .{
-                        .expected = @as(u32, 1),
-                        .baselines = [_]Text{ "500ms", "1s" },
-                        .maxRTT = "3s",
-                        .tolerance = @as(f64, 0.25),
-                    },
-                },
-                .fallbackTag = g.fallbackTag,
-            })
-        else
-            try valueOf(a, .{
-                .tag = g.balancerTag,
-                .selector = g.selectors,
-                .strategy = .{ .type = st_type },
-                .fallbackTag = g.fallbackTag,
-            });
-        try list_bal.append(a, item);
+        if (try buildBalancerItem(a, g)) |item| {
+            try list_bal.append(a, item);
+        }
     }
     if (list_bal.items.len == 0) return null;
     return list_bal.items;
@@ -420,4 +427,44 @@ pub fn run(a: Allocator, input: Value, dir: Text, writer: *std.Io.Writer, cold: 
         try problem.write(writer);
         return false;
     };
+}
+
+test "buildBalancerItem emits single-winner leastLoad without baselines and skips manual" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const selectors = [_]Text{ "=proxy1", "=proxy2", "=proxy3" };
+    const members = [_]Text{ "1", "2", "3" };
+    const tags = [_]Text{ "proxy1", "proxy2", "proxy3" };
+    const base = groups_mod.ResolvedGroup{
+        .id = "grp_mix",
+        .name = "mix",
+        .balancerTag = "bal_grp_mix",
+        .strategy = "least_load",
+        .sourceMode = "manual",
+        .enabled = true,
+        .active = true,
+        .memberNodeIds = &members,
+        .memberTags = &tags,
+        .selectors = &selectors,
+        .fallbackTag = "proxy1",
+        .probeUrl = "http://www.gstatic.com/generate_204",
+        .probeIntervalSec = 60,
+        .probeTimeoutMs = 3000,
+        .probeSampling = 3,
+        .status = "ok",
+    };
+
+    const ll_val = (try buildBalancerItem(a, base)) orelse return error.TestUnexpectedResult;
+    const strat = ll_val.object.get("strategy").?.object;
+    try std.testing.expectEqualStrings("leastLoad", strat.get("type").?.string);
+    const settings = strat.get("settings").?.object;
+    try std.testing.expectEqual(@as(i64, 1), settings.get("expected").?.integer);
+    try std.testing.expectEqualStrings("3s", settings.get("maxRTT").?.string);
+    try std.testing.expect(settings.get("baselines") == null);
+
+    var manual_g = base;
+    manual_g.strategy = "manual";
+    try std.testing.expect((try buildBalancerItem(a, manual_g)) == null);
 }

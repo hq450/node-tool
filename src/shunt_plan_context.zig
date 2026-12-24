@@ -137,10 +137,11 @@ pub const Limits = struct {
     maxXrayCards: u32 = 24,
     maxRules: u32 = 64,
     maxPhysicalRules: ?u32 = null,
-    maxTargets: u32 = 16,
+    maxTargets: u32 = 256,
     maxGroups: u32 = 16,
-    maxGroupMembers: u32 = 12,
-    maxSidecars: u32 = 4,
+    maxGroupMembers: u32 = 128,
+    maxRoundRobinMembers: u32 = 16,
+    maxSidecars: u32 = 16,
     maxSidecarProcesses: ?u32 = null,
     maxTuic: u32 = 1,
     maxSsr: u32 = 2,
@@ -152,8 +153,19 @@ pub const Limits = struct {
         const is64 = includes(&.{ "aarch64", "arm64", "hnd_v8", "ipq64", "mtk", "x86_64", "amd64" }, caps.arch);
         const tuic: u32 = if (is64) 2 else 1;
         const ssr: u32 = if (is64) 3 else 2;
-        const grp_members: u32 = if (is64) 12 else 8;
-        var limits = Limits{ .maxTuic = tuic, .maxSsr = ssr, .maxGroupMembers = grp_members, .isLite = caps.isLite };
+        const grp_members: u32 = if (is64) 128 else 64;
+        const rr_members: u32 = if (is64) 16 else 12;
+        const targets: u32 = if (is64) 256 else 128;
+        const sidecars: u32 = if (is64) 16 else 8;
+        var limits = Limits{
+            .maxTargets = targets,
+            .maxSidecars = sidecars,
+            .maxTuic = tuic,
+            .maxSsr = ssr,
+            .maxGroupMembers = grp_members,
+            .maxRoundRobinMembers = rr_members,
+            .isLite = caps.isLite,
+        };
         if (raw) |v| {
             if (v != .object) return error.InvalidContext;
             for (v.object.keys(), v.object.values()) |key, value| {

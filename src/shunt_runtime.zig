@@ -294,7 +294,7 @@ fn compile(a: Allocator, input: Value, output: Text, bins: Text, dat: ?Text, wri
         } else {
             var active_balancers: std.ArrayList(Text) = .empty;
             for (final.nodeGroups) |g| {
-                if (g.active) try active_balancers.append(a, g.balancerTag);
+                if (g.active and !eq(g.strategy, "manual")) try active_balancers.append(a, g.balancerTag);
             }
             try exports.append(a, .{ .name = "core.json", .bytes = try json(a, .{
                 .mode = "xray",

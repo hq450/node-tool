@@ -19,7 +19,7 @@ const tree_keys = [_]Text{ "rules", "default_target", "outbound_order", "global_
 const member_keys = [_]Text{ "id", "label", "enabled", "match_mode", "ip", "mac", "mac_hint", "ipv6_mode" };
 const device_keys = tree_keys ++ [_]Text{ "id", "enabled", "name", "icon", "mode", "members", "outbound_policy", "gate", "port_slot" };
 const rule_keys = [_]Text{ "id", "enabled", "name", "match_type", "preset_id", "custom_domains", "custom_ips", "protocol", "network", "port", "target" };
-const group_keys = [_]Text{ "id", "name", "enabled", "strategy", "source_mode", "members", "pinned_members", "selector", "probe", "fallback_mode", "fallback_target" };
+const group_keys = [_]Text{ "id", "name", "enabled", "strategy", "source_mode", "members", "pinned_members", "selected_member", "selector", "probe", "fallback_mode", "fallback_target" };
 const group_member_keys = [_]Text{ "node_id", "identity", "label_snapshot" };
 const group_selector_keys = [_]Text{ "groups", "include_regex", "exclude_regex", "protocols", "max_members" };
 const group_probe_keys = [_]Text{ "url", "interval_sec", "timeout_ms", "sampling" };
@@ -229,7 +229,7 @@ const Validator = struct {
         if (g != .object) return self.invalid(base, "", "type", "需要节点分组对象");
         try self.checkId(g, base, false);
         try self.object(g, base, &group_keys);
-        _ = try self.choice(g, base, "strategy", &.{ "failover", "least_ping", "least_load", "round_robin" });
+        _ = try self.choice(g, base, "strategy", &.{ "failover", "least_ping", "least_load", "round_robin", "manual" });
         _ = try self.choice(g, base, "source_mode", &.{ "manual", "dynamic" });
         const members = try self.list(g, base, "members", false);
         for (members, 0..) |m, i| {
@@ -238,6 +238,9 @@ const Validator = struct {
         const pinned = try self.list(g, base, "pinned_members", false);
         for (pinned, 0..) |m, i| {
             try self.groupMember(m, try std.fmt.allocPrint(self.arena, "{s}.pinned_members[{d}]", .{ base, i }));
+        }
+        if (g.object.get("selected_member")) |sm| {
+            if (sm != .null) try self.groupMember(sm, try self.path(base, "selected_member"));
         }
         if (g.object.get("selector")) |sv| {
             if (sv != .null) {
@@ -255,7 +258,7 @@ const Validator = struct {
                 _ = try self.text(sv, sbase, "exclude_regex", false);
                 if (sv.object.get("max_members")) |mv| {
                     const n = number(mv) orelse -1;
-                    if (n < 1 or n > 64) return self.invalid(sbase, "max_members", "invalid_range", "成员上限须在 1–64 之间");
+                    if (n < 1 or n > 256) return self.invalid(sbase, "max_members", "invalid_range", "成员上限须在 1–256 之间");
                 }
             }
         }
@@ -511,6 +514,12 @@ fn normalize(arena: Allocator, root: *Value) !void {
             for (g.object.getPtr("pinned_members").?.array.items) |*m| {
                 try addDefault(m, "identity", .{ .string = "" });
                 try addDefault(m, "label_snapshot", .{ .string = "" });
+            }
+            if (g.object.getPtr("selected_member")) |sm| {
+                if (sm.* == .object) {
+                    try addDefault(sm, "identity", .{ .string = "" });
+                    try addDefault(sm, "label_snapshot", .{ .string = "" });
+                }
             }
             if (g.object.getPtr("fallback_target")) |ft| {
                 if (ft.* == .object) try normalizeTarget(ft);

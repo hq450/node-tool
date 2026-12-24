@@ -6,8 +6,9 @@ const shunt_plan = @import("shunt_plan.zig");
 const shunt_runtime = @import("shunt_runtime.zig");
 const shunt_preview = @import("shunt_preview.zig");
 const ip_address = @import("ip_address.zig");
+const dns_joint_classify = @import("dns_joint_classify.zig");
 
-const app_version = "0.1.67";
+const app_version = "0.1.71";
 const webtest_cache_gen_rev = "20261224_anytls_pcs";
 const shunt_cache_gen_rev = "20261224_anytls_pcs";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
@@ -39,6 +40,7 @@ const Command = enum {
     migrate_legacy,
     normalize_secrets,
     airport_dns_runtime,
+    dns_joint_classify,
     shunt_plan,
     shunt_bundle,
     shunt_journal,
@@ -138,6 +140,13 @@ const QueryOptions = struct {
     conf_dir: ?[]const u8 = null,
     airport_domains_path: ?[]const u8 = null,
     current_airport: ?[]const u8 = null,
+    dns_engine: ?[]const u8 = null,
+    protected_path: ?[]const u8 = null,
+    gfw_path: ?[]const u8 = null,
+    regular_tokens_path: ?[]const u8 = null,
+    od_domains_path: ?[]const u8 = null,
+    od_full_path: ?[]const u8 = null,
+    chn_path: ?[]const u8 = null,
     default_target: ?[]const u8 = null,
     runtime_dir: ?[]const u8 = null,
     backend: ?[]const u8 = null,
@@ -785,6 +794,25 @@ fn run() !void {
         .airport_dns_runtime => {
             try runAirportDnsRuntime(allocator, options.query);
         },
+        .dns_joint_classify => {
+            const eng_s = options.query.dns_engine orelse return error.InvalidArguments;
+            const eng: dns_joint_classify.Engine = if (std.mem.eql(u8, eng_s, "china"))
+                .china
+            else if (std.mem.eql(u8, eng_s, "smart"))
+                .smart
+            else
+                return error.InvalidArguments;
+            try dns_joint_classify.run(allocator, .{
+                .engine = eng,
+                .out_dir = options.query.output_dir orelse return error.InvalidArguments,
+                .protected_path = options.query.protected_path orelse return error.InvalidArguments,
+                .gfw_path = options.query.gfw_path orelse return error.InvalidArguments,
+                .regular_tokens_path = options.query.regular_tokens_path orelse return error.InvalidArguments,
+                .od_domains_path = options.query.od_domains_path orelse return error.InvalidArguments,
+                .od_full_path = options.query.od_full_path orelse return error.InvalidArguments,
+                .chn_path = options.query.chn_path orelse return error.InvalidArguments,
+            });
+        },
         .shunt_plan, .shunt_bundle, .shunt_journal, .shunt_request, .shunt_digest, .shunt_preview, .shunt_confirm => try runShuntProfile(allocator, options.query, options.command),
         .prune_export_sources => {
             try runPruneExportSources(allocator, options.query);
@@ -875,6 +903,7 @@ fn parseArgs(args: []const []const u8) !Options {
         if (std.mem.eql(u8, args[1], "migrate-legacy")) break :blk Command.migrate_legacy;
         if (std.mem.eql(u8, args[1], "normalize-secrets")) break :blk Command.normalize_secrets;
         if (std.mem.eql(u8, args[1], "airport-dns-runtime")) break :blk Command.airport_dns_runtime;
+        if (std.mem.eql(u8, args[1], "dns-joint-classify")) break :blk Command.dns_joint_classify;
         if (std.mem.eql(u8, args[1], "shunt-request")) break :blk Command.shunt_request;
         if (std.mem.eql(u8, args[1], "shunt-digest")) break :blk Command.shunt_digest;
         if (std.mem.eql(u8, args[1], "shunt-journal")) break :blk Command.shunt_journal;
@@ -887,6 +916,37 @@ fn parseArgs(args: []const []const u8) !Options {
     };
 
     var query = QueryOptions{};
+    if (command == .dns_joint_classify) {
+        if (args.len == 3 and (std.mem.eql(u8, args[2], "--help") or std.mem.eql(u8, args[2], "-h"))) {
+            try printCommandUsage(command, std.fs.File.stdout().deprecatedWriter());
+            std.process.exit(0);
+        }
+        var pos: usize = 2;
+        while (pos < args.len) : (pos += 1) {
+            const option = args[pos];
+            if (pos + 1 >= args.len) return error.InvalidArguments;
+            pos += 1;
+            const val = args[pos];
+            if (std.mem.eql(u8, option, "--engine")) {
+                query.dns_engine = val;
+            } else if (std.mem.eql(u8, option, "--output-dir")) {
+                query.output_dir = val;
+            } else if (std.mem.eql(u8, option, "--protected")) {
+                query.protected_path = val;
+            } else if (std.mem.eql(u8, option, "--gfw")) {
+                query.gfw_path = val;
+            } else if (std.mem.eql(u8, option, "--regular-tokens")) {
+                query.regular_tokens_path = val;
+            } else if (std.mem.eql(u8, option, "--od-domains")) {
+                query.od_domains_path = val;
+            } else if (std.mem.eql(u8, option, "--od-full")) {
+                query.od_full_path = val;
+            } else if (std.mem.eql(u8, option, "--chn")) {
+                query.chn_path = val;
+            } else return error.InvalidArguments;
+        }
+        return .{ .command = command, .query = query };
+    }
     // These offline commands have no socket or live output path. Only the
     // bundle compiler and journal accept a private export directory.
     const exporting = command == .shunt_bundle or command == .shunt_journal;
@@ -9698,6 +9758,7 @@ fn printUsage(writer: anytype) !void {
             "  node-tool migrate-legacy [options]\n" ++
             "  node-tool normalize-secrets [options]\n" ++
             "  node-tool airport-dns-runtime [options]\n" ++
+            "  node-tool dns-joint-classify --engine <china|smart> --output-dir <dir> --protected <p> --gfw <p> --regular-tokens <p> --od-domains <p> --od-full <p> --chn <p>\n" ++
             "  node-tool shunt-journal --output-dir <private>/shunt-ledger --stdin\n" ++
             "  node-tool shunt-plan [--file path | --stdin]\n" ++
             "  node-tool shunt-bundle --output-dir /tmp/private/material [--bin-dir path] [--dat-dir path] [--file path | --stdin]\n" ++
@@ -9733,6 +9794,7 @@ fn printCommandUsage(command: Command, writer: anytype) !void {
         .migrate_legacy => try writer.writeAll("Usage: node-tool migrate-legacy [--meta /tmp/legacy_subscribe_sources.tsv] [--dry-run] [--socket path]\n"),
         .normalize_secrets => try writer.writeAll("Usage: node-tool normalize-secrets [--force] [--anytls-only] [--dry-run] [--socket path]\n"),
         .airport_dns_runtime => try writer.writeAll("Usage: node-tool airport-dns-runtime [--conf-dir /koolshare/configs/fancyss] [--airport-domains path] [--output-dir /tmp] [--current-airport id]\n"),
+        .dns_joint_classify => try writer.writeAll("Usage: node-tool dns-joint-classify --engine <china|smart> --output-dir <dir> --protected <p> --gfw <p> --regular-tokens <p> --od-domains <p> --od-full <p> --chn <p>\n"),
         .shunt_request => try writer.writeAll("Usage: node-tool shunt-request --stdin\n"),
         .shunt_digest => try writer.writeAll("Usage: node-tool shunt-digest --stdin\n"),
         .shunt_journal => try writer.writeAll("Usage: node-tool shunt-journal --output-dir <private>/shunt-ledger --stdin\nArchive operations: archive-install, archive-info, archive-load, archive-boot, archive-save, archive-discard, archive-normalize, archive-export, archive-restore\n"),
@@ -14696,4 +14758,5 @@ test "effectiveEndpointValue resolves protocol-specific server and port fields f
 
 test {
     _ = @import("shunt_catalog.zig");
+    _ = @import("dns_joint_classify.zig");
 }
