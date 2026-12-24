@@ -7,9 +7,9 @@ const shunt_runtime = @import("shunt_runtime.zig");
 const shunt_preview = @import("shunt_preview.zig");
 const ip_address = @import("ip_address.zig");
 
-const app_version = "0.1.66";
-const webtest_cache_gen_rev = "20261216_no_global_tfo";
-const shunt_cache_gen_rev = "20261221_tuic_eager";
+const app_version = "0.1.67";
+const webtest_cache_gen_rev = "20261224_anytls_pcs";
+const shunt_cache_gen_rev = "20261224_anytls_pcs";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
 const skipd_header_prefix = 16;
@@ -554,6 +554,7 @@ const tracked_plan_fields = [_][]const u8{
     "anytls_server",
     "anytls_port",
     "anytls_sni",
+    "anytls_pcs",
     "anytls_no_reuse",
     "anytls_dial_timeout",
     "anytls_idle_check",
@@ -2811,7 +2812,7 @@ fn keepLegacyTypeField(node_type: []const u8, key: []const u8) bool {
         return stringIn(key, &.{ "hy2_server", "hy2_port", "hy2_hop_interval", "hy2_pass", "hy2_up", "hy2_dl", "hy2_obfs", "hy2_obfs_pass", "hy2_sni", "hy2_pcs", "hy2_vcn", "hy2_ai", "hy2_tfo", "hy2_cg", "hy2_fm" });
     }
     if (std.mem.eql(u8, node_type, "9")) {
-        return stringIn(key, &.{ "anytls_server", "anytls_port", "anytls_pass", "anytls_sni", "anytls_no_reuse", "anytls_dial_timeout", "anytls_idle_check", "anytls_idle_timeout", "anytls_min_idle", "anytls_ai" });
+        return stringIn(key, &.{ "anytls_server", "anytls_port", "anytls_pass", "anytls_sni", "anytls_pcs", "anytls_no_reuse", "anytls_dial_timeout", "anytls_idle_check", "anytls_idle_timeout", "anytls_min_idle", "anytls_ai" });
     }
     if (std.mem.eql(u8, node_type, "10")) {
         return stringIn(key, &.{ "chain_relay_id", "chain_relay_identity", "chain_landing_id", "chain_landing_identity" });
@@ -7042,6 +7043,8 @@ fn buildWebtestAnyTlsNative(allocator: std.mem.Allocator, node: NodeRecord, node
     if (anytls_pass == null or anytls_pass.?.len == 0) return false;
     const anytls_sni = try extractStringFieldAlloc(allocator, node.raw_json, "anytls_sni");
     defer if (anytls_sni) |value| allocator.free(value);
+    const anytls_pcs = try extractStringFieldAlloc(allocator, node.raw_json, "anytls_pcs");
+    defer if (anytls_pcs) |value| allocator.free(value);
     const anytls_ai = try extractStringFieldAlloc(allocator, node.raw_json, "anytls_ai");
     defer if (anytls_ai) |value| allocator.free(value);
     const out_path = try std.fmt.allocPrint(allocator, "{s}/{s}_outbounds.json", .{ node_dir, node.id });
@@ -7078,6 +7081,14 @@ fn buildWebtestAnyTlsNative(allocator: std.mem.Allocator, node: NodeRecord, node
         break :blk try std.fmt.allocPrint(allocator, " -sni {s}", .{sni_q});
     };
     defer allocator.free(sni_arg);
+    const pcs_arg = blk: {
+        const pcs_value = if (anytls_pcs) |value| std.mem.trim(u8, value, " \t\r\n") else "";
+        if (pcs_value.len == 0) break :blk try allocator.dupe(u8, "");
+        const pcs_q = try shellQuoteAlloc(allocator, pcs_value);
+        defer allocator.free(pcs_q);
+        break :blk try std.fmt.allocPrint(allocator, " --pcs {s}", .{pcs_q});
+    };
+    defer allocator.free(pcs_arg);
     const verify_arg = if (anytls_ai != null and std.mem.eql(u8, anytls_ai.?, "1"))
         try allocator.dupe(u8, " --insecure")
     else
@@ -7108,6 +7119,8 @@ fn buildWebtestAnyTlsNative(allocator: std.mem.Allocator, node: NodeRecord, node
     defer allocator.free(pass_json);
     const sni_json = try allocJsonStringOrEmpty(allocator, anytls_sni);
     defer allocator.free(sni_json);
+    const pcs_json = try allocJsonStringOrEmpty(allocator, anytls_pcs);
+    defer allocator.free(pcs_json);
     const insecure_bool = anytls_ai != null and std.mem.eql(u8, anytls_ai.?, "1");
     const no_reuse_raw = try extractStringFieldAlloc(allocator, node.raw_json, "anytls_no_reuse");
     defer if (no_reuse_raw) |v| allocator.free(v);
@@ -7126,8 +7139,8 @@ fn buildWebtestAnyTlsNative(allocator: std.mem.Allocator, node: NodeRecord, node
     const min_idle = if (min_idle_raw) |v| (std.fmt.parseInt(u32, v, 10) catch 0) else 0;
     const endpoint_json = try std.fmt.allocPrint(
         allocator,
-        "{{\"listen\":{s},\"server\":{s},\"password\":{s},\"sni\":{s},\"insecure\":{},\"reuse\":{},\"dial_timeout\":{d},\"idle_session_timeout\":{d},\"idle_session_check_interval\":{d},\"min_idle_session\":{d}}}\n",
-        .{ listen_json, server_json, pass_json, sni_json, insecure_bool, reuse_bool, dial_to, idle_to, idle_chk, min_idle },
+        "{{\"listen\":{s},\"server\":{s},\"password\":{s},\"sni\":{s},\"pcs\":{s},\"insecure\":{},\"reuse\":{},\"dial_timeout\":{d},\"idle_session_timeout\":{d},\"idle_session_check_interval\":{d},\"min_idle_session\":{d}}}\n",
+        .{ listen_json, server_json, pass_json, sni_json, pcs_json, insecure_bool, reuse_bool, dial_to, idle_to, idle_chk, min_idle },
     );
     defer allocator.free(endpoint_json);
     try runtime_cfg.emit(allocator, endpoint_path, endpoint_json);
@@ -7140,9 +7153,9 @@ fn buildWebtestAnyTlsNative(allocator: std.mem.Allocator, node: NodeRecord, node
         "#!/bin/sh\n" ++
             "pid_file={s}\n" ++
             "if [ -s \"$pid_file\" ]; then kill \"$(cat \"$pid_file\")\" >/dev/null 2>&1 || true; rm -f \"$pid_file\"; fi\n" ++
-            "\"/koolshare/bin/anytls-zig\" -server {s} --password-file {s} -l {s}{s}{s}{s} >/dev/null 2>&1 &\n" ++
+            "\"/koolshare/bin/anytls-zig\" -server {s} --password-file {s} -l {s}{s}{s}{s}{s} >/dev/null 2>&1 &\n" ++
             "echo $! > \"$pid_file\"\n",
-        .{ pid_path_q, server_addr_q, pass_path_q, listen_q, sni_arg, verify_arg, extra_args },
+        .{ pid_path_q, server_addr_q, pass_path_q, listen_q, sni_arg, pcs_arg, verify_arg, extra_args },
     );
     defer allocator.free(start_script);
     try writeExecutableFileAtomic(start_path, start_script);
