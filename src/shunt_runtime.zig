@@ -128,11 +128,11 @@ fn reuse(pool: *Pool, g: *Group, leases: Value) !void {
     }
 }
 
-fn compile(a: Allocator, input: Value, output: Text, bins: Text, dat: ?Text, writer: *std.Io.Writer) !bool {
+fn compile(a: Allocator, input: Value, output: Text, bins: Text, dat: Text, writer: *std.Io.Writer) !bool {
     const snap = try ctx.required(input, "snapshot");
     const free = try ctx.required(input, "availablePorts");
     const leases = try ctx.required(input, "leases");
-    if (input.object.count() != @as(usize, if (dat == null) 3 else 4) or free != .array or leases != .array or leases.array.items.len > 64) return error.InvalidLease;
+    if (input.object.count() != 4 or free != .array or leases != .array or leases.array.items.len > 64) return error.InvalidLease;
     const c = switch (try planner.build(a, snap)) {
         .failure => |issue| {
             try issue.write(writer);
@@ -251,71 +251,55 @@ fn compile(a: Allocator, input: Value, output: Text, bins: Text, dat: ?Text, wri
             try rendered.append(item);
         }
     }
-    // configDigest is an output of leaf materialization. Its only field
-    // in a native plan is Outbound.configDigest. Migration evidence also
-    // binds the original catalog, so replay that exceptional case in full.
+    // configDigest is an output of leaf materialization; its only field in the
+    // compiled plan is Outbound.configDigest.
     var compiled = c;
     compiled.plan.outbounds = bound;
-    if (dat == null or snap.object.contains("migration")) {
-        compiled = switch (try planner.build(a, snap)) {
-            .failure => return error.InvalidMaterial,
-            .compiled => |next| next,
-        };
-    }
     const final = compiled.plan;
     if (!final.ok or !final.routingCompiled) return error.InvalidMaterial;
     const packet = .{ .snapshot = snap, .plan = final, .outbounds = rendered.items };
-    // Only the standalone command needs a serialized graph for a later
-    // reader. The bundle accepts no client-provided plan or fragments.
-    const request_digest = if (dat) |assets| blk: {
-        const ingress = try ctx.required(input, "ingress");
-        const verified = try xray.verifyCompiled(a, snap, &compiled, writer, true) orelse return false;
-        if (is_standalone) {
-            const has_redir = final.listeners.len > 0;
-            try exports.append(a, .{ .name = "standalone.json", .bytes = standalone_bytes });
-            try exports.append(a, .{
-                .name = "core.json",
-                .bytes = try json(a, .{
-                    .mode = "standalone",
-                    .protocol = main_proto,
-                    .binary = standalone_bin,
-                    .nodeId = final.mainId,
-                    .config = "standalone.json",
-                    .socksPort = final.system.socksPort,
-                    .redirPort = if (has_redir) final.listeners[0].port else @as(u16, 0),
-                    .udp = if (has_redir) final.listeners[0].udp else false,
-                    .ipv6 = if (has_redir) final.listeners[0].ipv6 else false,
-                }),
-            });
-            try exports.append(a, .{
-                .name = "cold.receipt",
-                .bytes = try json(a, .{ .ok = true, .mode = "standalone", .planDigest = verified.plan_digest, .rules = @as(usize, 0), .outbounds = @as(usize, 1) }),
-            });
-        } else {
-            var active_balancers: std.ArrayList(Text) = .empty;
-            for (final.nodeGroups) |g| {
-                if (g.active and !eq(g.strategy, "manual")) try active_balancers.append(a, g.balancerTag);
-            }
-            try exports.append(a, .{ .name = "core.json", .bytes = try json(a, .{
-                .mode = "xray",
-                .observatory = final.observatory.enabled,
-                .balancers = active_balancers.items,
-            }) });
-            var cold = try xray.renderVerified(a, verified, try ctx.required(snap, "xrayLists"), .{ .array = rendered });
-            cold[2].name = "cold.receipt";
-            try exports.appendSlice(a, &cold);
+    const ingress = try ctx.required(input, "ingress");
+    const verified = try xray.verifyCompiled(a, snap, &compiled, writer, true) orelse return false;
+    if (is_standalone) {
+        const has_redir = final.listeners.len > 0;
+        try exports.append(a, .{ .name = "standalone.json", .bytes = standalone_bytes });
+        try exports.append(a, .{
+            .name = "core.json",
+            .bytes = try json(a, .{
+                .mode = "standalone",
+                .protocol = main_proto,
+                .binary = standalone_bin,
+                .nodeId = final.mainId,
+                .config = "standalone.json",
+                .socksPort = final.system.socksPort,
+                .redirPort = if (has_redir) final.listeners[0].port else @as(u16, 0),
+                .udp = if (has_redir) final.listeners[0].udp else false,
+                .ipv6 = if (has_redir) final.listeners[0].ipv6 else false,
+            }),
+        });
+        try exports.append(a, .{
+            .name = "cold.receipt",
+            .bytes = try json(a, .{ .ok = true, .mode = "standalone", .planDigest = verified.plan_digest, .rules = @as(usize, 0), .outbounds = @as(usize, 1) }),
+        });
+    } else {
+        var active_balancers: std.ArrayList(Text) = .empty;
+        for (final.nodeGroups) |g| {
+            if (g.active and !eq(g.strategy, "manual")) try active_balancers.append(a, g.balancerTag);
         }
-        try dual.appendIngress(a, verified, ingress, &exports);
-        var od = try ondemand.renderPlan(a, &final, verified.plan_digest, bins, assets);
-        od[7].name = "ondemand.receipt";
-        try exports.appendSlice(a, &od);
-        // Hash the same material as shunt-runtime without retaining its JSON.
-        break :blk try auth.hash(a, packet);
-    } else blk: {
-        const bytes = try json(a, packet);
-        try exports.append(a, .{ .name = "xray-request.json", .bytes = bytes });
-        break :blk try migration.digest(a, bytes);
-    };
+        try exports.append(a, .{ .name = "core.json", .bytes = try json(a, .{
+            .mode = "xray",
+            .observatory = final.observatory.enabled,
+            .balancers = active_balancers.items,
+        }) });
+        var cold = try xray.renderVerified(a, verified, try ctx.required(snap, "xrayLists"), .{ .array = rendered });
+        cold[2].name = "cold.receipt";
+        try exports.appendSlice(a, &cold);
+    }
+    try dual.appendIngress(a, verified, ingress, &exports);
+    var od = try ondemand.renderPlan(a, &final, verified.plan_digest, bins, dat);
+    od[7].name = "ondemand.receipt";
+    try exports.appendSlice(a, &od);
+    const request_digest = try auth.hash(a, packet);
     const summary = try json(a, .{
         .ok = true,
         .version = 1,
@@ -334,7 +318,7 @@ fn compile(a: Allocator, input: Value, output: Text, bins: Text, dat: ?Text, wri
     return true;
 }
 
-pub fn run(a: Allocator, input: Value, output: Text, bins: Text, dat: ?Text, writer: *std.Io.Writer) !bool {
+pub fn run(a: Allocator, input: Value, output: Text, bins: Text, dat: Text, writer: *std.Io.Writer) !bool {
     return compile(a, input, output, bins, dat, writer) catch |err| {
         const result = switch (err) {
             error.MissingBinary => profile.Result.failure(.corrupted, "missing_binary", "缺少可执行的 Xray 或旁路程序。"),

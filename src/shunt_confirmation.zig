@@ -80,7 +80,6 @@ pub fn stamp(a: Allocator, input: Value, compiled: *const plan.Compiled) !Stamp 
         .customPresets = try canonical(a, input.object.get("customPresets") orelse Value{ .array = std.json.Array.init(a) }),
         .slots = p.slots,
         .occupied = try canonical(a, input.object.get("occupiedPorts") orelse Value{ .array = std.json.Array.init(a) }),
-        .migration = p.migration,
     });
     const context = if (p.xrayListsDigest.len == 0) base_context else try hash(a, .{ base_context, p.xrayListsDigest });
     return .{
@@ -192,11 +191,7 @@ pub fn risks(a: Allocator, compiled: *const plan.Compiled, input: Value, current
         const target = card.object.get("default_target").?;
         if (eq(get(target, "kind"), "direct")) continue;
         const id = if (fallback) "remaining_xray" else get(card, "id");
-        // An earlier forced main-node selector can shadow even a first
-        // chnlist rule. Without set intersection proof, require confirmation.
-        const legacy_black = if (compiled.xray_lists) |lists| eq(p.blacklistPolicy, "legacy_before_user_rules") and
-            (lists.object.get("blackDomains").?.array.items.len > 0 or lists.object.get("blackCidrs").?.array.items.len > 0) else false;
-        const reason = if (legacy_black and available) "possible_shadow" else protection(card, available);
+        const reason = protection(card, available);
         const protected = eq(reason, "complete");
         var ordered = std.json.Array.init(a);
         for (card.object.get("rules").?.array.items) |r| {
@@ -210,7 +205,6 @@ pub fn risks(a: Allocator, compiled: *const plan.Compiled, input: Value, current
             .context = current.context,
             .device = id,
             .priority = priority,
-            .policy = p.blacklistPolicy,
             .defaultMode = p.defaultAclMode,
             .gate = try canonical(a, gate),
             .target = try canonical(a, try without(a, target, &.{"label_snapshot"})),

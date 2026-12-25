@@ -44,7 +44,7 @@ pub const Entry = struct {
     inboundTag: Text,
     port: u16,
     tcp: enum { redirect_selected, bypass },
-    udp: enum { tproxy_selected, tproxy_all, bypass },
+    udp: enum { tproxy_all, bypass },
     udp443: enum { return_then_filter, use_udp, bypass },
     filter443: enum { reject_forward, bypass },
 };
@@ -209,7 +209,7 @@ const Builder = struct {
 
     fn add(self: *Builder, card: Value, id: Text, mode: u8, gate: Value, v4: bool, v6: bool, fallback: bool, caps: Capabilities) !void {
         const fwd = mode != 0;
-        const pin = !fallback and mode != 7 and eq(get(card, "outbound_policy"), "pin_main");
+        const pin = !fallback and mode != 7;
         const dedicated = !fallback and mode == 7;
         const tag: Text = if (!fwd) "" else if (dedicated)
             try std.mem.concat(self.a, u8, &.{ "in_", id })
@@ -225,7 +225,6 @@ const Builder = struct {
         }
         const udp = fwd and gate.object.get("udp").?.bool;
         const block = fwd and gate.object.get("quic_block").?.bool;
-        const coupled = gate.object.get("legacy_udp_port_coupling").?.bool;
         const default_sources = [_]Source{.{ .kind = "default" }};
         var entry = Entry{
             .deviceId = id,
@@ -236,7 +235,7 @@ const Builder = struct {
             .port = port,
             .policy = policy(mode, gate),
             .tcp = if (fwd) .redirect_selected else .bypass,
-            .udp = if (!udp) .bypass else if (coupled) .tproxy_selected else .tproxy_all,
+            .udp = if (udp) .tproxy_all else .bypass,
             .filter443 = if (block) .reject_forward else .bypass,
             .udp443 = if (block) .return_then_filter else if (udp) .use_udp else .bypass,
         };

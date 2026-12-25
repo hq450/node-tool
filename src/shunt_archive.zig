@@ -1,6 +1,5 @@
-//! Profile archive under the caller-owned configs/fancyss directory.
-//! The B24 head is authoritative for attached snapshots. The projection
-//! intent is durable before the first rename. No partial view is accepted.
+//! Profile archive under the caller-owned configs/fancyss/shunt-ledger directory.
+//! The B24 head is authoritative for attached snapshots.
 const std = @import("std");
 const j = @import("shunt_journal.zig");
 const ctx = @import("shunt_plan_context.zig");
@@ -15,9 +14,6 @@ const digest = migration.canonicalDigest;
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const index = "archive.json";
-const intent = "archive.next";
-const filenames = [_]Text{ "shunt_profiles.json", "shunt_applied.json", "port_slots.json" };
-const Hashes = [filenames.len]?Text;
 
 const Archive = struct {
     version: u8 = 1,
@@ -30,12 +26,10 @@ const Archive = struct {
     sourceKey: Text,
     acceptedKey: Text,
     baseline: ?Text = null,
-    report: ?Value = null,
     savedKey: ?Text = null,
     appliedKey: ?Text = null,
     sealed: bool = false,
 };
-const Intent = struct { before: Hashes, next: Archive };
 
 fn json(a: Allocator, v: anytype) !Text {
     return std.json.Stringify.valueAlloc(a, v, .{});
@@ -105,61 +99,13 @@ fn slotsFor(a: Allocator, rows: ?Value, old: ?Value) !Value {
     try validateSlots(result);
     return migration.sortedCopy(a, result);
 }
-fn parent(s: Store) !Store {
-    var dir = try s.dir.openDir("..", .{ .iterate = true, .no_follow = true });
-    errdefer dir.close();
-    const st = try std.posix.fstat(dir.fd);
-    if ((st.mode & 0o777) != 0o700 or st.uid != std.os.linux.geteuid()) return error.UnsafePath;
-    return .{ .a = s.a, .dir = dir };
-}
-fn views(r: Archive) [filenames.len]?Value {
-    return .{ r.profiles, r.appliedProfiles, r.slots };
-}
-fn hashes(root: Store) !Hashes {
-    var result: Hashes = .{ null, null, null };
-    for (filenames, 0..) |name, i| {
-        if (try root.bytesFor(name)) |raw| {
-            const v = try parsed(root.a, raw);
-            if (i < 2 and v == .object and (profile.number(v.object.get("version") orelse .null) orelse 0) > 2) return error.FutureSchema;
-            result[i] = try digest(root.a, v);
-        }
-    }
-    return result;
-}
 fn matches(x: ?Text, y: ?Text) bool {
     if (x == null or y == null) return x == null and y == null;
     return eq(x.?, y.?);
 }
-fn checkViews(root: Store, r: Archive) !void {
-    const current = try hashes(root);
-    for (views(r), current) |doc, h| {
-        const wanted = if (doc) |v| try digest(root.a, v) else null;
-        if (!matches(h, wanted)) return error.CorruptArchive;
-    }
-}
-fn publish(s: Store, root: Store, job: Intent) !void {
-    const a = s.a;
-    try pair(a, job.next);
-    const prior = try hashes(root);
-    var changed = [_]bool{false} ** filenames.len;
-    for (views(job.next), prior, 0..) |doc, h, i| {
-        if (matches(h, if (doc) |v| try digest(a, v) else null)) continue;
-        if (doc == null or !matches(h, job.before[i])) return error.CorruptArchive;
-        changed[i] = true;
-    }
-    for (views(job.next), filenames, changed) |doc, name, change| {
-        if (change) try s.replace(root.dir, name, try json(a, if (eq(name, "port_slots.json")) try migration.sortedCopy(a, doc.?) else doc.?));
-    }
-    try checkViews(root, job.next);
-    try s.write(index, job.next);
-    try s.dir.deleteFile(intent);
-    try j.syncFd(s.dir.fd);
-}
-fn save(s: Store, root: Store, r: Archive) !void {
+fn save(s: Store, r: Archive) !void {
     try pair(s.a, r);
-    const job = Intent{ .before = try hashes(root), .next = r };
-    try s.write(intent, job);
-    try publish(s, root, job);
+    try s.write(index, r);
 }
 fn backup(s: Store, prefix: Text, data: Value) !Text {
     const key = (try digest(s.a, data))[7..];
@@ -175,16 +121,14 @@ fn readBackup(s: Store, prefix: Text, key: Text) !Value {
     if (!eq((try digest(s.a, data))[7..], key)) return error.CorruptArchive;
     return data;
 }
-fn load(s: Store, root: Store) !?Archive {
-    if (try s.read(Intent, intent)) |job| try publish(s, root, job);
+fn load(s: Store) !?Archive {
     const r = (try s.read(Archive, index)) orelse return null;
     try pair(s.a, r);
-    try checkViews(root, r);
     _ = try readBackup(s, "source", r.sourceKey);
     if (!eq(r.acceptedKey, r.sourceKey)) _ = try readBackup(s, "source", r.acceptedKey);
     return r;
 }
-fn project(s: Store, root: Store, r: *Archive, h: j.Head) !void {
+fn project(s: Store, r: *Archive, h: j.Head) !void {
     const saved = try s.validate(h.saved);
     const applied = if (eq(h.applied.key, h.saved.key)) saved else try s.validate(h.applied);
     if (matches(r.savedKey, h.saved.key) and matches(r.appliedKey, h.applied.key)) return;
@@ -197,20 +141,15 @@ fn project(s: Store, root: Store, r: *Archive, h: j.Head) !void {
     r.slots = try slotsFor(s.a, try required(applied, "slots"), r.slots);
     r.savedKey = h.saved.key;
     r.appliedKey = h.applied.key;
-    try save(s, root, r.*);
+    try save(s, r.*);
 }
 pub fn reflect(s: Store, h: j.Head) !void {
-    var root = try parent(s);
-    defer root.dir.close();
-    var r = (try load(s, root)) orelse return error.Uninitialized;
-    try project(s, root, &r, h);
+    var r = (try load(s)) orelse return error.Uninitialized;
+    try project(s, &r, h);
 }
 pub fn guard(s: Store, state: ?j.Head, op: Text, in: Value) !void {
-    var root = try parent(s);
-    defer root.dir.close();
-    var r = (try load(s, root)) orelse return error.Uninitialized;
-    if (state) |h| try project(s, root, &r, h);
-    if (eq(op, "begin") and r.savedKey == null and r.report != null and eq(try ctx.read(r.report.?, "status", ""), "review")) return error.ReviewRequired;
+    var r = (try load(s)) orelse return error.Uninitialized;
+    if (state) |h| try project(s, &r, h);
     if (eq(op, "init")) {
         if (r.savedKey != null) return error.RevisionConflict;
         const snap = try required(in, "snapshot");
@@ -233,9 +172,8 @@ pub fn attach(s: Store, first: j.Ref) !j.Ref {
 }
 fn emptyProfile(a: Allocator) !Value {
     return parsed(a,
-        \\{"version":2,"rev":1,"updated_at":0,"migration_meta":null,
-        \\"blacklist_policy":"after_user_rules","devices":[],"default_acl_mode":"follow",
-        \\"default_gate":{"ports":"common","custom_ports":"","ingress_mode":"chnroute","udp":false,"quic_block":true,"legacy_udp_port_coupling":false},
+        \\{"version":2,"rev":1,"updated_at":0,"devices":[],"default_acl_mode":"follow",
+        \\"default_gate":{"ports":"common","custom_ports":"","ingress_mode":"chnroute","udp":false,"quic_block":true},
         \\"remaining_xray":{"rules":[],"outbound_order":[],"default_target":{"kind":"main"},"global_ack":false,"global_ack_digest":""}}
     );
 }
@@ -245,47 +183,26 @@ fn dbDigest(a: Allocator, source: Value) !?Text {
     if (db != .object) return error.InvalidSource;
     return try digest(a, db);
 }
-fn initial(s: Store, root: Store, source: Value) !Archive {
+fn initial(s: Store, source: Value) !Archive {
     const a = s.a;
-    const saved = try root.bytesFor(filenames[0]);
-    const live = try root.bytesFor(filenames[1]);
-    const ports = try root.bytesFor(filenames[2]);
-    if (saved == null and (live != null or ports != null)) return error.IncompleteArchive;
-    // Keep byte-exact originals before touching a v1 or unmanaged v2 file.
     if (source != .object) return error.InvalidSource;
-    const original = try value(a, .{ .source = source, .saved = saved, .applied = live, .slots = ports });
-    const ref = if (saved == null) try backup(s, "source", original) else "";
+    const original = try value(a, .{ .source = source });
+    const ref = try backup(s, "source", original);
     const kind = try ctx.read(source, "source", "");
     var r = Archive{ .profiles = .null, .origin = kind, .slots = .null, .customPresets = .{ .array = std.json.Array.init(a) }, .baseline = try dbDigest(a, source), .sourceKey = ref, .acceptedKey = ref };
-    if (saved == null and eq(kind, "new")) {
+    if (eq(kind, "new")) {
         if (source.object.count() != 1) return error.InvalidSource;
         r.profiles = try emptyProfile(a);
-    } else {
-        var data = source;
-        if (saved) |bytes| {
-            const doc = try parsed(a, bytes);
-            if (doc != .object) return error.CorruptArchive;
-            const v = profile.number(try required(doc, "version")) orelse return error.CorruptArchive;
-            r.origin = if (v == 1) "v1" else "v2";
-            data = try value(a, .{ .source = "demo", .profiles = doc });
-            if (live) |raw| try data.object.put("appliedProfiles", try parsed(a, raw));
-        }
-        const imported = try migration.forArchive(a, data);
+    } else if (eq(kind, "dbus")) {
+        const imported = try migration.forArchive(a, source);
         r.profiles = imported.saved;
-        r.appliedProfiles = imported.applied;
-        r.report = imported.report;
-        if (imported.custom) |custom| r.customPresets = custom;
-        if (r.appliedProfiles != null) r.appliedCustomPresets = r.customPresets;
-    }
-    r.slots = if (ports) |raw| try parsed(a, raw) else try slotsFor(a, if (r.appliedProfiles) |live_doc| try required(live_doc, "devices") else null, null);
+        r.customPresets = imported.custom;
+    } else return error.InvalidSource;
+    r.slots = try slotsFor(a, null, null);
     try pair(a, r);
-    if (saved != null) {
-        r.sourceKey = try backup(s, "source", original);
-        r.acceptedKey = r.sourceKey;
-    }
     return r;
 }
-fn advance(s: Store, root: Store, r: *Archive, h: ?j.Head, doc: Value, discard: bool, catalog_overlay: ?Value) !void {
+fn advance(s: Store, r: *Archive, h: ?j.Head, doc: Value, discard: bool, catalog_overlay: ?Value) !void {
     const base = try revision(r.profiles);
     if (base >= 9007199254740991) return error.InvalidRevision;
     try valid(s.a, doc);
@@ -313,7 +230,7 @@ fn advance(s: Store, root: Store, r: *Archive, h: ?j.Head, doc: Value, discard: 
         next.saved = ref;
         if (discard) next.applied = ref;
         try s.write("state.json", next);
-        try project(s, root, r, next);
+        try project(s, r, next);
         try j.gc(s, next);
     } else {
         r.profiles = doc;
@@ -321,13 +238,13 @@ fn advance(s: Store, root: Store, r: *Archive, h: ?j.Head, doc: Value, discard: 
             r.appliedProfiles = doc;
             r.customPresets = r.appliedCustomPresets.?;
         }
-        try save(s, root, r.*);
+        try save(s, r.*);
     }
 }
 fn respond(w: *Writer, r: Archive, status: Text, show: bool) !void {
     const saved = try revision(r.profiles);
     const live = if (r.appliedProfiles) |v| try revision(v) else null;
-    return j.reply(w, .{ .ok = true, .status = status, .savedRev = saved, .appliedRev = live, .origin = r.origin, .runtimeState = @as(Text, if (live == null) "unapplied" else if (saved == live) "stored" else "draft_pending"), .legacySourceDigest = r.baseline, .sourceKey = r.sourceKey, .migration = r.report, .profiles = if (show) r.profiles else null, .appliedProfiles = if (show) r.appliedProfiles else null, .customPresets = if (show) r.customPresets else null, .appliedCustomPresets = if (show) r.appliedCustomPresets else null, .slots = if (show) r.slots else null });
+    return j.reply(w, .{ .ok = true, .status = status, .savedRev = saved, .appliedRev = live, .origin = r.origin, .runtimeState = @as(Text, if (live == null) "unapplied" else if (saved == live) "stored" else "draft_pending"), .legacySourceDigest = r.baseline, .sourceKey = r.sourceKey, .migration = Value.null, .profiles = if (show) r.profiles else null, .appliedProfiles = if (show) r.appliedProfiles else null, .customPresets = if (show) r.customPresets else null, .appliedCustomPresets = if (show) r.appliedCustomPresets else null, .slots = if (show) r.slots else null });
 }
 fn checkBase(in: Value, r: Archive) !void {
     const n = profile.number(try required(in, "baseRev")) orelse return error.RevisionConflict;
@@ -385,7 +302,7 @@ fn restoreGeneration(s: Store, host: Value, context: Value, doc: Value, custom: 
     }
     return s.generation(try value(s.a, .{ .snapshot = snap, .options = options }));
 }
-fn restoreArchive(s: Store, root: Store, in: Value, w: *Writer) !void {
+fn restoreArchive(s: Store, in: Value, w: *Writer) !void {
     const a = s.a;
     const data = try required(in, "backup");
     if (data != .object or profile.number(try required(data, "version")) != 1) return error.FutureSchema;
@@ -414,10 +331,6 @@ fn restoreArchive(s: Store, root: Store, in: Value, w: *Writer) !void {
         for (list.array.items) |entry| if (!eq(keys.resolve(try ctx.read(entry, "id", "")).status, "exact")) return error.InvalidCustomPresets;
     }
     try pair(a, r);
-    if (data.object.get("migration")) |m| if (m != .null) {
-        if (m != .object) return error.InvalidCandidate;
-        r.report = m;
-    };
     const live = try required(data, "running");
     const saved = try required(data, "saved");
     if ((live == .null) != (saved == .null)) return error.IncompleteArchive;
@@ -437,7 +350,7 @@ fn restoreArchive(s: Store, root: Store, in: Value, w: *Writer) !void {
         // A migration candidate that was never attached must stay unattached.
         if (applied != .null) r.slots = try slotsFor(a, try required(applied, "devices"), null);
     }
-    try save(s, root, r);
+    try save(s, r);
     return respond(w, r, "restored", false);
 }
 
@@ -451,7 +364,7 @@ fn rematerialize(s: Store, prior: j.Ref, doc: Value, entries: Value) !j.Ref {
     return s.generation(try value(s.a, .{ .snapshot = snap, .options = try required(prev, "options") }));
 }
 
-fn normalize(s: Store, root: Store, in: Value, original: Archive, head: ?j.Head, w: *Writer) !void {
+fn normalize(s: Store, in: Value, original: Archive, head: ?j.Head, w: *Writer) !void {
     var r = original;
     try checkBase(in, r);
     const a = s.a;
@@ -471,7 +384,6 @@ fn normalize(s: Store, root: Store, in: Value, original: Archive, head: ?j.Head,
     r.acceptedKey = ref;
     r.baseline = null;
     r.sealed = true;
-    r.report = null;
     if (head) |prior| {
         var next = prior;
         next.applied = try rematerialize(s, prior.applied, r.appliedProfiles.?, r.appliedCustomPresets.?);
@@ -480,9 +392,9 @@ fn normalize(s: Store, root: Store, in: Value, original: Archive, head: ?j.Head,
         r.appliedKey = next.applied.key;
         r.savedKey = next.saved.key;
         try s.write("state.json", next);
-        try save(s, root, r);
+        try save(s, r);
         try j.gc(s, next);
-    } else try save(s, root, r);
+    } else try save(s, r);
     // Old installation backups can contain the complete legacy plaintext.
     var it = s.dir.iterate();
     while (try it.next()) |entry| {
@@ -500,32 +412,23 @@ fn normalize(s: Store, root: Store, in: Value, original: Archive, head: ?j.Head,
 }
 
 fn execute(s: Store, in: Value, op: Text, w: *Writer) !void {
-    var root = try parent(s);
-    defer root.dir.close();
     const a = s.a;
     const head = try s.read(j.Head, "state.json");
     if ((try s.bytesFor("txn.json")) != null) return error.RecoveryRequired;
-    const existing = try load(s, root);
+    const existing = try load(s);
     if (existing == null) {
         if (head != null) return error.IncompleteArchive;
-        if (eq(op, "restore")) {
-            for (try hashes(root)) |f| if (f != null) return error.TargetConflict;
-            return restoreArchive(s, root, in, w);
-        }
-        if (!eq(op, "install")) {
-            const files = try hashes(root);
-            for (files) |f| if (f != null) return error.IncompleteArchive;
-            return j.reply(w, .{ .ok = false, .status = "missing" });
-        }
+        if (eq(op, "restore")) return restoreArchive(s, in, w);
+        if (!eq(op, "install")) return j.reply(w, .{ .ok = false, .status = "missing" });
         const source = try required(in, "source");
-        const r = try initial(s, root, source);
-        try save(s, root, r);
-        return respond(w, r, if (eq(r.origin, "new")) "initialized" else if (eq(r.origin, "v2")) "adopted" else "migrated", false);
+        const r = try initial(s, source);
+        try save(s, r);
+        return respond(w, r, if (eq(r.origin, "new")) "initialized" else "migrated", false);
     }
     var r = existing.?;
-    if (head) |h| try project(s, root, &r, h) else if (r.appliedKey != null) return error.IncompleteArchive;
+    if (head) |h| try project(s, &r, h) else if (r.appliedKey != null) return error.IncompleteArchive;
     if (eq(op, "export")) {
-        return j.reply(w, .{ .version = @as(u8, 1), .profiles = r.profiles, .appliedProfiles = r.appliedProfiles, .customPresets = r.customPresets, .appliedCustomPresets = r.appliedCustomPresets, .migration = r.report, .saved = if (head) |h| try portableContext(s, h.saved) else null, .running = if (head) |h| try portableContext(s, h.applied) else null });
+        return j.reply(w, .{ .version = @as(u8, 1), .profiles = r.profiles, .appliedProfiles = r.appliedProfiles, .customPresets = r.customPresets, .appliedCustomPresets = r.appliedCustomPresets, .migration = Value.null, .saved = if (head) |h| try portableContext(s, h.saved) else null, .running = if (head) |h| try portableContext(s, h.applied) else null });
     }
     if (eq(op, "info") or eq(op, "load")) return respond(w, r, "ready", eq(op, "load"));
     if (eq(op, "boot")) {
@@ -540,7 +443,7 @@ fn execute(s: Store, in: Value, op: Text, w: *Writer) !void {
             if (try revision(prev) == try revision(r.profiles)) return respond(w, r, "noop", false);
             const next = try revision(r.profiles) + 1;
             try prev.object.put("rev", .{ .integer = next });
-            try advance(s, root, &r, head, prev, true, null);
+            try advance(s, &r, head, prev, true, null);
         } else {
             if (in.object.get("customPresets")) |items| {
                 const empty = try parsed(a, "[]");
@@ -549,38 +452,23 @@ fn execute(s: Store, in: Value, op: Text, w: *Writer) !void {
                 r.customPresets = items;
             }
             const cat = if (in.object.get("catalog")) |c| if (c == .null) null else c else null;
-            try advance(s, root, &r, head, try required(in, "profiles"), false, cat);
+            try advance(s, &r, head, try required(in, "profiles"), false, cat);
         }
         return respond(w, r, if (eq(op, "save")) "saved" else "discarded", false);
     }
-    if (eq(op, "normalize")) return normalize(s, root, in, r, head, w);
-    if (eq(op, "install")) {
-        // Prior experimental installations kept an inactive DBus mirror.
-        // Import the latest live source once, before retiring the old editor.
-        if (head == null and r.appliedProfiles == null and eq(r.origin, "dbus") and try revision(r.profiles) == 1) {
-            const source = try required(in, "source");
-            if (eq(try ctx.read(source, "source", ""), "dbus") and !matches(r.baseline, try dbDigest(a, source))) {
-                const imported = try migration.forArchive(a, source);
-                r.profiles = imported.saved;
-                r.customPresets = imported.custom orelse return error.InvalidSnapshot;
-                r.report = imported.report;
-                r.baseline = try dbDigest(a, source);
-                try save(s, root, r);
-            }
-        }
-        return respond(w, r, "existing", false);
-    }
+    if (eq(op, "normalize")) return normalize(s, in, r, head, w);
+    if (eq(op, "install")) return respond(w, r, "existing", false);
     return error.InvalidOperation;
 }
 pub fn run(s: Store, in: Value, op: Text, w: *Writer) !void {
     execute(s, in, op, w) catch |err| {
         const status: Text = switch (err) {
             error.FutureSchema => "future_schema",
-            error.CorruptArchive, error.CorruptRecord, error.IncompleteArchive, error.MissingBackup, error.InvalidSlots, error.TargetConflict, error.InvalidDemoProfile, error.SyntaxError, error.DuplicateField, error.UnexpectedEndOfInput, error.BadRecord => "corrupted",
+            error.CorruptArchive, error.CorruptRecord, error.IncompleteArchive, error.MissingBackup, error.InvalidSlots, error.SyntaxError, error.DuplicateField, error.UnexpectedEndOfInput, error.BadRecord => "corrupted",
             error.RevisionConflict => "conflict",
             error.RecoveryRequired => "recovery_required",
-            error.InvalidMode, error.MissingCapability, error.ConflictingCapability, error.UnknownNodeType, error.InvalidCandidate, error.UnrepresentableSource, error.InvalidLegacyRules, error.InvalidCustomPresets, error.InvalidSnapshot => "review",
-            error.AccessDenied, error.SymLinkLoop, error.UnsafePath => "unsafe",
+            error.InvalidMode, error.MissingCapability, error.ConflictingCapability, error.UnknownNodeType, error.InvalidCandidate, error.InvalidLegacyRules, error.InvalidCustomPresets, error.InvalidSnapshot => "review",
+            error.AccessDenied, error.SymLinkLoop => "unsafe",
             else => "error",
         };
         return j.reply(w, .{ .ok = false, .status = status, .code = @errorName(err), .readOnly = true });

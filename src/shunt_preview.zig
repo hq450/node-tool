@@ -32,7 +32,6 @@ fn send(value: anytype, out: *std.Io.Writer) !bool {
 
 fn fail(err: anyerror, out: *std.Io.Writer) !bool {
     const issue = switch (err) {
-        error.InvalidQuery => profile.Result.failure(.corrupted, "invalid_query", "试算请求字段无效或超过 256 条。"),
         error.InvalidCatalog => profile.Result.failure(.corrupted, "invalid_catalog", "无法核实节点和规则库目录。"),
         error.InvalidSlots => profile.Result.failure(.corrupted, "invalid_slots", "无法核实监听槽位。"),
         error.InvalidRevision => profile.Result.failure(.corrupted, "invalid_revision", "无法核实基础修订或编辑代次。"),
@@ -58,11 +57,9 @@ fn integer(doc: Value, key: Text) !i64 {
 }
 
 fn preview(a: Allocator, input: Value, output: *std.Io.Writer, confirming: bool) !bool {
-    try fields(input, &.{ "baseRev", "appliedRev", "savedRev", "editGeneration", "running", "candidate", "legacyRunning", "queries", "confirmation", "stats", "trafficStats", "telemetry", "ui", "pagePreferences", "skin" });
+    try fields(input, &.{ "baseRev", "appliedRev", "savedRev", "editGeneration", "running", "candidate", "confirmation", "stats", "trafficStats", "telemetry", "ui", "pagePreferences", "skin" });
     const base = try integer(input, "baseRev");
     const generation = if (input.object.contains("editGeneration")) try integer(input, "editGeneration") else 0;
-    const legacy = try ctx.flag(input, "legacyRunning", false);
-    if (legacy == input.object.contains("running")) return error.InvalidRunning;
     const candidate = try token.snapshot(a, try ctx.required(input, "candidate"));
     const next = switch (try planner.build(a, candidate)) {
         .compiled => |c| c,
@@ -72,8 +69,8 @@ fn preview(a: Allocator, input: Value, output: *std.Io.Writer, confirming: bool)
         },
     };
     const current = try token.stamp(a, candidate, &next);
-    const live = if (!legacy) try token.snapshot(a, try ctx.required(input, "running")) else Value.null;
-    const previous: ?planner.Compiled = if (legacy) null else switch (try planner.build(a, live)) {
+    const live = try token.snapshot(a, try ctx.required(input, "running"));
+    const running = switch (try planner.build(a, live)) {
         .compiled => |c| c,
         .failure => return error.InvalidRunning,
     };
@@ -84,24 +81,22 @@ fn preview(a: Allocator, input: Value, output: *std.Io.Writer, confirming: bool)
     var proposed: ?token.Confirmation = null;
     var changes: ?diff.Change = null;
     var conflict = false;
-    if (previous) |*running| {
-        if (!running.plan.ok or !running.plan.routingCompiled) try log.fail(.{
-            .code = "running_blocked",
-            .message = "运行版计划未通过核验，不以缺失产物推断更新等级。",
-        });
-        if (next.plan.profileRev != base or running.plan.profileRev > base or
-            (input.object.contains("savedRev") and try integer(input, "savedRev") != base) or
-            (input.object.contains("appliedRev") and try integer(input, "appliedRev") != running.plan.profileRev))
-        {
-            conflict = true;
-            try log.fail(.{ .code = "revision_conflict", .message = "修订号与运行版或草稿基础不一致，请重新读取并预览。" });
-        }
-        if (running.plan.ok and next.plan.ok and running.plan.routingCompiled and next.plan.routingCompiled) {
-            const before = try token.stamp(a, live, running);
-            changes = try diff.compare(a, running, &next, before, current);
-            if (log.errors.items.len == 0) proposed = try token.Confirmation.create(a, base, generation, &running.plan, &next.plan, before, current);
-        }
-    } else try log.fail(.{ .code = "legacy_running_unverified", .message = "只有旧版快照，没有可核验的运行版 v2。仅供诊断，不发放确认凭据。" });
+    if (!running.plan.ok or !running.plan.routingCompiled) try log.fail(.{
+        .code = "running_blocked",
+        .message = "运行版计划未通过核验，不以缺失产物推断更新等级。",
+    });
+    if (next.plan.profileRev != base or running.plan.profileRev > base or
+        (input.object.contains("savedRev") and try integer(input, "savedRev") != base) or
+        (input.object.contains("appliedRev") and try integer(input, "appliedRev") != running.plan.profileRev))
+    {
+        conflict = true;
+        try log.fail(.{ .code = "revision_conflict", .message = "修订号与运行版或草稿基础不一致，请重新读取并预览。" });
+    }
+    if (running.plan.ok and next.plan.ok and running.plan.routingCompiled and next.plan.routingCompiled) {
+        const before = try token.stamp(a, live, &running);
+        changes = try diff.compare(a, &running, &next, before, current);
+        if (log.errors.items.len == 0) proposed = try token.Confirmation.create(a, base, generation, &running.plan, &next.plan, before, current);
+    }
 
     const verify = confirming or input.object.contains("confirmation");
     if (verify) {
@@ -144,8 +139,7 @@ fn preview(a: Allocator, input: Value, output: *std.Io.Writer, confirming: bool)
         .warnings = log.warnings.items,
         .risks = risks,
         .quota = next.plan.resources,
-        .traces = &[_]u8{},
-        .runningPlan = if (previous) |*old| &old.plan else null,
+        .runningPlan = &running.plan,
         .candidatePlan = &next.plan,
     }, output);
 }

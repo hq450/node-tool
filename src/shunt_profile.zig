@@ -17,9 +17,9 @@ const max_safe_integer = 9007199254740991;
 const reserved = [_]Text{ "remaining", "remaining_xray", "default_kernel", "__default__", "__main__", "__blacklist__", "__ondemand_direct__", "__group__" };
 const tree_keys = [_]Text{ "rules", "default_target", "outbound_order", "global_ack", "global_ack_digest" };
 const member_keys = [_]Text{ "id", "label", "enabled", "match_mode", "ip", "mac", "mac_hint", "ipv6_mode" };
-const device_keys = tree_keys ++ [_]Text{ "id", "enabled", "name", "icon", "mode", "members", "outbound_policy", "gate", "port_slot" };
+const device_keys = tree_keys ++ [_]Text{ "id", "enabled", "name", "icon", "mode", "members", "gate", "port_slot" };
 const rule_keys = [_]Text{ "id", "enabled", "name", "match_type", "preset_id", "custom_domains", "custom_ips", "protocol", "network", "port", "target" };
-const group_keys = [_]Text{ "id", "name", "enabled", "strategy", "source_mode", "members", "pinned_members", "selected_member", "selector", "probe", "fallback_mode", "fallback_target" };
+const group_keys = [_]Text{ "id", "name", "strategy", "source_mode", "members", "pinned_members", "selected_member", "selector", "probe", "fallback_mode", "fallback_target" };
 const group_member_keys = [_]Text{ "node_id", "identity", "label_snapshot" };
 const group_selector_keys = [_]Text{ "groups", "include_regex", "exclude_regex", "protocols", "max_members" };
 const group_probe_keys = [_]Text{ "url", "interval_sec", "timeout_ms", "sampling" };
@@ -167,19 +167,23 @@ const Validator = struct {
         return v.string;
     }
 
-    fn checkId(self: *Validator, obj: Value, base: Text, is_rule: bool) !void {
+    fn checkUniqueId(self: *Validator, obj: Value, base: Text, is_rule: bool) !void {
         const raw = try self.required(obj, base, "id");
         const id = if (raw == .string) raw.string else "";
         if (!validId(id)) return self.invalid(base, "id", "invalid_id", "ID 仅允许 1–64 位字母、数字、下划线和连字符");
         if (is_rule) self.rule_id = id else self.device_id = id;
         if (oneOf(id, &reserved)) return self.invalid(base, "id", "reserved_id", "系统保留的 ID");
         if ((try self.ids.getOrPut(self.arena, id)).found_existing) return self.invalid(base, "id", "duplicate_id", "设备和规则 ID 必须全档唯一");
-        try self.boolean(obj, base, "enabled");
         _ = try self.text(obj, base, "name", false);
     }
 
+    fn checkId(self: *Validator, obj: Value, base: Text, is_rule: bool) !void {
+        try self.checkUniqueId(obj, base, is_rule);
+        try self.boolean(obj, base, "enabled");
+    }
+
     fn gate(self: *Validator, g: Value, base: Text) !void {
-        try self.object(g, base, &.{ "ingress_mode", "ports", "custom_ports", "udp", "quic_block", "legacy_udp_port_coupling" });
+        try self.object(g, base, &.{ "ingress_mode", "ports", "custom_ports", "udp", "quic_block" });
         _ = try self.choice(g, base, "ingress_mode", &.{ "chnroute", "all", "on_demand" });
         const preset = try self.choice(g, base, "ports", &.{ "all", "common", "web", "443", "custom" });
         const ports = try self.text(g, base, "custom_ports", true);
@@ -187,7 +191,6 @@ const Validator = struct {
             return self.invalid(base, "custom_ports", "invalid_port", "自定义入口端口无效或超过 15 个槽位");
         try self.boolean(g, base, "udp");
         try self.boolean(g, base, "quic_block");
-        try self.boolean(g, base, "legacy_udp_port_coupling");
     }
 
     fn target(self: *Validator, t: Value, base: Text) !void {
@@ -227,7 +230,7 @@ const Validator = struct {
 
     fn nodeGroup(self: *Validator, g: Value, base: Text) !void {
         if (g != .object) return self.invalid(base, "", "type", "需要节点分组对象");
-        try self.checkId(g, base, false);
+        try self.checkUniqueId(g, base, false);
         try self.object(g, base, &group_keys);
         _ = try self.choice(g, base, "strategy", &.{ "failover", "least_ping", "least_load", "round_robin", "manual" });
         _ = try self.choice(g, base, "source_mode", &.{ "manual", "dynamic" });
@@ -385,7 +388,6 @@ const Validator = struct {
             0, 1, 2, 3, 5, 6, 7 => {},
             else => return self.invalid(base, "mode", "invalid_enum", "策略模式必须是有效数字"),
         }
-        _ = try self.choice(c, base, "outbound_policy", &.{ "pin_main", "follow_shunt" });
         const members = try self.list(c, base, "members", true);
         var seen_members: std.StringHashMapUnmanaged(void) = .empty;
         for (members, 0..) |m, i| {
@@ -406,7 +408,7 @@ const Validator = struct {
     }
 
     fn document(self: *Validator, root: Value) !void {
-        try self.object(root, "", &.{ "version", "rev", "updated_at", "blacklist_policy", "migration_meta", "default_acl_mode", "default_gate", "devices", "remaining_xray", "node_groups", "main_target" });
+        try self.object(root, "", &.{ "version", "rev", "updated_at", "default_acl_mode", "default_gate", "devices", "remaining_xray", "node_groups", "main_target" });
         for ([_]Text{ "rev", "updated_at" }) |key| {
             if (number(try self.required(root, "", key)) == null)
                 return self.invalid("", key, "type", "需要非负安全整数");
@@ -430,15 +432,6 @@ const Validator = struct {
             defer self.device_id = null;
             try self.nodeGroup(g, try std.fmt.allocPrint(self.arena, "node_groups[{d}]", .{i}));
         }
-        if (root.object.get("migration_meta")) |meta| {
-            if (meta != .null) {
-                try self.object(meta, "migration_meta", &.{"legacy_source_digest"});
-                if (meta.object.contains("legacy_source_digest") and
-                    trim(try self.text(meta, "migration_meta", "legacy_source_digest", true)).len == 0)
-                    return self.invalid("migration_meta", "legacy_source_digest", "required", "来源摘要不能为空");
-            }
-        }
-        _ = try self.choice(root, "", "blacklist_policy", &.{ "after_user_rules", "legacy_before_user_rules" });
         const fallback = try self.required(root, "", "default_acl_mode");
         if (number(fallback) != 0 and !(fallback == .string and eq(fallback.string, "follow")))
             return self.invalid("", "default_acl_mode", "invalid_enum", "默认策略只接受数字 0 或 follow");
@@ -500,7 +493,6 @@ fn normalizeTree(arena: Allocator, tree: *Value) !void {
 fn normalize(arena: Allocator, root: *Value) !void {
     // Optional display/unused fields only. Do not invent identities, timestamps,
     // selections, slot allocations or fallbacks. Never sort either array.
-    try addDefault(root, "migration_meta", .null);
     if (root.object.getPtr("node_groups")) |gv| {
         for (gv.array.items) |*g| {
             try addDefault(g, "name", .{ .string = "" });
@@ -640,14 +632,14 @@ pub fn validateValue(arena: Allocator, value: Value) !Result {
 
 const sample =
     \\{
-    \\  "version":2,"rev":0,"updated_at":0,"blacklist_policy":"after_user_rules","default_acl_mode":0,
-    \\  "default_gate":{"ports":"common","custom_ports":"","ingress_mode":"chnroute","udp":true,"quic_block":false,"legacy_udp_port_coupling":false},
-    \\  "devices":[{"id":"television","enabled":true,"mode":7,"outbound_policy":"pin_main","port_slot":3341,
+    \\  "version":2,"rev":0,"updated_at":0,"default_acl_mode":0,
+    \\  "default_gate":{"ports":"common","custom_ports":"","ingress_mode":"chnroute","udp":true,"quic_block":false},
+    \\  "devices":[{"id":"television","enabled":true,"mode":7,"port_slot":3341,
     \\    "members":[
     \\      {"id":"m_home","label":"家里 Wi-Fi","enabled":true,"match_mode":"ip_mac","ip":"192.0.2.9","mac":"02:00:00:00:00:ab","mac_hint":"02:00:00:00:00:CD","ipv6_mode":"skip"},
     \\      {"id":"m_ts","label":"Tailscale","enabled":true,"match_mode":"ip","ip":"100.70.172.84","ipv6_mode":"skip"}
     \\    ],
-    \\    "gate":{"ports":"custom","custom_ports":"80,443,8000-8100","ingress_mode":"on_demand","udp":true,"quic_block":true,"legacy_udp_port_coupling":false},
+    \\    "gate":{"ports":"custom","custom_ports":"80,443,8000-8100","ingress_mode":"on_demand","udp":true,"quic_block":true},
     \\    "global_ack":false,"global_ack_digest":"","outbound_order":["direct","main"],"default_target":{"kind":"main"},
     \\    "rules":[{"id":"stream","enabled":false,"network":"tcp","port":"443","match_type":"custom",
     \\      "custom_domains":["regexp:^cdn[0-9]{1,3}\\.example\\.org$"],"custom_ips":["2001:db8::1/128"],"target":{"kind":"node","identity":"stored"}}]}],

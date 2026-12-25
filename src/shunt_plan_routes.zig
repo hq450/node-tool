@@ -267,7 +267,6 @@ const Pool = struct {
 const Builder = struct {
     a: Allocator,
     main: Text,
-    legacy: bool,
     refs: std.StringHashMapUnmanaged(resolver.Reference) = .empty,
     defaults: std.StringHashMapUnmanaged(resolver.Reference) = .empty,
     presets: std.StringHashMapUnmanaged(resolver.Preset) = .empty,
@@ -390,7 +389,6 @@ const Builder = struct {
         if (doc) |obj| {
             if (t.ondemand and t.exposesGate) try self.contributors.append(self.a, t.cardId);
             const blacklist = Entry{ .ruleId = "__blacklist__", .kind = .blacklist, .outboundTag = self.main };
-            if (self.legacy) try self.append(t, &entries, blacklist);
             const first = entries.items.len;
             for (obj.object.get("rules").?.array.items) |rule| {
                 if (!rule.object.get("enabled").?.bool) continue;
@@ -398,7 +396,7 @@ const Builder = struct {
                 t.logicalRules += 1;
             }
             t.physicalRules = entries.items.len - first;
-            if (!self.legacy) try self.append(t, &entries, blacklist);
+            try self.append(t, &entries, blacklist);
             if (t.ondemand) {
                 try self.append(t, &entries, .{ .kind = .implicit_direct, .ruleId = "__ondemand_direct__", .outboundTag = "direct" });
             } else {
@@ -469,7 +467,6 @@ pub fn compileWithGroups(a: Allocator, profiles: Value, resolved: resolver.Repor
     var b = Builder{
         .a = a,
         .main = effective_main,
-        .legacy = eq(get(profiles, "blacklist_policy"), "legacy_before_user_rules"),
     };
     for (resolved.references) |raw_ref| {
         if (!raw_ref.active) continue;
@@ -499,8 +496,8 @@ pub fn compileWithGroups(a: Allocator, profiles: Value, resolved: resolver.Repor
     var pin6 = false;
     var redir4 = main_mode != 7 and follows;
     var redir6 = main_mode != 7 and ipv6 and follows;
-    var shared4 = main_mode == 7 and follows;
-    var shared6 = main_mode == 7 and ipv6 and follows;
+    const shared4 = main_mode == 7 and follows;
+    const shared6 = main_mode == 7 and ipv6 and follows;
     b.pool4 = main_mode == 7 and follows and onDemand(default_gate);
     b.pool6 = shared6 and onDemand(default_gate);
     // Determine consumers first. Even a v4-only contributor's hostname can
@@ -520,10 +517,6 @@ pub fn compileWithGroups(a: Allocator, profiles: Value, resolved: resolver.Repor
                 try redir.append(a, get(c, "id"));
                 redir4 = redir4 or v4;
                 redir6 = redir6 or v6;
-            } else if (eq(get(c, "outbound_policy"), "follow_shunt")) {
-                try shared.append(a, get(c, "id"));
-                shared4 = shared4 or v4;
-                shared6 = shared6 or v6;
             } else {
                 try pinned.append(a, get(c, "id"));
                 pin4 = pin4 or v4;
@@ -588,7 +581,7 @@ fn parse(a: Allocator, raw: Text) !Value {
 // directory binding and preset expansion rather than synthetic tag lookup.
 fn fixture(a: Allocator) !Value {
     return parse(a,
-        \\{"blacklist_policy":"after_user_rules","default_acl_mode":0,"default_gate":{"ingress_mode":"on_demand"},
+        \\{"default_acl_mode":0,"default_gate":{"ingress_mode":"on_demand"},
         \\"devices":[
         \\{"id":"a_b","enabled":true,"mode":7,"members":[{"id":"m1","enabled":true,"match_mode":"ip","ip":"192.0.2.10","ipv6_mode":"skip"}],"gate":{"ingress_mode":"on_demand"},
         \\"rules":[{"id":"port","enabled":true,"match_type":"any","port":"3000","network":"udp","target":{"kind":"block"}},
@@ -684,41 +677,28 @@ test "plan routes: OR, C6, stable distinct tags and shared dual-stack projection
     try std.testing.expect(!v6.dns.filterOnDemandAAAA and !v6.dns.static[0].ipv4);
 }
 
-test "plan routes: R4/R5, shared tree without a default entrance and disabled trees" {
+test "plan routes: R4/R5, direct default keeps remaining_xray dormant and pins non-shunt devices to main" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var doc = try fixture(a);
-    try doc.object.put("blacklist_policy", .{ .string = "legacy_before_user_rules" });
     const cards = doc.object.getPtr("devices").?.array.items;
     try cards[0].object.put("mode", .{ .integer = 5 });
-    try cards[0].object.put("outbound_policy", .{ .string = "follow_shunt" });
     try cards[1].object.put("mode", .{ .integer = 1 });
-    try cards[1].object.put("outbound_policy", .{ .string = "pin_main" });
-    const plan = try compile(a, doc, try resolveFixture(a, doc), 7, true, true, true);
-    try std.testing.expectEqual(2, plan.trees.len);
-    try std.testing.expectEqual(1, plan.logicalRules);
-    const shared = plan.trees[0];
-    try std.testing.expect(!shared.exposesGate and !shared.ipv6 and shared.ondemand);
-    try std.testing.expectEqualStrings("tproxy-in", shared.inboundTag);
-    try std.testing.expectEqual(Kind.blacklist, shared.entries[0].kind);
-    try std.testing.expectEqual(Kind.implicit_direct, shared.entries[2].kind);
-    try std.testing.expectEqualStrings("direct-main-in", plan.trees[1].inboundTag);
-    try std.testing.expectEqualStrings("proxy1", plan.trees[1].entries[0].outboundTag);
-    try std.testing.expectEqual(1, plan.dns.ordinary.len);
-    try std.testing.expectEqual(0, plan.dns.contributors.len);
-    try std.testing.expectEqual(0, plan.dns.dynamic.len);
-    try std.testing.expectEqual(0, plan.dns.sets.len);
-    try cards[0].object.put("outbound_policy", .{ .string = "pin_main" });
     const pinned = try compile(a, doc, try resolveFixture(a, doc), 7, true, true, true);
     try std.testing.expectEqual(1, pinned.trees.len);
+    try std.testing.expectEqualStrings("direct-main-in", pinned.trees[0].inboundTag);
     try std.testing.expectEqual(2, pinned.trees[0].owners.len);
+    try std.testing.expectEqualStrings("proxy1", pinned.trees[0].entries[0].outboundTag);
     try std.testing.expectEqual(0, pinned.dns.ordinary.len);
 
     try doc.object.put("default_acl_mode", .{ .string = "follow" });
     const defaults = try compile(a, doc, try resolveFixture(a, doc), 7, true, false, true);
+    try std.testing.expectEqual(2, defaults.trees.len);
+    try std.testing.expectEqualStrings("tproxy-in", defaults.trees[0].inboundTag);
     try std.testing.expect(defaults.trees[0].ipv6 and defaults.trees[0].exposesGate);
     try std.testing.expect(defaults.dns.dynamic[0].ipv6);
+    try std.testing.expectEqualStrings("direct-main-in", defaults.trees[1].inboundTag);
     try std.testing.expect(!defaults.trees[1].ipv6);
     try doc.object.getPtr("default_gate").?.object.put("ingress_mode", .{ .string = "all" });
     const explicit = try compile(a, doc, try resolveFixture(a, doc), 7, true, false, true);
@@ -789,21 +769,23 @@ test "plan routes: unresolved references keep known OR, protocol and any demand 
     try std.testing.expectEqual(Demand{ .logicalRules = 3, .physicalRules = 5 }, try estimate(a, doc, try resolveFixture(a, doc)));
 }
 
-test "plan routes: estimate skips defaults and shared trees without an on-demand entrance" {
+test "plan routes: estimate ignores dormant remaining_xray when default_acl_mode is 0" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var doc = try fixture(a);
     const cards = doc.object.get("devices").?.array.items;
     try cards[0].object.put("mode", .{ .integer = 5 });
-    try cards[0].object.put("outbound_policy", .{ .string = "follow_shunt" });
     try cards[1].object.put("enabled", .{ .bool = false });
     const shared = doc.object.getPtr(remaining).?;
     const r = &shared.object.get("rules").?.array.items[0];
     try r.object.put("target", try parse(a,
         \\{"kind":"node","identity":"gone"}
     ));
-    try std.testing.expectEqual(Demand{ .logicalRules = 1, .physicalRules = 1 }, try estimate(a, doc, try resolveFixture(a, doc)));
+    // With default_acl_mode=0, remaining_xray is completely dormant so broken targets do not block.
+    const dormant_res = try resolveFixture(a, doc);
+    try std.testing.expect(dormant_res.ok);
+    try std.testing.expectEqual(Demand{}, try estimate(a, doc, dormant_res));
     try doc.object.put("default_acl_mode", .{ .string = "follow" });
     try std.testing.expectEqual(Demand{ .logicalRules = 1, .physicalRules = 1, .additionalGroups = 1 }, try estimate(a, doc, try resolveFixture(a, doc)));
 

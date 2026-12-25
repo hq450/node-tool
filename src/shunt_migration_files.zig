@@ -51,17 +51,9 @@ fn validPart(part: Text) bool {
     return part.len != 0 and !eq(part, ".") and !eq(part, "..") and std.mem.indexOfAny(u8, part, "\x00\r\n") == null;
 }
 
-pub fn publish(path: Text, files: []const Artifact) !void {
-    return exportFiles(path, files, false);
-}
-
 // Candidate outbounds may contain credentials. Require a private parent
 // opened without following symlinks, including on older ARM kernels.
 pub fn publishCandidate(path: Text, files: []const Artifact) !void {
-    return exportFiles(path, files, true);
-}
-
-fn exportFiles(path: Text, files: []const Artifact, private: bool) !void {
     if (!std.mem.startsWith(u8, path, "/tmp/")) return error.UnsafeOutput;
     var parts = std.mem.splitScalar(u8, path[5..], '/');
     var part = parts.first();
@@ -75,10 +67,8 @@ fn exportFiles(path: Text, files: []const Artifact, private: bool) !void {
         parent = child;
         part = next;
     }
-    if (private) {
-        const stat = try posix.fstat(parent.fd);
-        if (stat.mode & 0o777 != 0o700 or stat.uid != std.os.linux.geteuid()) return error.UnsafeOutput;
-    }
+    const stat = try posix.fstat(parent.fd);
+    if (stat.mode & 0o777 != 0o700 or stat.uid != std.os.linux.geteuid()) return error.UnsafeOutput;
     for (files) |f| {
         if (!validPart(f.name) or std.mem.indexOfScalar(u8, f.name, '/') != null) return error.UnsafeOutput;
     }
@@ -105,8 +95,8 @@ fn exportFiles(path: Text, files: []const Artifact, private: bool) !void {
     }
 }
 
-test "migration rejects paths outside a private temporary export" {
+test "candidate publisher rejects paths outside a private temporary export" {
     for ([_]Text{ "relative", "/tmp", "/tmp/", "/tmp/..", "/tmp/./foo", "/tmp/upload/invalid", "/tmp/mnt/invalid", "/koolshare/configs/fancyss" }) |p| {
-        try std.testing.expectError(error.UnsafeOutput, publish(p, &.{}));
+        try std.testing.expectError(error.UnsafeOutput, publishCandidate(p, &.{}));
     }
 }

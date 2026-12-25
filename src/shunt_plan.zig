@@ -94,7 +94,6 @@ pub const Plan = struct {
     mainGroupId: Text = "",
     mainOutboundTag: Text = "",
     proxyIpv6: bool,
-    blacklistPolicy: Text,
     xrayListsDigest: Text = "",
     defaultAclMode: Value,
     system: System = .{},
@@ -115,38 +114,9 @@ pub const Plan = struct {
     dnsFilterAAAA: bool,
     conflicts: []const conflicts.Conflict,
     resources: Resources,
-    migration: ?migration.Evidence,
     errors: []const ctx.Diagnostic,
     warnings: []const ctx.Diagnostic,
 };
-
-fn evidence(a: Allocator, input: Value, six: bool, log: *ctx.Log) !?migration.Evidence {
-    const m = migration.replay(a, input, six) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        try log.fail(.{ .code = "migration_mismatch", .message = "无法从原始快照复现迁移候选和回执。" });
-        return null;
-    };
-    if (m) |proof| {
-        if (!proof.matches) try log.fail(.{ .code = "migration_mismatch", .message = "迁移原文、回执、候选或引用目录不一致，请重新生成。" });
-        for (proof.issues) |issue| {
-            const d = ctx.Diagnostic{
-                .code = issue.code,
-                .message = issue.message,
-                .ruleId = issue.rule_id,
-                .deviceId = if (!eq(proof.source, "dbus")) issue.index else if (issue.index.len == 0) "remaining_xray" else try std.mem.concat(a, u8, &.{ "acl_", issue.index }),
-                .field = issue.key,
-            };
-            if (issue.blocking) try log.fail(d) else try log.warn(d);
-        }
-    } else {
-        const meta = input.object.get("profiles").?.object.get("migration_meta") orelse Value.null;
-        if (meta == .object and meta.object.contains("legacy_source_digest")) try log.fail(.{
-            .code = "migration_missing",
-            .message = "旧版迁移档案缺少原始快照或回执，不能确认旧规则的实际行为。",
-        });
-    }
-    return m;
-}
 
 fn checkRefs(report: resolver.Report, log: *ctx.Log) !void {
     for (report.references) |ref| {
@@ -186,7 +156,7 @@ fn listsDigest(a: Allocator, raw: ?Value) !Text {
 fn compilePlan(a: Allocator, input: Value, doc: Value) !Plan {
     const keys = [_]Text{
         "profiles",   "nodes",     "mainId",       "mainMode", "sourceNodes",   "presets", "customPresets", "rulesetRev",
-        "catalogRev", "proxyIpv6", "capabilities", "limits",   "occupiedPorts", "slots",   "migration",     "xrayLists",
+        "catalogRev", "proxyIpv6", "capabilities", "limits",   "occupiedPorts", "slots",   "xrayLists",
     };
     for (input.object.keys()) |key| {
         for (keys) |valid| {
@@ -216,7 +186,6 @@ fn compilePlan(a: Allocator, input: Value, doc: Value) !Plan {
             break;
         }
     }
-    const proof = try evidence(a, input, six, &log);
     const k = try kernel.project(a, input, doc, main, caps, reason, &log);
     const directory = try resolver.Directory.init(a, input);
     const refs = try resolver.scanIndexed(a, input, k.effective, directory);
@@ -286,7 +255,6 @@ fn compilePlan(a: Allocator, input: Value, doc: Value) !Plan {
         .mainGroupId = grp.mainGroupId,
         .mainOutboundTag = grp.mainOutboundTag,
         .proxyIpv6 = ipv6.bool,
-        .blacklistPolicy = ctx.get(doc, "blacklist_policy"),
         .xrayListsDigest = try listsDigest(a, input.object.get("xrayLists")),
         .defaultAclMode = doc.object.get("default_acl_mode").?,
         .capabilities = caps,
@@ -306,7 +274,6 @@ fn compilePlan(a: Allocator, input: Value, doc: Value) !Plan {
         .dnsFilterAAAA = !six,
         .conflicts = overlaps,
         .resources = resources,
-        .migration = proof,
         .errors = log.errors.items,
         .warnings = log.warnings.items,
     };
@@ -329,11 +296,8 @@ pub const Compiled = struct { document: Value, plan: Plan, xray_lists: ?Value = 
 pub const Build = union(enum) { failure: profile.Result, compiled: Compiled };
 
 /// Compile both CLI and preview inputs through the same B02/B06 boundary.
-/// Normalize a detached copy so migration receipts always see the original.
 pub fn build(a: Allocator, input: Value) !Build {
-    const raw = try ctx.required(input, "profiles");
-    const detached = if (input.object.contains("migration")) try profile.cloneValue(a, raw) else raw;
-    const checked = try profile.validateValue(a, detached);
+    const checked = try profile.validateValue(a, try ctx.required(input, "profiles"));
     const doc = checked.profiles orelse return .{ .failure = checked };
     return .{ .compiled = .{ .document = doc, .plan = try compilePlan(a, input, doc), .xray_lists = input.object.get("xrayLists") } };
 }

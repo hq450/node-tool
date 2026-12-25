@@ -237,26 +237,7 @@ fn outbounds(a: Allocator, p: *const Plan, raw: Value) ![]const Value {
 
 pub const Verified = struct { plan: Plan, plan_digest: Text, stamp: token.Stamp };
 
-// Both consumers recompile the exact same graph and enforce the same risk gate.
-pub fn verify(a: Allocator, snapshot: Value, expected: Value, writer: *std.Io.Writer) !?Verified {
-    return verifyMode(a, snapshot, expected, writer, false);
-}
-
-pub fn verifyMode(a: Allocator, snapshot: Value, expected: Value, writer: *std.Io.Writer, cold: bool) !?Verified {
-    const compiled = switch (try planner.build(a, snapshot)) {
-        .failure => |issue| {
-            try issue.write(writer);
-            return null;
-        },
-        .compiled => |c| c,
-    };
-    const checked = try verifyCompiled(a, snapshot, &compiled, writer, cold) orelse return null;
-    if (!eq(checked.plan_digest, try migration.canonicalDigest(a, expected))) return error.PlanMismatch;
-    return checked;
-}
-
-// Only callers holding a freshly compiled in-process plan use this path.
-// The independent file/CLI path above always authenticates the supplied plan.
+// In-process verification of a freshly compiled plan before rendering outputs.
 pub fn verifyCompiled(a: Allocator, snapshot: Value, compiled: *const planner.Compiled, writer: *std.Io.Writer, cold: bool) !?Verified {
     const p = &compiled.plan;
     if (!p.ok or !p.routingCompiled) {
@@ -284,20 +265,6 @@ pub fn verifyCompiled(a: Allocator, snapshot: Value, compiled: *const planner.Co
         return null;
     }
     return .{ .plan = p.*, .plan_digest = plan_digest, .stamp = stamp };
-}
-
-fn compileCandidate(a: Allocator, input: Value, dir: Text, writer: *std.Io.Writer, cold: bool) !bool {
-    if (input != .object or input.object.count() != 3) return error.InvalidContext;
-    const snapshot = try token.snapshot(a, try ctx.required(input, "snapshot"));
-    const expected = try ctx.required(input, "plan");
-    const lists = snapshot.object.get("xrayLists") orelse return error.InvalidLists;
-    const artifacts = try ctx.required(input, "outbounds");
-    const verified = try verifyMode(a, snapshot, expected, writer, cold) orelse return false;
-    const product = try renderVerified(a, verified, lists, artifacts);
-    try files.publishCandidate(dir, &product);
-    try writer.writeAll(product[2].bytes);
-    try writer.writeByte('\n');
-    return true;
 }
 
 fn buildBalancerItem(a: Allocator, g: groups_mod.ResolvedGroup) !?Value {
@@ -410,25 +377,6 @@ pub fn renderVerified(a: Allocator, verified: Verified, lists: Value, artifacts:
     };
 }
 
-pub fn run(a: Allocator, input: Value, dir: Text, writer: *std.Io.Writer, cold: bool) !bool {
-    return compileCandidate(a, input, dir, writer, cold) catch |err| {
-        const problem = switch (err) {
-            error.Inactive => profile.Result.failure(.corrupted, "inactive_mode", if (cold) "冷启动试验仅支持主模式 7 或主模式 2 的单个原生 Xray 出口。" else "需在主模式 7 下生成高级分流候选。"),
-            error.PlanMismatch => profile.Result.failure(.corrupted, "plan_mismatch", "计划与当前快照不一致，请重新规划。"),
-            error.InvalidLists => profile.Result.failure(.corrupted, "invalid_lists", "请提供完整、有效的 Xray 用户域名和地址黑白名单。"),
-            error.InvalidOutbound => profile.Result.failure(.corrupted, "invalid_outbound", "出站材料缺失、重复或协议不支持。"),
-            error.OutboundMismatch => profile.Result.failure(.corrupted, "outbound_mismatch", "出站配置与计划中的内容摘要不符。"),
-            error.InvalidRoute => profile.Result.failure(.corrupted, "invalid_route", "入站、规则范围或物理标签不一致。"),
-            error.OutputConflict => profile.Result.failure(.corrupted, "output_conflict", "候选目录已存在且内容不同，保留原文件。"),
-            error.UnsafeOutput => profile.Result.failure(.corrupted, "unsafe_output", "候选目录须位于 /tmp 下的私有工作区内。"),
-            error.OutOfMemory, error.TooLarge => profile.Result.failure(.@"error", "too_large", "候选配置超出资源上限，未裁剪规则。"),
-            else => profile.Result.failure(.@"error", "candidate_failed", "无法生成隔离候选，请核对输入和工作目录。"),
-        };
-        try problem.write(writer);
-        return false;
-    };
-}
-
 test "buildBalancerItem emits single-winner leastLoad without baselines and skips manual" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -443,7 +391,6 @@ test "buildBalancerItem emits single-winner leastLoad without baselines and skip
         .balancerTag = "bal_grp_mix",
         .strategy = "least_load",
         .sourceMode = "manual",
-        .enabled = true,
         .active = true,
         .memberNodeIds = &members,
         .memberTags = &tags,

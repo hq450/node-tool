@@ -26,21 +26,12 @@ pub fn isBalancerTag(tag: Text) bool {
     return std.mem.startsWith(u8, tag, "bal_");
 }
 
-pub const MemberStatus = struct {
-    nodeId: Text = "",
-    identity: Text = "",
-    outboundTag: Text = "",
-    status: refs.Status = .unknown,
-    pinned: bool = false,
-};
-
 pub const ResolvedGroup = struct {
     id: Text,
     name: Text,
     balancerTag: Text,
     strategy: Text, // failover | least_ping | least_load | round_robin | manual
     sourceMode: Text, // manual | dynamic
-    enabled: bool,
     active: bool,
     memberNodeIds: []const Text,
     memberTags: []const Text,
@@ -54,7 +45,7 @@ pub const ResolvedGroup = struct {
     probeTimeoutMs: u32,
     probeSampling: u32,
     unresolvedCount: usize = 0,
-    status: Text, // ok | empty | disabled | unresolved
+    status: Text, // ok | empty | partial
 };
 
 pub const Observatory = struct {
@@ -131,7 +122,7 @@ fn collectReferencedGroups(a: Allocator, doc: Value, main_mode: u8) !std.StringH
             }
         }
     }
-    var shared = doc.object.get("default_acl_mode").? == .string;
+    const shared = doc.object.get("default_acl_mode").? == .string;
     for (doc.object.get("devices").?.array.items) |card| {
         const card_enabled = card.object.get("enabled").?.bool;
         const card_mode = profile.number(card.object.get("mode").?).?;
@@ -145,9 +136,6 @@ fn collectReferencedGroups(a: Allocator, doc: Value, main_mode: u8) !std.StringH
             }
         }
         const effective_active = card_enabled and has_active_member;
-        if (effective_active and card_mode != 0 and card_mode != 7 and eq(ctx.get(card, "outbound_policy"), "follow_shunt")) {
-            shared = true;
-        }
         if (effective_active and card_mode == 7) {
             try scanTreeGroups(a, card, card.object.get("gate").?, &active);
         }
@@ -263,11 +251,9 @@ pub fn resolveAll(
     for (raw_groups.array.items) |g| {
         const gid = ctx.get(g, "id");
         const gname = try ctx.read(g, "name", gid);
-        const enabled = g.object.get("enabled").?.bool;
         const strategy = ctx.get(g, "strategy");
         const source_mode = ctx.get(g, "source_mode");
-        const is_ref = referenced.contains(gid);
-        const active = enabled and is_ref;
+        const active = referenced.contains(gid);
         const strat_cap: u32 = if (eq(strategy, "round_robin"))
             @min(limits.maxGroupMembers, limits.maxRoundRobinMembers)
         else
@@ -441,10 +427,8 @@ pub fn resolveAll(
             }
         }
 
-        const status: Text = if (!enabled) "disabled" else if (member_ids.items.len == 0) "empty" else if (unresolved > 0) "partial" else "ok";
-        if (is_ref and !enabled) {
-            try log.fail(.{ .code = "group_disabled", .deviceId = gid, .message = "被活动规则或主出口引用的节点分组已暂停，请重新启用或改选出口。" });
-        } else if (active and member_ids.items.len == 0) {
+        const status: Text = if (member_ids.items.len == 0) "empty" else if (unresolved > 0) "partial" else "ok";
+        if (active and member_ids.items.len == 0) {
             try log.fail(.{ .code = "group_empty", .deviceId = gid, .message = "活动节点分组没有可用的成员节点，无法生成出站。" });
         } else if (active and unresolved > 0) {
             try log.warn(.{ .code = "group_partial_members", .deviceId = gid, .message = "节点分组中有部分失效或不支持的成员已跳过，剩余有效成员继续运行。" });
@@ -475,7 +459,6 @@ pub fn resolveAll(
             .balancerTag = btag,
             .strategy = strategy,
             .sourceMode = source_mode,
-            .enabled = enabled,
             .active = active and member_ids.items.len > 0,
             .memberNodeIds = member_ids.items,
             .memberTags = member_tags.items,
@@ -558,20 +541,20 @@ test "resolveAll builds manual failover, dynamic regex groups, shared observator
         \\    {"id":"6","type":6,"name":"🇭🇰 HK Naive","group":"airportA","identity":"id_6"}
         \\  ],
         \\  "profiles": {
-        \\    "version": 2, "rev": 1, "updated_at": 1, "blacklist_policy": "after_user_rules",
+        \\    "version": 2, "rev": 1, "updated_at": 1,
         \\    "default_acl_mode": "follow",
-        \\    "default_gate": {"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":true,"quic_block":true,"legacy_udp_port_coupling":false},
+        \\    "default_gate": {"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":true,"quic_block":true},
         \\    "main_target": {"kind":"group","group_id":"grp_us_ai"},
         \\    "node_groups": [
-        \\      {"id":"grp_us_ai","name":"US AI","enabled":true,"strategy":"failover","source_mode":"manual",
+        \\      {"id":"grp_us_ai","name":"US AI","strategy":"failover","source_mode":"manual",
         \\       "members":[{"node_id":"2","identity":"id_2"},{"node_id":"1","identity":"id_1"}],
         \\       "probe":{"url":"https://www.gstatic.com/generate_204","interval_sec":45,"timeout_ms":2500,"sampling":3},
         \\       "fallback_mode":"first_member"},
-        \\      {"id":"grp_hk","name":"HK Auto","enabled":true,"strategy":"least_load","source_mode":"dynamic",
+        \\      {"id":"grp_hk","name":"HK Auto","strategy":"least_load","source_mode":"dynamic",
         \\       "pinned_members":[{"node_id":"2","identity":"id_2"}],
         \\       "selector":{"groups":["airportA"],"include_regex":"(香港|HK|Hong\\s*Kong)","exclude_regex":"(剩余|过期)","protocols":[],"max_members":8},
         \\       "probe":{"interval_sec":60,"timeout_ms":3000,"sampling":3}},
-        \\      {"id":"grp_idle","name":"Unused","enabled":true,"strategy":"round_robin","source_mode":"manual",
+        \\      {"id":"grp_idle","name":"Unused","strategy":"round_robin","source_mode":"manual",
         \\       "members":[{"node_id":"5","identity":"id_5"}]}
         \\    ],
         \\    "devices": [],
@@ -637,15 +620,15 @@ test "resolveAll supports manual strategy selected_member and skips observatory 
         \\    {"id":"3","type":4,"name":"SG 01","group":"self","identity":"id_3"}
         \\  ],
         \\  "profiles": {
-        \\    "version": 2, "rev": 1, "updated_at": 1, "blacklist_policy": "after_user_rules",
+        \\    "version": 2, "rev": 1, "updated_at": 1,
         \\    "default_acl_mode": "follow",
-        \\    "default_gate": {"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":true,"quic_block":true,"legacy_udp_port_coupling":false},
+        \\    "default_gate": {"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":true,"quic_block":true},
         \\    "main_target": {"kind":"group","group_id":"grp_manual"},
         \\    "node_groups": [
-        \\      {"id":"grp_manual","name":"Manual Pick","enabled":true,"strategy":"manual","source_mode":"manual",
+        \\      {"id":"grp_manual","name":"Manual Pick","strategy":"manual","source_mode":"manual",
         \\       "members":[{"node_id":"1","identity":"id_1"},{"node_id":"2","identity":"id_2"}],
         \\       "selected_member":{"node_id":"2","identity":"id_2"}},
-        \\      {"id":"grp_single","name":"Single Failover","enabled":true,"strategy":"failover","source_mode":"manual",
+        \\      {"id":"grp_single","name":"Single Failover","strategy":"failover","source_mode":"manual",
         \\       "members":[{"node_id":"3","identity":"id_3"}]}
         \\    ],
         \\    "devices": [],
@@ -699,12 +682,12 @@ test "per-strategy member cap: round_robin conservative vs single-exit large poo
         \\  "presets": [{{"id":"ai","site":["ai"],"ip":[]}},{{"id":"google","site":["google"],"ip":[]}}],
         \\  "nodes": {s},
         \\  "profiles": {{
-        \\    "version": 2, "rev": 1, "updated_at": 1, "blacklist_policy": "after_user_rules",
+        \\    "version": 2, "rev": 1, "updated_at": 1,
         \\    "default_acl_mode": "follow",
-        \\    "default_gate": {{"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":true,"quic_block":true,"legacy_udp_port_coupling":false}},
+        \\    "default_gate": {{"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":true,"quic_block":true}},
         \\    "node_groups": [
-        \\      {{"id":"grp_big","name":"BigPool","enabled":true,"strategy":"least_load","source_mode":"dynamic","selector":{{"groups":["airportA"],"include_regex":"","exclude_regex":"","protocols":[],"max_members":80}}}},
-        \\      {{"id":"grp_rr","name":"RRPool","enabled":true,"strategy":"round_robin","source_mode":"dynamic","selector":{{"groups":["airportA"],"include_regex":"","exclude_regex":"","protocols":[],"max_members":80}}}}
+        \\      {{"id":"grp_big","name":"BigPool","strategy":"least_load","source_mode":"dynamic","selector":{{"groups":["airportA"],"include_regex":"","exclude_regex":"","protocols":[],"max_members":80}}}},
+        \\      {{"id":"grp_rr","name":"RRPool","strategy":"round_robin","source_mode":"dynamic","selector":{{"groups":["airportA"],"include_regex":"","exclude_regex":"","protocols":[],"max_members":80}}}}
         \\    ],
         \\    "devices": [],
         \\    "remaining_xray": {{

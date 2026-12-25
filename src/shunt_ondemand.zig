@@ -191,29 +191,6 @@ const Builder = struct {
     }
 };
 
-fn render(a: Allocator, input: Value, dir: Text, bins: Text, dat: Text, writer: *std.Io.Writer) !bool {
-    const compiled = switch (try planner.build(a, input)) {
-        .failure => |issue| {
-            try issue.write(writer);
-            return false;
-        },
-        .compiled => |c| c,
-    };
-    const p = &compiled.plan;
-    if (!p.ok or !p.routingCompiled) {
-        try std.json.Stringify.value(.{ .ok = false, .status = "blocked", .errors = p.errors }, .{}, writer);
-        try writer.writeByte('\n');
-        return false;
-    }
-    const plan = try std.json.Stringify.valueAlloc(a, p.*, .{});
-    const digest = try migration.canonicalDigest(a, try std.json.parseFromSliceLeaky(Value, a, plan, .{}));
-    const product = try renderPlan(a, p, digest, bins, dat);
-    try files.publishCandidate(dir, &product);
-    try writer.writeAll(product[7].bytes);
-    try writer.writeByte('\n');
-    return true;
-}
-
 pub fn renderPlan(a: Allocator, p: *const planner.Plan, digest: Text, bins: Text, dat: Text) ![8]files.Artifact {
     const dns = p.routing.dns;
     var b = Builder{ .a = a, .bins = bins, .dat = dat };
@@ -262,19 +239,6 @@ pub fn renderPlan(a: Allocator, p: *const planner.Plan, digest: Text, bins: Text
         .{ .name = "shunt_od_static6.txt", .bytes = v6 },
         .{ .name = "sources.json", .bytes = try std.json.Stringify.valueAlloc(a, dns, .{}) },
         .{ .name = "receipt.json", .bytes = receipt },
-    };
-}
-
-pub fn run(a: Allocator, input: Value, dir: Text, bins: Text, dat: Text, writer: *std.Io.Writer) !bool {
-    return render(a, input, dir, bins, dat, writer) catch |err| {
-        const issue = switch (err) {
-            error.OutputConflict => profile.Result.failure(.corrupted, "output_conflict", "候选目录已有不同内容，保留原文件。"),
-            error.ExportFailed, error.BadTag, error.FileNotFound => profile.Result.failure(.corrupted, "asset_unavailable", "规则库分类或 geotool 不可用，未发布候选。"),
-            error.TooLarge, error.StdoutStreamTooLong, error.OutOfMemory => profile.Result.failure(.corrupted, "too_large", "候选展开超出容量，未裁剪。"),
-            else => profile.Result.failure(.corrupted, "invalid_ondemand", "候选内容或私有目录无效。"),
-        };
-        try issue.write(writer);
-        return false;
     };
 }
 

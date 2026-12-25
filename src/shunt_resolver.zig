@@ -202,7 +202,7 @@ const Scan = struct {
     arena: Allocator,
     directory: Directory,
     catalog: Catalog,
-    groups: std.StringHashMapUnmanaged(bool) = .empty, // group_id -> enabled
+    groups: std.StringHashMapUnmanaged(void) = .empty,
     main_group_id: Text = "",
     references: std.ArrayList(Reference) = .empty,
     tags: std.StringArrayHashMapUnmanaged(void) = .empty,
@@ -241,25 +241,17 @@ const Scan = struct {
         if (eq(ref.kind, "group")) {
             const gid = if (t.object.get("group_id")) |v| (if (v == .string) v.string else "") else "";
             ref.groupId = gid;
-            if (self.groups.get(gid)) |enabled| {
-                if (enabled) {
-                    ref.status = .exact;
-                    ref.outboundTag = try std.mem.concat(self.arena, u8, &.{ "bal_", gid });
-                } else {
-                    ref.status = .unsupported;
-                }
+            if (self.groups.contains(gid)) {
+                ref.status = .exact;
+                ref.outboundTag = try std.mem.concat(self.arena, u8, &.{ "bal_", gid });
             } else {
                 ref.status = .missing;
             }
         } else if (eq(ref.kind, "main") and self.main_group_id.len > 0) {
             ref.groupId = self.main_group_id;
-            if (self.groups.get(self.main_group_id)) |enabled| {
-                if (enabled) {
-                    ref.status = .exact;
-                    ref.outboundTag = try std.mem.concat(self.arena, u8, &.{ "bal_", self.main_group_id });
-                } else {
-                    ref.status = .unsupported;
-                }
+            if (self.groups.contains(self.main_group_id)) {
+                ref.status = .exact;
+                ref.outboundTag = try std.mem.concat(self.arena, u8, &.{ "bal_", self.main_group_id });
             } else {
                 ref.status = .missing;
             }
@@ -323,8 +315,7 @@ pub fn scanIndexed(arena: Allocator, input: Value, doc: Value, directory: Direct
             for (gv.array.items) |g| {
                 if (g == .object) {
                     if (g.object.get("id")) |idv| {
-                        const en = if (g.object.get("enabled")) |ev| (ev == .bool and ev.bool) else false;
-                        if (idv == .string) try scan.groups.put(arena, idv.string, en);
+                        if (idv == .string) try scan.groups.put(arena, idv.string, {});
                     }
                 }
             }
@@ -352,14 +343,9 @@ pub fn scanIndexed(arena: Allocator, input: Value, doc: Value, directory: Direct
     }
     var main_status: Text = "inactive";
     if (scan.main_group_id.len > 0) {
-        if (scan.groups.get(scan.main_group_id)) |en| {
-            if (en) {
-                main_status = "exact";
-                try scan.tags.put(arena, try std.mem.concat(arena, u8, &.{ "bal_", scan.main_group_id }), {});
-            } else {
-                main_status = "unsupported";
-                scan.ok = false;
-            }
+        if (scan.groups.contains(scan.main_group_id)) {
+            main_status = "exact";
+            try scan.tags.put(arena, try std.mem.concat(arena, u8, &.{ "bal_", scan.main_group_id }), {});
         } else {
             main_status = "missing";
             scan.ok = false;
@@ -370,13 +356,12 @@ pub fn scanIndexed(arena: Allocator, input: Value, doc: Value, directory: Direct
         main_status = @tagName(main.status);
         if (main.status.valid()) try scan.tags.put(arena, main.outboundTag, {}) else scan.ok = false;
     }
-    // The only string admitted by v2 here is "follow". A migrated kernel
-    // device can also reach this tree when unlisted hosts default to direct.
-    var shared = doc.object.get("default_acl_mode").? == .string;
+    // Remaining Xray rules apply only when mainMode == 7 and default_acl_mode == "follow".
+    // When unlisted hosts default to direct (0), remaining_xray stays dormant.
+    const shared = doc.object.get("default_acl_mode").? == .string;
     for (doc.object.get("devices").?.array.items) |card| {
         const enabled = card.object.get("enabled").?.bool;
         const device_mode = profile.number(card.object.get("mode").?).?;
-        if (enabled and device_mode != 0 and device_mode != 7 and eq(card.object.get("outbound_policy").?.string, "follow_shunt")) shared = true;
         try scan.tree(card.object.get("id").?.string, card, card.object.get("gate").?, enabled and device_mode == 7);
     }
     try scan.tree("remaining_xray", doc.object.get("remaining_xray").?, doc.object.get("default_gate").?, mode == 7 and shared);

@@ -1,6 +1,5 @@
 const std = @import("std");
 const shunt_profile = @import("shunt_profile.zig");
-const shunt_resolver = @import("shunt_resolver.zig");
 const shunt_journal = @import("shunt_journal.zig");
 const shunt_plan = @import("shunt_plan.zig");
 const shunt_runtime = @import("shunt_runtime.zig");
@@ -8,9 +7,8 @@ const shunt_preview = @import("shunt_preview.zig");
 const ip_address = @import("ip_address.zig");
 const dns_joint_classify = @import("dns_joint_classify.zig");
 
-const app_version = "0.1.71";
+const app_version = "0.1.73";
 const webtest_cache_gen_rev = "20261224_anytls_pcs";
-const shunt_cache_gen_rev = "20261224_anytls_pcs";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
 const skipd_header_prefix = 16;
@@ -87,13 +85,11 @@ const QueryOptions = struct {
     name: ?[]const u8 = null,
     identity: ?[]const u8 = null,
     format: ?[]const u8 = null,
-    sort: ?[]const u8 = null,
     input: ?[]const u8 = null,
     ids_file: ?[]const u8 = null,
     output_dir: ?[]const u8 = null,
     bin_dir: ?[]const u8 = null,
     dat_dir: ?[]const u8 = null,
-    profile: ?[]const u8 = null,
     meta_path: ?[]const u8 = null,
     accounts_path: ?[]const u8 = null,
     all_jsonl_path: ?[]const u8 = null,
@@ -114,10 +110,8 @@ const QueryOptions = struct {
     plan_output: ?[]const u8 = null,
     plan_format: ?[]const u8 = null,
     fields: ?[]const u8 = null,
-    position: ?[]const u8 = null,
     mode: ?[]const u8 = null,
     canonical: bool = false,
-    schema2: bool = false,
     reuse_ids: bool = false,
     dry_run: bool = false,
     stdin_input: bool = false,
@@ -127,14 +121,9 @@ const QueryOptions = struct {
     warm_json: bool = false,
     warm_direct_domains: bool = false,
     warm_webtest: bool = false,
-    duplicate_match: ?[]const u8 = null,
     relay_id: ?[]const u8 = null,
     landing_id: ?[]const u8 = null,
     resolve_dns: bool = false,
-    node_id: ?[]const u8 = null,
-    node_json_file: ?[]const u8 = null,
-    obfs_port: ?[]const u8 = null,
-    chain_dir: ?[]const u8 = null,
     force: bool = false,
     anytls_only: bool = false,
     conf_dir: ?[]const u8 = null,
@@ -147,14 +136,6 @@ const QueryOptions = struct {
     od_domains_path: ?[]const u8 = null,
     od_full_path: ?[]const u8 = null,
     chn_path: ?[]const u8 = null,
-    default_target: ?[]const u8 = null,
-    runtime_dir: ?[]const u8 = null,
-    backend: ?[]const u8 = null,
-    presets_file: ?[]const u8 = null,
-    anytls_conf: ?[]const u8 = null,
-    tuic_limit: ?[]const u8 = null,
-    ssr_limit: ?[]const u8 = null,
-    arch_label: ?[]const u8 = null,
     socket_path: []const u8 = skipd_socket_path_default,
 };
 
@@ -677,37 +658,6 @@ const ImportResult = enum {
     skipped,
 };
 
-const DuplicateKind = enum {
-    identity,
-    config,
-};
-
-const DuplicateItem = struct {
-    kind: DuplicateKind,
-    keep_id: []u8,
-    keep_name: []u8,
-    remove_id: []u8,
-    remove_name: []u8,
-    signature: []u8,
-
-    fn deinit(self: *DuplicateItem, allocator: std.mem.Allocator) void {
-        allocator.free(self.keep_id);
-        allocator.free(self.keep_name);
-        allocator.free(self.remove_id);
-        allocator.free(self.remove_name);
-        allocator.free(self.signature);
-    }
-};
-
-const DuplicateSummary = struct {
-    items: std.ArrayList(DuplicateItem),
-
-    fn deinit(self: *DuplicateSummary, allocator: std.mem.Allocator) void {
-        for (self.items.items) |*item| item.deinit(allocator);
-        self.items.deinit(allocator);
-    }
-};
-
 const LegacyNodeDraft = struct {
     id: []const u8,
     numeric_id: usize,
@@ -1039,10 +989,6 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             query.format = args[i];
-        } else if (std.mem.eql(u8, arg, "--sort")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            query.sort = args[i];
         } else if (std.mem.eql(u8, arg, "--input")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -1055,10 +1001,6 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             query.output_dir = args[i];
-        } else if (std.mem.eql(u8, arg, "--profile")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            query.profile = args[i];
         } else if (std.mem.eql(u8, arg, "--meta")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -1135,18 +1077,12 @@ fn parseArgs(args: []const []const u8) !Options {
             query.fields = args[i];
         } else if (std.mem.eql(u8, arg, "--stdin")) {
             query.stdin_input = true;
-        } else if (std.mem.eql(u8, arg, "--position")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            query.position = args[i];
         } else if (std.mem.eql(u8, arg, "--mode")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             query.mode = args[i];
         } else if (std.mem.eql(u8, arg, "--canonical")) {
             query.canonical = true;
-        } else if (std.mem.eql(u8, arg, "--schema2")) {
-            query.schema2 = true;
         } else if (std.mem.eql(u8, arg, "--reuse-ids")) {
             query.reuse_ids = true;
         } else if (std.mem.eql(u8, arg, "--dry-run")) {
@@ -1163,10 +1099,6 @@ fn parseArgs(args: []const []const u8) !Options {
             query.warm_direct_domains = true;
         } else if (std.mem.eql(u8, arg, "--webtest")) {
             query.warm_webtest = true;
-        } else if (std.mem.eql(u8, arg, "--match")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            query.duplicate_match = args[i];
         } else if (std.mem.eql(u8, arg, "--relay-id")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -1177,22 +1109,6 @@ fn parseArgs(args: []const []const u8) !Options {
             query.landing_id = args[i];
         } else if (std.mem.eql(u8, arg, "--resolve-dns")) {
             query.resolve_dns = true;
-        } else if (std.mem.eql(u8, arg, "--id")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            query.node_id = args[i];
-        } else if (std.mem.eql(u8, arg, "--node-json-file")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            query.node_json_file = args[i];
-        } else if (std.mem.eql(u8, arg, "--obfs-port")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            query.obfs_port = args[i];
-        } else if (std.mem.eql(u8, arg, "--chain-dir")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            query.chain_dir = args[i];
         } else if (std.mem.eql(u8, arg, "--force")) {
             query.force = true;
         } else if (std.mem.eql(u8, arg, "--anytls-only")) {
@@ -1209,38 +1125,6 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             query.current_airport = args[i];
-        } else if (std.mem.eql(u8, arg, "--default-target")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            query.default_target = args[i];
-        } else if (std.mem.eql(u8, arg, "--runtime-dir")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            query.runtime_dir = args[i];
-        } else if (std.mem.eql(u8, arg, "--backend")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            query.backend = args[i];
-        } else if (std.mem.eql(u8, arg, "--presets-file")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            query.presets_file = args[i];
-        } else if (std.mem.eql(u8, arg, "--anytls-conf")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            query.anytls_conf = args[i];
-        } else if (std.mem.eql(u8, arg, "--tuic-limit")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            query.tuic_limit = args[i];
-        } else if (std.mem.eql(u8, arg, "--ssr-limit")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            query.ssr_limit = args[i];
-        } else if (std.mem.eql(u8, arg, "--arch-label")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            query.arch_label = args[i];
         } else if (std.mem.eql(u8, arg, "--socket")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -1257,16 +1141,6 @@ fn parseArgs(args: []const []const u8) !Options {
 }
 
 fn runList(allocator: std.mem.Allocator, nodes: []NodeRecord, query: QueryOptions) !void {
-    const format = try resolveListFormat(query.format);
-    switch (format) {
-        .table => try writeListTable(std.fs.File.stdout().deprecatedWriter(), nodes),
-        .json => try writeListJson(allocator, std.fs.File.stdout().deprecatedWriter(), nodes, false),
-        .jsonl => try writeListJson(allocator, std.fs.File.stdout().deprecatedWriter(), nodes, true),
-        else => unreachable,
-    }
-}
-
-fn runFind(allocator: std.mem.Allocator, nodes: []NodeRecord, query: QueryOptions) !void {
     const format = try resolveListFormat(query.format);
     switch (format) {
         .table => try writeListTable(std.fs.File.stdout().deprecatedWriter(), nodes),
@@ -1386,39 +1260,6 @@ fn effectiveAirportIdentityAlloc(allocator: std.mem.Allocator, node: NodeRecord)
         return try allocator.dupe(u8, node.airport_identity);
     }
     return try allocator.dupe(u8, "local");
-}
-
-fn runFindDuplicates(allocator: std.mem.Allocator, state: *SchemaState, query: QueryOptions) !void {
-    var dupes = try findDuplicates(allocator, state.nodes, query.duplicate_match);
-    defer dupes.deinit(allocator);
-
-    const format = query.format orelse "text";
-    if (std.ascii.eqlIgnoreCase(format, "json")) {
-        try writeDuplicateJson(allocator, std.fs.File.stdout().deprecatedWriter(), &dupes);
-    } else if (std.ascii.eqlIgnoreCase(format, "shell")) {
-        try writeDuplicateShell(std.fs.File.stdout().deprecatedWriter(), &dupes);
-    } else {
-        try writeDuplicateText(std.fs.File.stdout().deprecatedWriter(), &dupes);
-    }
-}
-
-fn runDedupe(allocator: std.mem.Allocator, state: *SchemaState, query: QueryOptions) !void {
-    const old_nodes = try cloneNodeSlice(allocator, state.nodes);
-    defer freeNodeSlice(allocator, old_nodes);
-
-    var dupes = try findDuplicates(allocator, state.nodes, query.duplicate_match);
-    defer dupes.deinit(allocator);
-
-    var removed: usize = 0;
-    for (dupes.items.items) |dupe| {
-        const count = try deleteByExactId(allocator, state, dupe.remove_id);
-        removed += count;
-    }
-
-    if (!query.dry_run) {
-        try writeSchema2State(allocator, query.socket_path, old_nodes, state);
-    }
-    try printMutationSummary("dedupe", 0, 0, removed, 0, state.nodes.len, query.dry_run);
 }
 
 fn runNode2Json(allocator: std.mem.Allocator, nodes: []NodeRecord, query: QueryOptions) !void {
@@ -1875,33 +1716,6 @@ fn runSyncSource(allocator: std.mem.Allocator, state: *SchemaState, query: Query
     try printMutationSummary("sync-source", plan.added.items.len, plan.updated.items.len, plan.removed.items.len, skipped, state.nodes.len, query.dry_run);
 }
 
-fn runAddNode(allocator: std.mem.Allocator, state: *SchemaState, query: QueryOptions) !void {
-    const input_bytes = try readInputCompatAlloc(allocator, query.input, query.stdin_input or query.input == null, max_skipd_frame);
-    defer allocator.free(input_bytes);
-    const docs = try parseInputJsonDocumentsAlloc(allocator, input_bytes);
-    defer freeStringSlice(allocator, docs);
-    if (docs.len != 1) return error.InvalidArguments;
-
-    const old_nodes = try cloneNodeSlice(allocator, state.nodes);
-    defer freeNodeSlice(allocator, old_nodes);
-
-    const position = query.position orelse "tail";
-    var skipped: usize = 0;
-    var added: usize = 0;
-    var updated: usize = 0;
-    const result = try importNodeDocument(allocator, state, docs[0], query, position, null);
-    switch (result) {
-        .added => added += 1,
-        .updated => updated += 1,
-        .skipped => skipped += 1,
-    }
-
-    if (!query.dry_run) {
-        try writeSchema2State(allocator, query.socket_path, old_nodes, state);
-    }
-    try printMutationSummary("add-node", added, updated, 0, skipped, state.nodes.len, query.dry_run);
-}
-
 fn runDeleteNode(allocator: std.mem.Allocator, state: *SchemaState, query: QueryOptions) !void {
     const old_nodes = try cloneNodeSlice(allocator, state.nodes);
     defer freeNodeSlice(allocator, old_nodes);
@@ -1997,19 +1811,6 @@ fn runCompactIds(allocator: std.mem.Allocator, state: *SchemaState, query: Query
         try writeSchema2State(allocator, query.socket_path, old_nodes, state);
         const installed = std.mem.eql(u8, query.socket_path, skipd_socket_path_default);
         if (installed) clearNodeIdBoundCaches();
-        // Schema-v2 profiles use the journal. Never rewrite their archived
-        // legacy fallback in the middle of a catalog operation.
-        if (!managedShunt(query.socket_path)) {
-            var refs = ParsedPlanRefs{};
-            defer refs.maps.deinit(allocator); // borrowed strings from the two snapshots
-            for (old_nodes, state.nodes) |old, new| try refs.maps.append(allocator, .{
-                .same_endpoint = true, .old_id = old.id, .old_identity = old.identity,
-                .new_id = new.id, .new_identity = new.identity,
-            });
-            var client = try SkipdClient.connect(query.socket_path);
-            defer client.deinit();
-            try runSyncRefsCore(allocator, &client, state, &refs, query, null);
-        }
     }
 
     const stdout = std.fs.File.stdout().deprecatedWriter();
@@ -2024,76 +1825,6 @@ fn clearNodeIdBoundCaches() void {
     std.fs.cwd().deleteTree("/koolshare/configs/fancyss/node_json_cache") catch {};
     std.fs.cwd().deleteFile("/koolshare/configs/fancyss/node_json_cache.meta") catch {};
     std.fs.cwd().deleteTree("/koolshare/configs/fancyss/webtest_cache") catch {};
-}
-
-fn runReorder(allocator: std.mem.Allocator, state: *SchemaState, query: QueryOptions) !void {
-    const old_nodes = try cloneNodeSlice(allocator, state.nodes);
-    defer freeNodeSlice(allocator, old_nodes);
-
-    if (query.ids_csv) |ids_csv| {
-        try reorderByIds(allocator, &state.nodes, ids_csv);
-    } else if (query.sort) |sort_key| {
-        try reorderBySort(allocator, &state.nodes, query, sort_key);
-    } else {
-        return error.InvalidArguments;
-    }
-
-    if (!query.dry_run) {
-        try writeSchema2State(allocator, query.socket_path, old_nodes, state);
-    }
-
-    const order_csv = try joinNodeOrderCsvAlloc(allocator, state.nodes);
-    defer allocator.free(order_csv);
-    const stdout = std.fs.File.stdout().deprecatedWriter();
-    try stdout.print("command: reorder\n", .{});
-    try stdout.print("dry_run: {s}\n", .{if (query.dry_run) "1" else "0"});
-    try stdout.print("final_count: {d}\n", .{state.nodes.len});
-    try stdout.print("order: {s}\n", .{order_csv});
-}
-
-fn runPlan(allocator: std.mem.Allocator, state: *SchemaState, query: QueryOptions) !void {
-    const input_bytes = try readInputCompatAlloc(allocator, query.input, query.stdin_input or query.input == null, max_skipd_frame);
-    defer allocator.free(input_bytes);
-
-    const old_nodes = try cloneNodeSlice(allocator, state.nodes);
-    defer freeNodeSlice(allocator, old_nodes);
-    var draft = try cloneSchemaState(allocator, state.*);
-    defer draft.deinit(allocator);
-
-    const docs = try parseInputJsonDocumentsAlloc(allocator, input_bytes);
-    defer freeStringSlice(allocator, docs);
-
-    const mode = resolveMutationMode(query.mode);
-    var added: usize = 0;
-    var updated: usize = 0;
-    var removed: usize = 0;
-
-    if (mode == .replace) {
-        removed = draft.nodes.len;
-        freeNodeSlice(allocator, draft.nodes);
-        draft.nodes = try allocator.alloc(NodeRecord, 0);
-    }
-    for (docs) |raw_doc| {
-        const result = try importNodeDocument(allocator, &draft, raw_doc, query, "tail", if (mode == .replace) old_nodes else null);
-        switch (result) {
-            .added => added += 1,
-            .updated => updated += 1,
-            .skipped => {},
-        }
-    }
-    try reconcileReferenceState(allocator, &draft, old_nodes);
-
-    var plan = try buildPlanSummary(allocator, state, old_nodes, &draft, draft.nodes);
-    defer plan.deinit(allocator);
-
-    const format = query.format orelse "json";
-    if (std.ascii.eqlIgnoreCase(format, "text")) {
-        try writePlanText(std.fs.File.stdout().deprecatedWriter(), &plan);
-    } else if (std.ascii.eqlIgnoreCase(format, "shell")) {
-        try writePlanShell(std.fs.File.stdout().deprecatedWriter(), &plan);
-    } else {
-        try writePlanJson(allocator, std.fs.File.stdout().deprecatedWriter(), &plan);
-    }
 }
 
 fn runWarmCache(allocator: std.mem.Allocator, state: *SchemaState, query: QueryOptions) !void {
@@ -2135,292 +1866,6 @@ fn runWarmCache(allocator: std.mem.Allocator, state: *SchemaState, query: QueryO
         defer summary.deinit(allocator);
         try writeRuntimeArtifactSummary(stdout, summary);
     }
-}
-
-fn runRuntimeArtifact(allocator: std.mem.Allocator, all_nodes: []const NodeRecord, selected_nodes: []const NodeRecord, query: QueryOptions) !void {
-    const output_dir = query.output_dir orelse return error.InvalidArguments;
-    const profile = try resolveRuntimeArtifactProfile(query.profile);
-    const count = try materializeRuntimeArtifactsFresh(allocator, query.socket_path, all_nodes, selected_nodes, output_dir, profile);
-    const meta_dir = try std.fmt.allocPrint(allocator, "{s}/meta", .{output_dir});
-    defer allocator.free(meta_dir);
-    var summary = try collectRuntimeArtifactSummary(allocator, meta_dir, selected_nodes, profile);
-    defer summary.deinit(allocator);
-
-    const stdout = std.fs.File.stdout().deprecatedWriter();
-    try stdout.print("command: runtime-artifact\n", .{});
-    try stdout.print("profile: {s}\n", .{runtimeArtifactProfileLabel(profile)});
-    try stdout.print("output_dir: {s}\n", .{output_dir});
-    try stdout.print("count: {d}\n", .{count});
-    try writeRuntimeArtifactSummary(stdout, summary);
-}
-
-fn runBuildConfig(allocator: std.mem.Allocator, query: QueryOptions) !void {
-    const output_path = query.output_path orelse return error.InvalidArguments;
-    const stderr = std.fs.File.stderr().deprecatedWriter();
-    const stdout = std.fs.File.stdout().deprecatedWriter();
-
-    var owned_nodes = std.ArrayList(NodeRecord){};
-    defer {
-        for (owned_nodes.items) |*node| node.deinit(allocator);
-        owned_nodes.deinit(allocator);
-    }
-
-    var all_nodes_slice: []const NodeRecord = &.{};
-    var loaded_skipd_nodes: ?[]NodeRecord = null;
-    defer if (loaded_skipd_nodes) |s| freeNodeSlice(allocator, s);
-
-    var runtime_cfg: WebtestRuntimeConfig = undefined;
-    var runtime_cfg_loaded = false;
-    defer if (runtime_cfg_loaded) runtime_cfg.deinit(allocator);
-
-    if (query.node_json_file) |json_file| {
-        const content = try readFileAllocCompat(allocator, json_file, max_skipd_frame);
-        defer allocator.free(content);
-        var line_it = std.mem.splitScalar(u8, content, '\n');
-        var seq: usize = 1;
-        while (line_it.next()) |raw_line| {
-            const trimmed = std.mem.trim(u8, raw_line, " \t\r\n");
-            if (trimmed.len == 0) continue;
-            const rec = try parseNodeRecordFromRawJson(allocator, trimmed);
-            if (rec.id.len == 0) {
-                allocator.free(rec.id);
-                var rec_mut = rec;
-                rec_mut.id = try std.fmt.allocPrint(allocator, "{d}", .{seq});
-                try owned_nodes.append(allocator, rec_mut);
-            } else {
-                try owned_nodes.append(allocator, rec);
-            }
-            seq += 1;
-        }
-        all_nodes_slice = owned_nodes.items;
-        runtime_cfg = .{
-            .linux_ver = try linuxVerStringAlloc(allocator),
-            .resolv_mode = try allocator.dupe(u8, "2"),
-            .resolver = try allocator.dupe(u8, ""),
-        };
-        runtime_cfg_loaded = true;
-    } else {
-        const nodes = try loadSchema2Nodes(allocator, query.socket_path);
-        loaded_skipd_nodes = nodes;
-        all_nodes_slice = nodes;
-        runtime_cfg = try loadWebtestRuntimeConfig(allocator, query.socket_path);
-        runtime_cfg_loaded = true;
-    }
-
-    const target_id = query.node_id orelse blk: {
-        if (all_nodes_slice.len == 1) break :blk all_nodes_slice[0].id;
-        return error.InvalidArguments;
-    };
-    const target_idx = findNodeIndexById(all_nodes_slice, target_id) orelse {
-        try stderr.print("error: node {s} not found\n", .{target_id});
-        std.process.exit(1);
-    };
-    const target_node = all_nodes_slice[target_idx];
-
-    const obfs_port_opt: ?u16 = if (query.obfs_port) |p_str|
-        std.fmt.parseUnsigned(u16, p_str, 10) catch {
-            try stderr.print("error: invalid --obfs-port: {s}\n", .{p_str});
-            std.process.exit(1);
-        }
-    else
-        null;
-
-    // A single-node chain can itself use a TUIC relay.
-    if (query.chain_dir != null) runtime_cfg.profile = .shunt;
-    var result = buildSingleXrayConfigAlloc(
-        allocator,
-        target_node,
-        all_nodes_slice,
-        runtime_cfg,
-        obfs_port_opt,
-        query.chain_dir,
-    ) catch |err| {
-        try stderr.print("error: build-config failed for node {s} (type {s}): {s}\n", .{ target_node.id, target_node.type_id, @errorName(err) });
-        std.process.exit(1);
-    };
-    defer result.deinit(allocator);
-
-    try writeFileAtomic(output_path, result.config_json);
-    try stdout.print("command: build-config\n", .{});
-    try stdout.print("node_id: {s}\n", .{target_node.id});
-    try stdout.print("node_type: {s}\n", .{target_node.type_id});
-    try stdout.print("outbound_server: {s}\n", .{result.outbound_server});
-    if (result.relay_id.len > 0) {
-        try stdout.print("relay_id: {s}\n", .{result.relay_id});
-    }
-    try stdout.print("output: {s}\n", .{output_path});
-}
-
-const SingleXrayConfigResult = struct {
-    config_json: []u8,
-    outbound_server: []u8,
-    relay_id: []u8,
-
-    fn deinit(self: *SingleXrayConfigResult, allocator: std.mem.Allocator) void {
-        allocator.free(self.config_json);
-        allocator.free(self.outbound_server);
-        allocator.free(self.relay_id);
-    }
-};
-
-fn buildSingleXrayConfigAlloc(
-    allocator: std.mem.Allocator,
-    target_node: NodeRecord,
-    all_nodes: []const NodeRecord,
-    runtime_cfg: WebtestRuntimeConfig,
-    obfs_port_opt: ?u16,
-    chain_dir_opt: ?[]const u8,
-) !SingleXrayConfigResult {
-    const supported = std.mem.eql(u8, target_node.type_id, "0") or
-        std.mem.eql(u8, target_node.type_id, "3") or
-        std.mem.eql(u8, target_node.type_id, "4") or
-        std.mem.eql(u8, target_node.type_id, "5") or
-        std.mem.eql(u8, target_node.type_id, "8") or
-        std.mem.eql(u8, target_node.type_id, "10");
-    if (!supported) return error.UnsupportedNodeType;
-
-    const is_chain = std.mem.eql(u8, target_node.type_id, "10");
-    const keep_dir = is_chain and chain_dir_opt != null;
-    const work_root = if (keep_dir)
-        try allocator.dupe(u8, chain_dir_opt.?)
-    else
-        try std.fmt.allocPrint(allocator, "/tmp/.fss_build_cfg_{s}_{d}", .{ target_node.id, std.time.microTimestamp() });
-    defer {
-        if (!keep_dir) std.fs.cwd().deleteTree(work_root) catch {};
-        allocator.free(work_root);
-    }
-    if (keep_dir) {
-        std.fs.cwd().deleteTree(work_root) catch {};
-    }
-    const node_dir = try std.fmt.allocPrint(allocator, "{s}/nodes", .{work_root});
-    defer allocator.free(node_dir);
-    const meta_dir = try std.fmt.allocPrint(allocator, "{s}/meta", .{work_root});
-    defer allocator.free(meta_dir);
-    try ensureDirExistsCompat(node_dir);
-    try ensureDirExistsCompat(meta_dir);
-
-    var obfs_ports = std.StringHashMap(u16).init(allocator);
-    defer obfs_ports.deinit();
-    var relay_id_buf: []const u8 = "";
-    if (is_chain) {
-        const pair = (try resolveChainEndpoints(allocator, target_node, all_nodes)) orelse return error.ChainEndpointMissing;
-        relay_id_buf = pair.relay.id;
-        try obfs_ports.put(pair.relay.id, obfs_port_opt orelse 23510);
-    } else if (obfs_port_opt) |port| {
-        try obfs_ports.put(target_node.id, port);
-    }
-
-    const ok = try buildWebtestNodeArtifactNative(allocator, target_node, all_nodes, node_dir, meta_dir, runtime_cfg, &obfs_ports);
-    if (!ok) return error.NativeBuildUnsupported;
-
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const is_linux_26 = std.mem.eql(u8, runtime_cfg.linux_ver, "26");
-
-    const primary_path = try std.fmt.allocPrint(allocator, "{s}/{s}_outbounds.json", .{ node_dir, target_node.id });
-    defer allocator.free(primary_path);
-    const primary_bytes = try readFileAllocCompat(allocator, primary_path, max_skipd_frame);
-    defer allocator.free(primary_bytes);
-    var primary_val = try std.json.parseFromSliceLeaky(std.json.Value, arena, primary_bytes, .{});
-    if (primary_val != .object) return error.InvalidOutboundJson;
-    try normalizeRuntimeOutboundValue(arena, &primary_val, is_linux_26);
-    const primary_tag = try std.fmt.allocPrint(arena, "proxy{s}", .{target_node.id});
-    try jsonPutString(arena, &primary_val.object, "tag", primary_tag);
-
-    const extracted_server = extractOutboundServerAddress(primary_val);
-    const outbound_server = try allocator.dupe(u8, if (extracted_server.len > 0) extracted_server else target_node.server);
-    errdefer allocator.free(outbound_server);
-
-    var outbounds_arr = std.json.Array.init(arena);
-    try outbounds_arr.append(primary_val);
-
-    if (is_chain) {
-        const relay_path = try std.fmt.allocPrint(allocator, "{s}/{s}_outbounds.json", .{ node_dir, relay_id_buf });
-        defer allocator.free(relay_path);
-        const relay_bytes = try readFileAllocCompat(allocator, relay_path, max_skipd_frame);
-        defer allocator.free(relay_bytes);
-        var relay_val = try std.json.parseFromSliceLeaky(std.json.Value, arena, relay_bytes, .{});
-        if (relay_val != .object) return error.InvalidOutboundJson;
-        try normalizeRuntimeOutboundValue(arena, &relay_val, is_linux_26);
-        try outbounds_arr.append(relay_val);
-    }
-
-    const base_template =
-        \\{
-        \\  "log": {
-        \\    "access": "none",
-        \\    "error": "none",
-        \\    "loglevel": "none"
-        \\  },
-        \\  "api": {
-        \\    "tag": "api",
-        \\    "services": ["HandlerService", "RoutingService"]
-        \\  },
-        \\  "inbounds": [
-        \\    {
-        \\      "tag": "api-in",
-        \\      "listen": "127.0.0.1",
-        \\      "port": 10085,
-        \\      "protocol": "dokodemo-door",
-        \\      "settings": {
-        \\        "address": "127.0.0.1"
-        \\      }
-        \\    },
-        \\    {
-        \\      "tag": "socks-in",
-        \\      "port": 23456,
-        \\      "listen": "127.0.0.1",
-        \\      "protocol": "socks",
-        \\      "settings": {
-        \\        "auth": "noauth",
-        \\        "udp": true,
-        \\        "ip": "127.0.0.1"
-        \\      }
-        \\    },
-        \\    {
-        \\      "tag": "redir-in",
-        \\      "listen": "0.0.0.0",
-        \\      "port": 3333,
-        \\      "protocol": "dokodemo-door",
-        \\      "settings": {
-        \\        "network": "tcp,udp",
-        \\        "followRedirect": true
-        \\      }
-        \\    }
-        \\  ],
-        \\  "routing": {
-        \\    "rules": [
-        \\      {
-        \\        "type": "field",
-        \\        "inboundTag": ["api-in"],
-        \\        "outboundTag": "api"
-        \\      },
-        \\      {
-        \\        "type": "field",
-        \\        "ruleTag": "fss_default",
-        \\        "network": "tcp,udp",
-        \\        "outboundTag": ""
-        \\      }
-        \\    ]
-        \\  }
-        \\}
-    ;
-    var root = try std.json.parseFromSliceLeaky(std.json.Value, arena, base_template, .{});
-    try root.object.put("outbounds", .{ .array = outbounds_arr });
-    const rules_arr = root.object.getPtr("routing").?.object.getPtr("rules").?.array.items;
-    try jsonPutString(arena, &rules_arr[1].object, "outboundTag", primary_tag);
-
-    const rendered = try std.json.Stringify.valueAlloc(arena, root, .{ .whitespace = .indent_2 });
-    const config_json = try std.fmt.allocPrint(allocator, "{s}\n", .{rendered});
-    errdefer allocator.free(config_json);
-    const relay_id_out = try allocator.dupe(u8, relay_id_buf);
-
-    return .{
-        .config_json = config_json,
-        .outbound_server = outbound_server,
-        .relay_id = relay_id_out,
-    };
 }
 
 fn runValidateChain(allocator: std.mem.Allocator, all_nodes: []const NodeRecord, query: QueryOptions) !void {
@@ -2492,12 +1937,6 @@ fn writeRawJsonlToPath(path: []const u8, nodes: []const NodeRecord) !void {
         try writer.writeByte('\n');
     }
     try writeFileAtomic(path, out.items);
-}
-
-fn runStub(command_name: []const u8, query: QueryOptions) !void {
-    const stdout = std.fs.File.stdout().deprecatedWriter();
-    try stdout.print("node-tool: {s} is planned but not implemented yet\n", .{command_name});
-    if (query.ids_csv) |ids| try stdout.print("ids: {s}\n", .{ids});
 }
 
 fn resolveListFormat(raw: ?[]const u8) !OutputFormat {
@@ -3294,7 +2733,6 @@ test {
     _ = shunt_journal;
     _ = shunt_preview;
     _ = @import("shunt_migration_files.zig");
-    _ = @import("shunt_migrate_demo.zig");
     _ = @import("shunt_migrate_rules.zig");
     _ = @import("shunt_presets.zig");
 }
@@ -3694,30 +3132,6 @@ fn wrapUserOutboundJsonAlloc(allocator: std.mem.Allocator, user_json: []const u8
     try normalizeRuntimeOutboundValue(arena, outbound_ptr.?, false);
     try jsonPutString(arena, &outbound_ptr.?.object, "tag", tag_name);
     return try renderCompactJsonAlloc(allocator, outbound_ptr.?.*);
-}
-
-fn extractOutboundServerAddress(outbound: std.json.Value) []const u8 {
-    if (outbound != .object) return "";
-    const settings = outbound.object.get("settings") orelse return "";
-    if (settings != .object) return "";
-    if (settings.object.get("vnext")) |vnext| {
-        if (vnext == .array and vnext.array.items.len > 0 and vnext.array.items[0] == .object) {
-            if (vnext.array.items[0].object.get("address")) |a| {
-                if (a == .string) return a.string;
-            }
-        }
-    }
-    if (settings.object.get("servers")) |servers| {
-        if (servers == .array and servers.array.items.len > 0 and servers.array.items[0] == .object) {
-            if (servers.array.items[0].object.get("address")) |a| {
-                if (a == .string) return a.string;
-            }
-        }
-    }
-    if (settings.object.get("address")) |a| {
-        if (a == .string) return a.string;
-    }
-    return "";
 }
 
 fn normalizeRuntimeOutboundValue(arena: std.mem.Allocator, outbound_ptr: *std.json.Value, is_linux_26: bool) !void {
@@ -4234,80 +3648,6 @@ fn printMutationSummary(command_name: []const u8, added: usize, updated: usize, 
     try stdout.print("final_count: {d}\n", .{final_count});
 }
 
-fn reorderByIds(allocator: std.mem.Allocator, nodes: *[]NodeRecord, ids_csv: []const u8) !void {
-    var ordered = std.ArrayList(NodeRecord){};
-    defer ordered.deinit(allocator);
-    var used = try allocator.alloc(bool, nodes.*.len);
-    defer allocator.free(used);
-    @memset(used, false);
-
-    var matched: usize = 0;
-    var it = std.mem.splitScalar(u8, ids_csv, ',');
-    while (it.next()) |raw| {
-        const id = std.mem.trim(u8, raw, " \t\r\n");
-        if (id.len == 0) continue;
-        if (findNodeIndexById(nodes.*, id)) |idx| {
-            if (used[idx]) continue;
-            try ordered.append(allocator, nodes.*[idx]);
-            used[idx] = true;
-            matched += 1;
-        }
-    }
-    if (matched == 0) return error.InvalidArguments;
-    for (nodes.*, 0..) |node, idx| {
-        if (used[idx]) continue;
-        try ordered.append(allocator, node);
-    }
-    allocator.free(nodes.*);
-    nodes.* = try ordered.toOwnedSlice(allocator);
-}
-
-fn reorderBySort(allocator: std.mem.Allocator, nodes: *[]NodeRecord, query: QueryOptions, sort_key: []const u8) !void {
-    const has_filter = query.source != null or query.source_tag != null or query.profile_id != null or query.airport_identity != null or query.group != null or query.protocol != null or query.name != null or query.identity != null;
-    if (!has_filter) {
-        std.mem.sort(NodeRecord, nodes.*, SortContext{ .key = sort_key }, lessThanNodeRecord);
-        return;
-    }
-
-    var positions = std.ArrayList(usize){};
-    defer positions.deinit(allocator);
-    var selected = std.ArrayList(NodeRecord){};
-    defer selected.deinit(allocator);
-
-    for (nodes.*, 0..) |node, idx| {
-        if (!matchSource(query.source orelse "", node.source)) continue;
-        if (!matchOptionalExact(query.source_tag orelse "", node.source_tag)) continue;
-        if (!matchOptionalExact(query.profile_id orelse "", node.profile_id)) continue;
-        if (!matchOptionalExact(query.airport_identity orelse "", node.airport_identity)) continue;
-        if (!matchOptionalExact(query.group orelse "", node.group)) continue;
-        if (!matchOptionalExactCaseFold(query.protocol orelse "", node.protocol)) continue;
-        if (!matchOptionalExact(query.identity orelse "", node.identity)) continue;
-        if (!matchOptionalSubstringCaseFold(query.name orelse "", node.name)) continue;
-        try positions.append(allocator, idx);
-        try selected.append(allocator, node);
-    }
-    if (selected.items.len == 0) return error.InvalidArguments;
-
-    std.mem.sort(NodeRecord, selected.items, SortContext{ .key = sort_key }, lessThanNodeRecord);
-    const out = try allocator.alloc(NodeRecord, nodes.*.len);
-    for (nodes.*, 0..) |node, idx| out[idx] = node;
-    for (positions.items, 0..) |pos, idx| out[pos] = selected.items[idx];
-    allocator.free(nodes.*);
-    nodes.* = out;
-}
-
-const SortContext = struct {
-    key: []const u8,
-};
-
-fn lessThanNodeRecord(ctx: SortContext, lhs: NodeRecord, rhs: NodeRecord) bool {
-    if (std.ascii.eqlIgnoreCase(ctx.key, "created")) return lhs.created_at < rhs.created_at;
-    if (std.ascii.eqlIgnoreCase(ctx.key, "updated")) return lhs.updated_at < rhs.updated_at;
-    if (std.ascii.eqlIgnoreCase(ctx.key, "id")) return std.fmt.parseInt(usize, lhs.id, 10) catch 0 < (std.fmt.parseInt(usize, rhs.id, 10) catch 0);
-    if (std.ascii.eqlIgnoreCase(ctx.key, "protocol")) return std.mem.order(u8, lhs.protocol, rhs.protocol) == .lt;
-    return std.ascii.orderIgnoreCase(lhs.name, rhs.name) == .lt;
-}
-
 fn buildPlanSummary(allocator: std.mem.Allocator, old_state: *const SchemaState, old_nodes: []const NodeRecord, new_state: *const SchemaState, new_nodes: []const NodeRecord) !PlanSummary {
     var added = std.ArrayList(PlanItem){};
     errdefer {
@@ -4743,147 +4083,6 @@ fn renderPlanItemJsonAlloc(allocator: std.mem.Allocator, item: PlanItem) ![]u8 {
     try writer.writeAll("]");
     try writer.writeAll("}");
     return try out.toOwnedSlice(allocator);
-}
-
-fn findDuplicates(allocator: std.mem.Allocator, nodes: []const NodeRecord, match_raw: ?[]const u8) !DuplicateSummary {
-    var items = std.ArrayList(DuplicateItem){};
-    errdefer {
-        for (items.items) |*item| item.deinit(allocator);
-        items.deinit(allocator);
-    }
-
-    const do_identity = match_raw == null or std.ascii.eqlIgnoreCase(match_raw.?, "identity") or std.ascii.eqlIgnoreCase(match_raw.?, "all");
-    const do_config = match_raw == null or std.ascii.eqlIgnoreCase(match_raw.?, "config") or std.ascii.eqlIgnoreCase(match_raw.?, "all");
-    if (!do_identity and !do_config) return error.InvalidArguments;
-
-    var removed = try allocator.alloc(bool, nodes.len);
-    defer allocator.free(removed);
-    @memset(removed, false);
-
-    if (do_identity) {
-        var keep_idx: usize = 0;
-        while (keep_idx < nodes.len) : (keep_idx += 1) {
-            const keep_node = nodes[keep_idx];
-            if (removed[keep_idx]) continue;
-            if (keep_node.identity.len == 0) continue;
-            var remove_idx = keep_idx + 1;
-            while (remove_idx < nodes.len) : (remove_idx += 1) {
-                const remove_node = nodes[remove_idx];
-                if (removed[remove_idx]) continue;
-                if (!std.mem.eql(u8, keep_node.identity, remove_node.identity)) continue;
-                try items.append(allocator, try makeDuplicateItem(allocator, .identity, keep_node, remove_node, keep_node.identity));
-                removed[remove_idx] = true;
-            }
-        }
-    }
-
-    if (do_config) {
-        var keep_idx: usize = 0;
-        while (keep_idx < nodes.len) : (keep_idx += 1) {
-            const keep_node = nodes[keep_idx];
-            if (removed[keep_idx]) continue;
-            if (keep_node.identity_secondary.len == 0) continue;
-            var remove_idx = keep_idx + 1;
-            while (remove_idx < nodes.len) : (remove_idx += 1) {
-                const remove_node = nodes[remove_idx];
-                if (removed[remove_idx]) continue;
-                if (!std.mem.eql(u8, keep_node.identity_secondary, remove_node.identity_secondary)) continue;
-                try items.append(allocator, try makeDuplicateItem(allocator, .config, keep_node, remove_node, keep_node.identity_secondary));
-                removed[remove_idx] = true;
-            }
-        }
-    }
-
-    return .{ .items = items };
-}
-
-fn makeDuplicateItem(allocator: std.mem.Allocator, kind: DuplicateKind, keep_node: NodeRecord, remove_node: NodeRecord, signature: []const u8) !DuplicateItem {
-    return .{
-        .kind = kind,
-        .keep_id = try allocator.dupe(u8, keep_node.id),
-        .keep_name = try allocator.dupe(u8, keep_node.name),
-        .remove_id = try allocator.dupe(u8, remove_node.id),
-        .remove_name = try allocator.dupe(u8, remove_node.name),
-        .signature = try allocator.dupe(u8, signature),
-    };
-}
-
-fn duplicateKindLabel(kind: DuplicateKind) []const u8 {
-    return switch (kind) {
-        .identity => "identity",
-        .config => "config",
-    };
-}
-
-fn writeDuplicateText(writer: anytype, dupes: *DuplicateSummary) !void {
-    try writer.print("duplicates: {d}\n", .{dupes.items.items.len});
-    for (dupes.items.items) |item| {
-        try writer.print("- {s}\tkeep={s}:{s}\tremove={s}:{s}\tsig={s}\n", .{
-            duplicateKindLabel(item.kind),
-            item.keep_id,
-            item.keep_name,
-            item.remove_id,
-            item.remove_name,
-            item.signature,
-        });
-    }
-}
-
-fn writeDuplicateShell(writer: anytype, dupes: *DuplicateSummary) !void {
-    try writer.print("summary\t{d}\n", .{dupes.items.items.len});
-    for (dupes.items.items) |item| {
-        try writer.print("duplicate\t{s}\t{s}\t{s}\t{s}\t{s}\t{s}\n", .{
-            duplicateKindLabel(item.kind),
-            item.keep_id,
-            item.keep_name,
-            item.remove_id,
-            item.remove_name,
-            item.signature,
-        });
-    }
-}
-
-fn writeDuplicateJson(allocator: std.mem.Allocator, writer: anytype, dupes: *DuplicateSummary) !void {
-    try writer.writeAll("{\"duplicates\":[");
-    for (dupes.items.items, 0..) |item, idx| {
-        if (idx > 0) try writer.writeAll(",");
-        var out = std.ArrayList(u8){};
-        defer out.deinit(allocator);
-        const w = out.writer(allocator);
-        try w.writeAll("{\"kind\":");
-        try writeJsonString(w, duplicateKindLabel(item.kind));
-        try w.writeAll(",\"keep_id\":");
-        try writeJsonString(w, item.keep_id);
-        try w.writeAll(",\"keep_name\":");
-        try writeJsonString(w, item.keep_name);
-        try w.writeAll(",\"remove_id\":");
-        try writeJsonString(w, item.remove_id);
-        try w.writeAll(",\"remove_name\":");
-        try writeJsonString(w, item.remove_name);
-        try w.writeAll(",\"signature\":");
-        try writeJsonString(w, item.signature);
-        try w.writeAll("}");
-        try writer.writeAll(out.items);
-    }
-    try writer.writeAll("]}\n");
-}
-
-fn deleteByExactId(allocator: std.mem.Allocator, state: *SchemaState, id: []const u8) !usize {
-    if (findNodeIndexById(state.nodes, id)) |idx| {
-        var kept = std.ArrayList(NodeRecord){};
-        errdefer kept.deinit(allocator);
-        for (state.nodes, 0..) |*node, cur_idx| {
-            if (cur_idx == idx) {
-                node.deinit(allocator);
-            } else {
-                try kept.append(allocator, node.*);
-            }
-        }
-        allocator.free(state.nodes);
-        state.nodes = try kept.toOwnedSlice(allocator);
-        return 1;
-    }
-    return 0;
 }
 
 fn readSkipdTimestampOrNow(allocator: std.mem.Allocator, socket_path: []const u8, key: []const u8) u64 {
@@ -5470,86 +4669,6 @@ fn buildWebtestObfsStartPortMap(allocator: std.mem.Allocator, ids_file: []const 
     return port_map;
 }
 
-const RuntimeArtifactPaths = struct {
-    root_dir: []u8,
-    node_dir: []u8,
-    meta_dir: []u8,
-    index_file: []u8,
-    agg_file: []u8,
-    global_meta_file: []u8,
-
-    fn deinit(self: *RuntimeArtifactPaths, allocator: std.mem.Allocator) void {
-        allocator.free(self.root_dir);
-        allocator.free(self.node_dir);
-        allocator.free(self.meta_dir);
-        allocator.free(self.index_file);
-        allocator.free(self.agg_file);
-        allocator.free(self.global_meta_file);
-    }
-};
-
-fn initRuntimeArtifactPaths(allocator: std.mem.Allocator, output_dir: []const u8) !RuntimeArtifactPaths {
-    return .{
-        .root_dir = try allocator.dupe(u8, output_dir),
-        .node_dir = try std.fmt.allocPrint(allocator, "{s}/nodes", .{output_dir}),
-        .meta_dir = try std.fmt.allocPrint(allocator, "{s}/meta", .{output_dir}),
-        .index_file = try std.fmt.allocPrint(allocator, "{s}/materialize_index.txt", .{output_dir}),
-        .agg_file = try std.fmt.allocPrint(allocator, "{s}/all_outbounds.json", .{output_dir}),
-        .global_meta_file = try std.fmt.allocPrint(allocator, "{s}/cache.meta", .{output_dir}),
-    };
-}
-
-fn resetRuntimeArtifactOutput(paths: RuntimeArtifactPaths) !void {
-    std.fs.cwd().deleteTree(paths.node_dir) catch {};
-    std.fs.cwd().deleteTree(paths.meta_dir) catch {};
-    std.fs.cwd().deleteFile(paths.index_file) catch {};
-    std.fs.cwd().deleteFile(paths.agg_file) catch {};
-    std.fs.cwd().deleteFile(paths.global_meta_file) catch {};
-    try ensureDirExistsCompat(paths.root_dir);
-    try ensureDirExistsCompat(paths.node_dir);
-    try ensureDirExistsCompat(paths.meta_dir);
-}
-
-fn writeRuntimeArtifactIndexAndAggregate(allocator: std.mem.Allocator, paths: RuntimeArtifactPaths, ids: []const []const u8) !void {
-    var index = std.ArrayList(u8){};
-    defer index.deinit(allocator);
-    var aggregate = std.ArrayList(u8){};
-    defer aggregate.deinit(allocator);
-    const agg_writer = aggregate.writer(allocator);
-    try agg_writer.writeAll("{\n  \"outbounds\": [\n");
-    var first_out = true;
-
-    for (ids) |node_id| {
-        const meta_path = try std.fmt.allocPrint(allocator, "{s}/{s}.meta", .{ paths.meta_dir, node_id });
-        defer allocator.free(meta_path);
-        const out_path = try std.fmt.allocPrint(allocator, "{s}/{s}_outbounds.json", .{ paths.node_dir, node_id });
-        defer allocator.free(out_path);
-        if (!fileExists(meta_path) or !fileExists(out_path)) continue;
-
-        const start_port = try readMetaValueAlloc(allocator, meta_path, "start_port");
-        defer allocator.free(start_port);
-        if (index.items.len > 0) try index.append(allocator, '\n');
-        try index.appendSlice(allocator, node_id);
-        try index.append(allocator, '|');
-        try index.appendSlice(allocator, start_port);
-
-        const out_json = try readFileAllocCompat(allocator, out_path, max_skipd_frame);
-        defer allocator.free(out_json);
-        if (!first_out) try agg_writer.writeAll(",\n");
-        first_out = false;
-        try agg_writer.writeAll(out_json);
-    }
-    try agg_writer.writeAll("\n  ]\n}\n");
-
-    if (index.items.len > 0) {
-        try writeFileAtomic(paths.index_file, index.items);
-        try writeFileAtomic(paths.agg_file, aggregate.items);
-    } else {
-        std.fs.cwd().deleteFile(paths.index_file) catch {};
-        std.fs.cwd().deleteFile(paths.agg_file) catch {};
-    }
-}
-
 fn collectRuntimeArtifactSummary(allocator: std.mem.Allocator, meta_dir: []const u8, nodes: []const NodeRecord, profile: RuntimeArtifactProfile) !RuntimeArtifactSummary {
     var summary = RuntimeArtifactSummary.init();
     errdefer summary.deinit(allocator);
@@ -5614,57 +4733,6 @@ fn persistRuntimeArtifactSummaryMeta(allocator: std.mem.Allocator, meta_path: []
         try writer.print("{s}={d}", .{ item.key, item.count });
     }
     try upsertMetaValue(meta_path, "builder_shell_reasons", reasons.items);
-}
-
-fn materializeRuntimeArtifactsFresh(allocator: std.mem.Allocator, socket_path: []const u8, all_nodes: []const NodeRecord, selected_nodes: []const NodeRecord, output_dir: []const u8, profile: RuntimeArtifactProfile) !usize {
-    var paths = try initRuntimeArtifactPaths(allocator, output_dir);
-    defer paths.deinit(allocator);
-
-    try resetRuntimeArtifactOutput(paths);
-    _ = try warmJsonCache(allocator, socket_path, all_nodes, true);
-
-    var ids = std.ArrayList([]const u8){};
-    defer ids.deinit(allocator);
-    for (selected_nodes) |node| {
-        if (!runtimeArtifactProfileAcceptsNode(profile, node)) continue;
-        if (!containsSliceConst(ids.items, node.id)) {
-            try ids.append(allocator, node.id);
-        }
-        if (std.mem.eql(u8, node.type_id, "10")) {
-            if (try resolveChainEndpoints(allocator, node, all_nodes)) |pair| {
-                if (!containsSliceConst(ids.items, pair.relay.id)) {
-                    try ids.append(allocator, pair.relay.id);
-                }
-            }
-        }
-    }
-    std.mem.sort([]const u8, ids.items, {}, lessThanNumericString);
-
-    if (ids.items.len == 0) {
-        return 0;
-    }
-
-    const ids_file = try std.fmt.allocPrint(allocator, "/tmp/node_tool_runtime_ids_{d}.txt", .{std.time.microTimestamp()});
-    defer {
-        std.fs.cwd().deleteFile(ids_file) catch {};
-        allocator.free(ids_file);
-    }
-    const ids_blob = try joinIdsWithNewlineAlloc(allocator, ids.items);
-    defer allocator.free(ids_blob);
-    try writeFileAtomic(ids_file, ids_blob);
-
-    var runtime_cfg = try loadWebtestRuntimeConfig(allocator, socket_path);
-    defer runtime_cfg.deinit(allocator);
-    runtime_cfg.profile = profile;
-    var obfs_start_ports = try buildWebtestObfsStartPortMap(allocator, ids_file, all_nodes, paths.index_file);
-    defer obfs_start_ports.deinit();
-    try buildWebtestNodeArtifactsWithShell(allocator, ids_file, all_nodes, paths.root_dir, paths.node_dir, paths.meta_dir, runtime_cfg, &obfs_start_ports);
-    try writeRuntimeArtifactIndexAndAggregate(allocator, paths, ids.items);
-    try writeWebtestGlobalMeta(allocator, socket_path, paths.global_meta_file, ids.items, runtimeArtifactProfileLabel(profile));
-    var summary = try collectRuntimeArtifactSummary(allocator, paths.meta_dir, selected_nodes, profile);
-    defer summary.deinit(allocator);
-    try persistRuntimeArtifactSummaryMeta(allocator, paths.global_meta_file, summary);
-    return ids.items.len;
 }
 
 fn warmWebtestArtifacts(allocator: std.mem.Allocator, socket_path: []const u8, nodes: []const NodeRecord) !usize {
@@ -6038,135 +5106,6 @@ fn buildWebtestNodeArtifactNative(allocator: std.mem.Allocator, node: NodeRecord
         return try buildWebtestChainNative(allocator, node, all_nodes, node_dir, meta_dir, runtime_cfg, obfs_start_ports);
     }
     return try buildWebtestLeafNodeArtifactNative(allocator, node, node_dir, meta_dir, runtime_cfg, obfs_start_ports);
-}
-
-fn webtestNativeFallbackReason(allocator: std.mem.Allocator, node: NodeRecord, all_nodes: []const NodeRecord, obfs_start_port: ?u16) ![]const u8 {
-    if (std.mem.eql(u8, node.type_id, "0")) {
-        const method = try extractStringFieldAlloc(allocator, node.raw_json, "method");
-        defer if (method) |value| allocator.free(value);
-        const password = try extractStringFieldAlloc(allocator, node.raw_json, "password");
-        defer if (password) |value| allocator.free(value);
-        if (method == null or method.?.len == 0 or password == null or password.?.len == 0) return "ss_missing_method_or_password";
-        const ss_obfs = try extractStringFieldAlloc(allocator, node.raw_json, "ss_obfs");
-        defer if (ss_obfs) |value| allocator.free(value);
-        if (ss_obfs) |value| {
-            if (value.len > 0 and !std.mem.eql(u8, value, "0")) {
-                if (!std.mem.eql(u8, value, "http") and !std.mem.eql(u8, value, "tls")) return "ss_obfs_mode_unsupported";
-                if (std.mem.eql(u8, value, "tls") and obfs_start_port == null) return "ss_obfs_port_unavailable";
-            }
-        }
-        return "native_supported";
-    }
-    if (std.mem.eql(u8, node.type_id, "3")) {
-        const use_json = try extractStringFieldAlloc(allocator, node.raw_json, "v2ray_use_json");
-        defer if (use_json) |value| allocator.free(value);
-        if (use_json != null and std.mem.eql(u8, use_json.?, "1")) {
-            const user_json = try extractStringFieldAlloc(allocator, node.raw_json, "v2ray_json");
-            defer if (user_json) |value| allocator.free(value);
-            if (user_json == null or user_json.?.len == 0) return "vmess_user_json_missing";
-            const wrapped = try wrapUserOutboundJsonAlloc(allocator, user_json.?, node.server, "probe");
-            if (wrapped == null) return "vmess_user_json_structure_unsupported";
-            allocator.free(wrapped.?);
-            return "native_supported";
-        }
-        const network = try extractStringFieldAlloc(allocator, node.raw_json, "v2ray_network");
-        defer if (network) |value| allocator.free(value);
-        const net = if (network) |value| value else "tcp";
-        if (!std.mem.eql(u8, net, "tcp") and !std.mem.eql(u8, net, "raw") and !std.mem.eql(u8, net, "ws") and !std.mem.eql(u8, net, "grpc") and !std.mem.eql(u8, net, "h2") and !std.mem.eql(u8, net, "quic") and !std.mem.eql(u8, net, "kcp")) return "vmess_network_unsupported";
-        const security = try extractStringFieldAlloc(allocator, node.raw_json, "v2ray_network_security");
-        defer if (security) |value| allocator.free(value);
-        const sec = if (security) |value| value else "none";
-        if (!std.mem.eql(u8, sec, "none") and !std.mem.eql(u8, sec, "tls")) return "vmess_security_unsupported";
-        const uuid = try extractStringFieldAlloc(allocator, node.raw_json, "v2ray_uuid");
-        defer if (uuid) |value| allocator.free(value);
-        if (uuid == null or uuid.?.len == 0) return "vmess_uuid_missing";
-        const headtype_tcp = try extractStringFieldAlloc(allocator, node.raw_json, "v2ray_headtype_tcp");
-        defer if (headtype_tcp) |value| allocator.free(value);
-        if (std.mem.eql(u8, net, "tcp") and headtype_tcp != null and std.mem.eql(u8, headtype_tcp.?, "http")) return "vmess_tcp_http_header_unsupported";
-        return "native_supported";
-    }
-    if (std.mem.eql(u8, node.type_id, "4")) {
-        const use_json = try extractStringFieldAlloc(allocator, node.raw_json, "xray_use_json");
-        defer if (use_json) |value| allocator.free(value);
-        if (use_json != null and std.mem.eql(u8, use_json.?, "1")) {
-            const user_json = try extractStringFieldAlloc(allocator, node.raw_json, "xray_json");
-            defer if (user_json) |value| allocator.free(value);
-            if (user_json == null or user_json.?.len == 0) return "xray_user_json_missing";
-            const wrapped = try wrapUserOutboundJsonAlloc(allocator, user_json.?, node.server, "probe");
-            if (wrapped == null) return "xray_user_json_structure_unsupported";
-            allocator.free(wrapped.?);
-            return "native_supported";
-        }
-        const xray_prot = try extractStringFieldAlloc(allocator, node.raw_json, "xray_prot");
-        defer if (xray_prot) |value| allocator.free(value);
-        const prot = if (xray_prot) |value| value else "vless";
-        if (!std.mem.eql(u8, prot, "vless") and !std.mem.eql(u8, prot, "vmess")) return "xray_protocol_unsupported";
-        const network = try extractStringFieldAlloc(allocator, node.raw_json, "xray_network");
-        defer if (network) |value| allocator.free(value);
-        const net = if (network) |value| value else "tcp";
-        if (!std.mem.eql(u8, net, "tcp") and !std.mem.eql(u8, net, "raw") and !std.mem.eql(u8, net, "ws") and !std.mem.eql(u8, net, "grpc") and !std.mem.eql(u8, net, "xhttp") and !std.mem.eql(u8, net, "httpupgrade")) return "xray_network_unsupported";
-        const headtype_tcp = try extractStringFieldAlloc(allocator, node.raw_json, "xray_headtype_tcp");
-        defer if (headtype_tcp) |value| allocator.free(value);
-        if ((std.mem.eql(u8, net, "tcp") or std.mem.eql(u8, net, "raw")) and headtype_tcp != null and std.mem.eql(u8, headtype_tcp.?, "http")) return "xray_tcp_http_header_unsupported";
-        const security = try extractStringFieldAlloc(allocator, node.raw_json, "xray_network_security");
-        defer if (security) |value| allocator.free(value);
-        const sec = if (security) |value| value else "none";
-        if (!std.mem.eql(u8, sec, "none") and !std.mem.eql(u8, sec, "tls") and !std.mem.eql(u8, sec, "reality")) return "xray_security_unsupported";
-        const uuid = try extractStringFieldAlloc(allocator, node.raw_json, "xray_uuid");
-        defer if (uuid) |value| allocator.free(value);
-        if (uuid == null or uuid.?.len == 0) return "xray_uuid_missing";
-        return "native_supported";
-    }
-    if (std.mem.eql(u8, node.type_id, "5")) {
-        const password = try extractStringFieldAlloc(allocator, node.raw_json, "trojan_uuid");
-        defer if (password) |value| allocator.free(value);
-        if (password == null or password.?.len == 0) return "trojan_password_missing";
-        return "native_supported";
-    }
-    if (std.mem.eql(u8, node.type_id, "1")) {
-        const method = try extractStringFieldAlloc(allocator, node.raw_json, "method");
-        defer if (method) |value| allocator.free(value);
-        const password = try extractStringFieldAlloc(allocator, node.raw_json, "password");
-        defer if (password) |value| allocator.free(value);
-        if (node.server.len == 0 or node.port.len == 0) return "ssr_missing_server_or_port";
-        if (method == null or method.?.len == 0 or password == null or password.?.len == 0) return "ssr_missing_method_or_password";
-        if (obfs_start_port == null) return "ssr_port_unavailable";
-        return "native_supported";
-    }
-    if (std.mem.eql(u8, node.type_id, "7")) {
-        const tuic_raw = try extractTuicConfigJsonAlloc(allocator, node.raw_json);
-        defer if (tuic_raw) |value| allocator.free(value);
-        if (tuic_raw == null or tuic_raw.?.len == 0) return "tuic_json_missing";
-        if (obfs_start_port == null) return "tuic_port_unavailable";
-        const listen_probe = try std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{obfs_start_port.?});
-        defer allocator.free(listen_probe);
-        const normalized = buildTuicRuntimeJsonAlloc(allocator, tuic_raw.?, listen_probe, .webtest) catch return "tuic_json_invalid";
-        if (normalized == null) return "tuic_json_invalid";
-        allocator.free(normalized.?);
-        return "native_supported";
-    }
-    if (std.mem.eql(u8, node.type_id, "8")) {
-        const pass = try extractStringFieldAlloc(allocator, node.raw_json, "hy2_pass");
-        defer if (pass) |value| allocator.free(value);
-        if (pass == null or pass.?.len == 0) return "hy2_password_missing";
-        return "native_supported";
-    }
-    if (std.mem.eql(u8, node.type_id, "9")) {
-        const pass = try extractStringFieldAlloc(allocator, node.raw_json, "anytls_pass");
-        defer if (pass) |value| allocator.free(value);
-        if (pass == null or pass.?.len == 0) return "anytls_password_missing";
-        if (obfs_start_port == null) return "anytls_port_unavailable";
-        return "native_supported";
-    }
-    if (std.mem.eql(u8, node.type_id, "10")) {
-        const pair = (try resolveChainEndpoints(allocator, node, all_nodes)) orelse return "chain_endpoint_missing";
-        if (try validateChainPairAlloc(allocator, pair.relay, pair.landing, false, false)) |err_msg| {
-            allocator.free(err_msg);
-            return "chain_pair_invalid";
-        }
-        return "native_supported";
-    }
-    return "protocol_not_supported";
 }
 
 fn buildWebtestSsNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir: []const u8, meta_dir: []const u8, runtime_cfg: WebtestRuntimeConfig, obfs_start_port: ?u16) !bool {
@@ -7813,20 +6752,6 @@ fn isShuntRuntimeSupported(node: NodeRecord) bool {
         (std.mem.eql(u8, node.type_id, "7") and fileExists("/koolshare/bin/tuic-client"));
 }
 
-fn runtimeArtifactProfileLabel(profile: RuntimeArtifactProfile) []const u8 {
-    return switch (profile) {
-        .webtest => "webtest",
-        .shunt => "shunt",
-    };
-}
-
-fn resolveRuntimeArtifactProfile(value: ?[]const u8) !RuntimeArtifactProfile {
-    const profile = value orelse return error.InvalidArguments;
-    if (std.ascii.eqlIgnoreCase(profile, "webtest")) return .webtest;
-    if (std.ascii.eqlIgnoreCase(profile, "shunt")) return .shunt;
-    return error.InvalidArguments;
-}
-
 fn runtimeArtifactProfileAcceptsNode(profile: RuntimeArtifactProfile, node: NodeRecord) bool {
     return switch (profile) {
         .webtest => isWebtestXrayLike(node) or (std.mem.eql(u8, node.type_id, "9") and fileExists("/koolshare/bin/anytls-zig")),
@@ -7890,7 +6815,7 @@ fn writeWebtestGlobalMeta(allocator: std.mem.Allocator, socket_path: []const u8,
         "xray_count={d}\n" ++
         "xray_ids_md5={s}\n" ++
         "built_at={d}\n", .{
-        if (std.mem.eql(u8, profile, "shunt")) shunt_cache_gen_rev else webtest_cache_gen_rev,
+        webtest_cache_gen_rev,
         profile,
         linux_ver,
         if (std.mem.eql(u8, resolv_mode_raw, "2")) "2" else "1",
@@ -8358,12 +7283,6 @@ fn posixCksum(input: []const u8) u32 {
         crc = (crc << 8) ^ table[((crc >> 24) ^ @as(u32, @intCast(byte))) & 0xff];
     }
     return ~crc;
-}
-
-fn md5Hex8Alloc(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
-    var digest: [16]u8 = undefined;
-    std.crypto.hash.Md5.hash(input, &digest, .{});
-    return try std.fmt.allocPrint(allocator, "{x:0>2}{x:0>2}{x:0>2}{x:0>2}", .{ digest[0], digest[1], digest[2], digest[3] });
 }
 
 fn extractStringFieldAlloc(allocator: std.mem.Allocator, raw_json: []const u8, key: []const u8) !?[]u8 {
@@ -11124,39 +10043,16 @@ fn runExportSourcesWithAccountList(
 }
 
 // ============================================================================
-// sync-refs: Shunt fallback, shunt rules & current/failover reference rewrite
+// sync-refs: current / failover reference notices after node sync
 // ============================================================================
 
-const PlanMapRow = struct {
-    same_endpoint: bool,
-    old_id: []u8,
-    old_identity: []u8,
-    new_id: []u8,
-    new_identity: []u8,
-
-    fn matchesEndpoint(reason: []const u8) bool {
-        // "primary" only hashes the source scope and display name.
-        return std.mem.eql(u8, reason, "scope_secondary") or std.mem.eql(u8, reason, "profile_secondary");
-    }
-
-    fn deinit(self: *PlanMapRow, allocator: std.mem.Allocator) void {
-        allocator.free(self.old_id);
-        allocator.free(self.old_identity);
-        allocator.free(self.new_id);
-        allocator.free(self.new_identity);
-    }
-};
-
 const ParsedPlanRefs = struct {
-    maps: std.ArrayList(PlanMapRow) = .{},
     restored_current: ?[]u8 = null,
     restored_failover: ?[]u8 = null,
     has_current_row: bool = false,
     has_failover_row: bool = false,
 
     fn deinit(self: *ParsedPlanRefs, allocator: std.mem.Allocator) void {
-        for (self.maps.items) |*row| row.deinit(allocator);
-        self.maps.deinit(allocator);
         if (self.restored_current) |v| allocator.free(v);
         if (self.restored_failover) |v| allocator.free(v);
     }
@@ -11180,16 +10076,7 @@ fn parsePlanRefsFileAlloc(allocator: std.mem.Allocator, plan_path: []const u8) !
             if (col_idx < cols.len) cols[col_idx] = c;
             col_idx += 1;
         }
-        if (std.mem.eql(u8, cols[0], "map")) {
-            // map \t kind \t old_id \t old_identity \t new_id \t new_identity
-            try result.maps.append(allocator, .{
-                .same_endpoint = PlanMapRow.matchesEndpoint(cols[1]),
-                .old_id = try allocator.dupe(u8, cols[2]),
-                .old_identity = try allocator.dupe(u8, cols[3]),
-                .new_id = try allocator.dupe(u8, cols[4]),
-                .new_identity = try allocator.dupe(u8, cols[5]),
-            });
-        } else if (std.mem.eql(u8, cols[0], "current")) {
+        if (std.mem.eql(u8, cols[0], "current")) {
             result.has_current_row = true;
             if (result.restored_current) |old| allocator.free(old);
             result.restored_current = try allocator.dupe(u8, cols[3]);
@@ -11200,68 +10087,6 @@ fn parsePlanRefsFileAlloc(allocator: std.mem.Allocator, plan_path: []const u8) !
         }
     }
     return result;
-}
-
-const ResolvedRef = struct {
-    id: []const u8,
-    identity: []const u8,
-};
-
-// Never attach a fixed reference to the current owner of a recycled number.
-// A map can prove the *old* identity, not the existence of its destination.
-// Matches by display name or scope alone must not rotate a stable identity.
-fn resolveReferenceTarget(
-    nodes: []const NodeRecord,
-    plan: *const ParsedPlanRefs,
-    current_id: []const u8,
-    current_identity: []const u8,
-) ?ResolvedRef {
-    const eql = std.mem.eql;
-    var source: ?PlanMapRow = null;
-    var conflicting = false;
-    for (plan.maps.items) |row| {
-        if (current_id.len == 0 or !eql(u8, row.old_id, current_id)) continue;
-        if (source != null) conflicting = true;
-        source = row;
-    }
-    const identity = if (current_identity.len != 0) current_identity else blk: {
-        if (conflicting) return null;
-        break :blk (source orelse return null).old_identity;
-    };
-    if (identity.len == 0) return null;
-
-    var matches: usize = 0;
-    var candidate: ?ResolvedRef = null;
-    var exact = false;
-    for (nodes) |n| {
-        if (!eql(u8, n.identity, identity)) continue;
-        matches += 1;
-        if (eql(u8, n.id, current_id)) exact = true;
-        if (exact or matches == 1) candidate = .{ .id = n.id, .identity = n.identity };
-        if (exact) break;
-    }
-    switch (shunt_resolver.fixedStatus(exact, matches)) {
-        .exact, .rebound => return candidate,
-        .ambiguous => return null,
-        .missing => {},
-        else => unreachable,
-    }
-
-    // The legacy format can explicitly record an identity rotation when a
-    // unique endpoint survives a rename. Check both pairs against their
-    // respective snapshots; never trust a stale or name-only plan entry.
-    const row = source orelse return null;
-    if (conflicting or !row.same_endpoint or !eql(u8, row.old_identity, identity) or
-        row.new_id.len == 0 or row.new_identity.len == 0) return null;
-    const old_sep = std.mem.indexOfScalar(u8, identity, '_') orelse return null;
-    const new_sep = std.mem.indexOfScalar(u8, row.new_identity, '_') orelse return null;
-    if (identity.len == old_sep + 1 or !eql(u8, identity[old_sep + 1 ..], row.new_identity[new_sep + 1 ..])) return null;
-    for (nodes) |n| {
-        if (!eql(u8, n.identity, row.new_identity)) continue;
-        if (candidate != null or !eql(u8, n.id, row.new_id)) return null;
-        candidate = .{ .id = n.id, .identity = n.identity };
-    }
-    return candidate;
 }
 
 const RefNoticeItem = struct {
@@ -11339,81 +10164,6 @@ fn serializeNoticePayloadAlloc(allocator: std.mem.Allocator, notices: []const Re
     return try out.toOwnedSlice(allocator);
 }
 
-fn rewriteShuntRulesJsonAlloc(
-    allocator: std.mem.Allocator,
-    rules_json: []const u8,
-    nodes: []const NodeRecord,
-    plan: *const ParsedPlanRefs,
-    notices: *std.ArrayList(RefNoticeItem),
-    unresolved_labels: *std.ArrayList([]u8),
-    changed_rules: *usize,
-    synced_identities: *usize,
-    unresolved: *usize,
-) !?[]u8 {
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const parsed = std.json.parseFromSlice(std.json.Value, arena, rules_json, .{}) catch return null;
-    if (parsed.value != .array) return null;
-
-    var any_rule_modified = false;
-    for (parsed.value.array.items) |*item| {
-        if (item.* != .object) continue;
-        const obj = &item.object;
-
-        const target_id = try jsonValueToTextAlloc(arena, obj.get("target_node_id"));
-        const target_identity = try jsonValueToTextAlloc(arena, obj.get("target_node_identity"));
-        const rule_id = try jsonValueToTextAlloc(arena, obj.get("id"));
-        const remark = try jsonValueToTextAlloc(arena, obj.get("remark"));
-        const preset = try jsonValueToTextAlloc(arena, obj.get("preset"));
-
-        const label = if (remark.len > 0) remark else if (preset.len > 0) preset else rule_id;
-        var desired_target: []const u8 = target_id;
-        var desired_identity: []const u8 = target_identity;
-        var target_changed = false;
-        var identity_changed = false;
-
-        if (std.mem.eql(u8, target_id, "DIRECT") or std.mem.eql(u8, target_id, "REJECT")) {
-            if (target_identity.len > 0) {
-                desired_identity = "";
-                identity_changed = true;
-            }
-        } else {
-            if (resolveReferenceTarget(nodes, plan, target_id, target_identity)) |resolved| {
-                if (!std.mem.eql(u8, resolved.id, target_id)) {
-                    desired_target = resolved.id;
-                    target_changed = true;
-                }
-                if (resolved.identity.len > 0 and !std.mem.eql(u8, resolved.identity, target_identity)) {
-                    desired_identity = resolved.identity;
-                    identity_changed = true;
-                }
-            } else if (target_id.len > 0 or target_identity.len > 0) {
-                try unresolved_labels.append(allocator, try allocator.dupe(u8, label));
-                const msg = try std.fmt.allocPrint(allocator, "节点分流规则【{s}】的目标节点已无法恢复，请进入节点分流页面重新选择。", .{label});
-                defer allocator.free(msg);
-                try appendRefNotice(allocator, notices, "shunt_rule", "分流规则目标节点已失效", msg, target_id, "", "missing");
-                unresolved.* += 1;
-            }
-        }
-
-        if (target_changed or identity_changed) {
-            try obj.put(try arena.dupe(u8, "target_node_id"), .{ .string = try arena.dupe(u8, desired_target) });
-            try obj.put(try arena.dupe(u8, "target_node_identity"), .{ .string = try arena.dupe(u8, desired_identity) });
-            if (target_changed) changed_rules.* += 1;
-            if (identity_changed) synced_identities.* += 1;
-            any_rule_modified = true;
-        }
-    }
-
-    if (!any_rule_modified) return null;
-    var out = std.ArrayList(u8){};
-    errdefer out.deinit(allocator);
-    try out.writer(allocator).print("{f}", .{std.json.fmt(parsed.value, .{})});
-    return try out.toOwnedSlice(allocator);
-}
-
 fn findNodeNameById(nodes: []const NodeRecord, id: []const u8) ?[]const u8 {
     for (nodes) |n| {
         if (std.mem.eql(u8, n.id, id)) return n.name;
@@ -11421,14 +10171,7 @@ fn findNodeNameById(nodes: []const NodeRecord, id: []const u8) ?[]const u8 {
     return null;
 }
 
-fn managedShunt(socket: []const u8) bool {
-    if (!std.mem.eql(u8, socket, skipd_socket_path_default)) return false;
-    std.fs.accessAbsolute("/koolshare/configs/fancyss/shunt-ledger/state.json", .{}) catch |err| return err != error.FileNotFound;
-    return true;
-}
-
 fn runSyncRefs(allocator: std.mem.Allocator, state: *SchemaState, query: QueryOptions) !void {
-    if (managedShunt(query.socket_path)) return std.fs.File.stdout().writeAll("skipped\n");
     var plan = if (query.plan_input) |p| try parsePlanRefsFileAlloc(allocator, p) else ParsedPlanRefs{};
     defer plan.deinit(allocator);
 
@@ -11449,86 +10192,13 @@ fn runSyncRefsCore(
     query: QueryOptions,
     out_buf: ?*std.ArrayList(u8),
 ) !void {
-
     var notices = std.ArrayList(RefNoticeItem){};
     defer {
         for (notices.items) |*item| item.deinit(allocator);
         notices.deinit(allocator);
     }
-    var unresolved_labels = std.ArrayList([]u8){};
-    defer {
-        for (unresolved_labels.items) |v| allocator.free(v);
-        unresolved_labels.deinit(allocator);
-    }
 
-    var changed_default: usize = 0;
-    var changed_rules: usize = 0;
-    var synced_identities: usize = 0;
-    var unresolved: usize = 0;
-
-    // 1. Shunt default fallback node
-    const default_target = try dupOrEmpty(allocator, try client.getAlloc(allocator, "ss_basic_shunt_default_node"));
-    defer allocator.free(default_target);
-    const default_identity = try dupOrEmpty(allocator, try client.getAlloc(allocator, "ss_basic_shunt_default_node_identity"));
-    defer allocator.free(default_identity);
-
-    if (std.mem.eql(u8, default_target, "DIRECT") or std.mem.eql(u8, default_target, "REJECT")) {
-        if (default_identity.len > 0) {
-            try client.setValue(allocator, "ss_basic_shunt_default_node_identity", "");
-            changed_default += 1;
-        }
-    } else if (default_target.len > 0) {
-        if (resolveReferenceTarget(state.nodes, plan, default_target, default_identity)) |resolved| {
-            if (!std.mem.eql(u8, resolved.id, default_target)) {
-                try client.setValue(allocator, "ss_basic_shunt_default_node", resolved.id);
-                changed_default += 1;
-            }
-            if (resolved.identity.len > 0 and !std.mem.eql(u8, resolved.identity, default_identity)) {
-                try client.setValue(allocator, "ss_basic_shunt_default_node_identity", resolved.identity);
-                synced_identities += 1;
-            }
-        } else {
-            try appendRefNotice(
-                allocator,
-                &notices,
-                "shunt_default",
-                "分流兜底节点已失效",
-                "节点分流的兜底目标节点已无法恢复，请进入节点分流页面重新选择兜底节点。",
-                default_target,
-                "",
-                "missing",
-            );
-            unresolved += 1;
-        }
-    }
-
-    // 2. Shunt rules
-    const rules_b64 = try dupOrEmpty(allocator, try client.getAlloc(allocator, "ss_basic_shunt_rules"));
-    defer allocator.free(rules_b64);
-    if (rules_b64.len > 0) {
-        const rules_json = try base64DecodeOrDupAlloc(allocator, rules_b64);
-        defer allocator.free(rules_json);
-        if (try rewriteShuntRulesJsonAlloc(
-            allocator,
-            rules_json,
-            state.nodes,
-            plan,
-            &notices,
-            &unresolved_labels,
-            &changed_rules,
-            &synced_identities,
-            &unresolved,
-        )) |new_rules_json| {
-            defer allocator.free(new_rules_json);
-            if (!std.mem.eql(u8, new_rules_json, rules_json)) {
-                const new_b64 = try base64EncodeAlloc(allocator, new_rules_json);
-                defer allocator.free(new_b64);
-                try client.setValue(allocator, "ss_basic_shunt_rules", new_b64);
-            }
-        }
-    }
-
-    // 3. Current / failover runtime change notices
+    // Current / failover runtime change notices
     const old_cur_id = query.old_current_id orelse "";
     const old_cur_name = query.old_current_name orelse "";
     const old_fo_id = query.old_failover_id orelse "";
@@ -11565,7 +10235,7 @@ fn runSyncRefsCore(
         }
     }
 
-    // 4. Commit or clear reference notices in DBus
+    // Commit or clear reference notices in DBus
     if (notices.items.len > 0) {
         const ts_ms = nowMs();
         const notice_json = try serializeNoticePayloadAlloc(allocator, notices.items, ts_ms);
@@ -11583,19 +10253,9 @@ fn runSyncRefsCore(
     try client.removeKey(allocator, "fss_reference_notice");
     try client.removeKey(allocator, "fss_reference_notice_ts");
 
-    // 5. Emit machine-readable shell output
     if (out_buf) |buf| {
         const out_writer = buf.writer(allocator);
-        for (unresolved_labels.items) |lbl| {
-            try out_writer.print("unresolved_rule\t{s}\n", .{lbl});
-        }
-        try out_writer.print("summary\t{d}\t{d}\t{d}\t{d}\t{d}\n", .{
-            changed_default,
-            changed_rules,
-            synced_identities,
-            unresolved,
-            notices.items.len,
-        });
+        try out_writer.print("summary\t0\t0\t0\t0\t{d}\n", .{notices.items.len});
     }
 }
 
@@ -11616,65 +10276,11 @@ fn writeBytesToPath(path: []const u8, bytes: []const u8) !void {
 fn parsedPlanRefsFromSummaryAlloc(allocator: std.mem.Allocator, summary: *const PlanSummary) !ParsedPlanRefs {
     var out = ParsedPlanRefs{};
     errdefer out.deinit(allocator);
-
-    for (summary.mappings.items) |m| {
-        try out.maps.append(allocator, .{
-            .same_endpoint = PlanMapRow.matchesEndpoint(m.match_reason),
-            .old_id = try allocator.dupe(u8, m.old_id),
-            .old_identity = try allocator.dupe(u8, m.old_identity),
-            .new_id = try allocator.dupe(u8, m.new_id),
-            .new_identity = try allocator.dupe(u8, m.new_identity),
-        });
-    }
     out.has_current_row = true;
     out.restored_current = try allocator.dupe(u8, summary.current_after_id);
     out.has_failover_row = true;
     out.restored_failover = try allocator.dupe(u8, summary.failover_after_id);
     return out;
-}
-
-fn planSummaryAffectsShuntTargets(allocator: std.mem.Allocator, summary: *const PlanSummary, default_target: []const u8, rules_json: []const u8) bool {
-    var used = std.StringHashMap(void).init(allocator);
-    defer {
-        var it = used.keyIterator();
-        while (it.next()) |k| allocator.free(k.*);
-        used.deinit();
-    }
-    if (default_target.len > 0 and isDigitsOnly(default_target)) {
-        const dup = allocator.dupe(u8, default_target) catch return true;
-        used.put(dup, {}) catch allocator.free(dup);
-    }
-    if (rules_json.len > 0) {
-        if (std.json.parseFromSlice(std.json.Value, allocator, rules_json, .{})) |parsed| {
-            defer parsed.deinit();
-            if (parsed.value == .array) {
-                for (parsed.value.array.items) |item| {
-                    if (item != .object) continue;
-                    if (item.object.get("target_node_id")) |v| {
-                        if (v == .string and v.string.len > 0 and isDigitsOnly(v.string)) {
-                            if (!used.contains(v.string)) {
-                                const dup = allocator.dupe(u8, v.string) catch return true;
-                                used.put(dup, {}) catch allocator.free(dup);
-                            }
-                        }
-                    }
-                }
-            }
-        } else |_| {}
-    }
-    if (used.count() == 0) return false;
-    for (summary.updated.items) |item| {
-        if (used.contains(item.id)) return true;
-    }
-    for (summary.removed.items) |item| {
-        if (used.contains(item.id)) return true;
-    }
-    for (summary.mappings.items) |m| {
-        if (used.contains(m.old_id) and (!std.mem.eql(u8, m.old_id, m.new_id) or !std.mem.eql(u8, m.old_identity, m.new_identity))) {
-            return true;
-        }
-    }
-    return false;
 }
 
 fn runInlineSyncRefsAfterWrite(
@@ -11690,25 +10296,12 @@ fn runInlineSyncRefsAfterWrite(
     defer out_buf.deinit(allocator);
     const out_w = out_buf.writer(allocator);
 
-    const mode = try dupOrEmpty(allocator, try client.getAlloc(allocator, "ss_basic_mode"));
-    defer allocator.free(mode);
     const cur_changed = !std.mem.eql(u8, summary.current_before_id, summary.current_after_id) or
         !std.mem.eql(u8, summary.current_before_identity, summary.current_after_identity);
     const fo_changed = !std.mem.eql(u8, summary.failover_before_id, summary.failover_after_id) or
         !std.mem.eql(u8, summary.failover_before_identity, summary.failover_after_identity);
 
-    var need_sync = std.mem.eql(u8, mode, "7") or cur_changed or fo_changed;
-    if (!need_sync) {
-        const def_target = try dupOrEmpty(allocator, try client.getAlloc(allocator, "ss_basic_shunt_default_node"));
-        defer allocator.free(def_target);
-        const rules_b64 = try dupOrEmpty(allocator, try client.getAlloc(allocator, "ss_basic_shunt_rules"));
-        defer allocator.free(rules_b64);
-        const rules_json = if (rules_b64.len > 0) try base64DecodeOrDupAlloc(allocator, rules_b64) else try allocator.dupe(u8, "");
-        defer allocator.free(rules_json);
-        need_sync = planSummaryAffectsShuntTargets(allocator, summary, def_target, rules_json);
-    }
-
-    if (!need_sync or managedShunt(query.socket_path)) {
+    if (!cur_changed and !fo_changed) {
         try out_w.writeAll("skipped\n");
     } else {
         var parsed_plan = try parsedPlanRefsFromSummaryAlloc(allocator, summary);
@@ -12176,133 +10769,6 @@ test "export-sources account bucketing matches nodes2files rules" {
     try std.testing.expectEqualStrings("sub.example.com", l3);
 }
 
-test "sync-refs never guesses from a reused ID, catalog order or stale mapping" {
-    const a = std.testing.allocator;
-    var n3 = try parseNodeRecordFromRawJson(a, "{\"_id\":\"3\",\"type\":\"4\",\"_identity\":\"reused\"}");
-    defer n3.deinit(a);
-    var n6 = try parseNodeRecordFromRawJson(a, "{\"_id\":\"6\",\"type\":\"5\",\"_identity\":\"ambiguous\"}");
-    defer n6.deinit(a);
-    var n7 = try parseNodeRecordFromRawJson(a, "{\"_id\":\"7\",\"type\":\"4\",\"_identity\":\"moved\"}");
-    defer n7.deinit(a);
-    var n8 = try parseNodeRecordFromRawJson(a, "{\"_id\":\"8\",\"type\":\"4\",\"_identity\":\"ambiguous\"}");
-    defer n8.deinit(a);
-    const nodes = [_]NodeRecord{ n3, n6, n7, n8 };
-    var plan = ParsedPlanRefs{};
-    defer plan.deinit(a);
-    try std.testing.expect(resolveReferenceTarget(&nodes, &plan, "3", "gone") == null);
-    try std.testing.expect(resolveReferenceTarget(&nodes, &plan, "3", "") == null);
-    try std.testing.expect(resolveReferenceTarget(&nodes, &plan, "3", "ambiguous") == null);
-    try std.testing.expectEqualStrings("8", resolveReferenceTarget(&nodes, &plan, "8", "ambiguous").?.id);
-    try std.testing.expectEqualStrings("7", resolveReferenceTarget(&nodes, &plan, "3", "moved").?.id);
-    try plan.maps.append(a, .{
-        .same_endpoint = false,
-        .old_id = try a.dupe(u8, "3"),
-        .old_identity = try a.dupe(u8, "moved"),
-        .new_id = try a.dupe(u8, "7"),
-        .new_identity = try a.dupe(u8, "moved"),
-    });
-    try std.testing.expectEqualStrings("7", resolveReferenceTarget(&nodes, &plan, "3", "").?.id);
-    try std.testing.expect(resolveReferenceTarget(&nodes, &plan, "3", "gone") == null);
-    try std.testing.expect(resolveReferenceTarget(nodes[0..2], &plan, "3", "moved") == null);
-    // Mapping points at a different owner or collides with a second source.
-    try plan.maps.append(a, .{
-        .same_endpoint = false,
-        .old_id = try a.dupe(u8, "3"),
-        .old_identity = try a.dupe(u8, "gone"),
-        .new_id = try a.dupe(u8, "3"),
-        .new_identity = try a.dupe(u8, "moved"),
-    });
-    try std.testing.expect(resolveReferenceTarget(&nodes, &plan, "3", "") == null);
-    try std.testing.expect(resolveReferenceTarget(&nodes, &plan, "3", "gone") == null);
-}
-
-test "sync-refs rewrites shunt rules and collects notices" {
-    const a = std.testing.allocator;
-    var n1 = try parseNodeRecordFromRawJson(a, "{\"_id\":\"20\",\"name\":\"HK-01\",\"type\":\"4\",\"_identity\":\"aaa_111\"}");
-    defer n1.deinit(a);
-    const nodes = [_]NodeRecord{n1};
-
-    var plan = ParsedPlanRefs{};
-    defer plan.deinit(a);
-    try plan.maps.append(a, .{
-        .same_endpoint = true,
-        .old_id = try a.dupe(u8, "10"),
-        .old_identity = try a.dupe(u8, "old_111"),
-        .new_id = try a.dupe(u8, "20"),
-        .new_identity = try a.dupe(u8, "aaa_111"),
-    });
-
-    const rotation = &plan.maps.items[0];
-    rotation.same_endpoint = PlanMapRow.matchesEndpoint("primary");
-    try std.testing.expect(resolveReferenceTarget(&nodes, &plan, "10", "old_111") == null);
-    rotation.same_endpoint = PlanMapRow.matchesEndpoint("profile_name");
-    try std.testing.expect(resolveReferenceTarget(&nodes, &plan, "10", "old_111") == null);
-    rotation.same_endpoint = PlanMapRow.matchesEndpoint("profile_secondary");
-    try std.testing.expect(resolveReferenceTarget(&nodes, &plan, "11", "old_111") == null);
-
-    const rules_in =
-        \\[{"id":"r1","remark":"AI","target_node_id":"10","target_node_identity":"old_111","extra":true},
-        \\ {"id":"r2","preset":"cn","target_node_id":"DIRECT","target_node_identity":"stale_id"},
-        \\ {"id":"r3","remark":"Missing","target_node_id":"99","target_node_identity":"gone_999"}]
-    ;
-
-    var notices = std.ArrayList(RefNoticeItem){};
-    defer {
-        for (notices.items) |*item| item.deinit(a);
-        notices.deinit(a);
-    }
-    var unresolved_labels = std.ArrayList([]u8){};
-    defer {
-        for (unresolved_labels.items) |v| a.free(v);
-        unresolved_labels.deinit(a);
-    }
-    var changed_rules: usize = 0;
-    var synced_identities: usize = 0;
-    var unresolved: usize = 0;
-
-    const rewritten = (try rewriteShuntRulesJsonAlloc(
-        a,
-        rules_in,
-        &nodes,
-        &plan,
-        &notices,
-        &unresolved_labels,
-        &changed_rules,
-        &synced_identities,
-        &unresolved,
-    )).?;
-    defer a.free(rewritten);
-
-    try std.testing.expectEqual(@as(usize, 1), changed_rules);
-    try std.testing.expectEqual(@as(usize, 2), synced_identities);
-    try std.testing.expectEqual(@as(usize, 1), unresolved);
-    try std.testing.expectEqual(@as(usize, 1), notices.items.len);
-    try std.testing.expectEqualStrings("Missing", unresolved_labels.items[0]);
-    try std.testing.expect(std.mem.indexOf(u8, rewritten, "\"target_node_id\":\"20\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rewritten, "\"target_node_identity\":\"aaa_111\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rewritten, "\"extra\":true") != null);
-
-    // A second sync sees the already-moved reference and the same orphan.
-    // The orphan stays discoverable; neither condition justifies a DBus SET.
-    const again = try rewriteShuntRulesJsonAlloc(
-        a,
-        rewritten,
-        &nodes,
-        &plan,
-        &notices,
-        &unresolved_labels,
-        &changed_rules,
-        &synced_identities,
-        &unresolved,
-    );
-    defer if (again) |bytes| a.free(bytes);
-    try std.testing.expect(again == null);
-    try std.testing.expectEqual(@as(usize, 1), changed_rules);
-    try std.testing.expectEqual(@as(usize, 2), synced_identities);
-    try std.testing.expectEqual(@as(usize, 2), unresolved);
-    try std.testing.expectEqualStrings("Missing", unresolved_labels.items[1]);
-}
-
 test "importNodeDocument skips existing node IDs when next_id is stale" {
     const a = std.testing.allocator;
     const nodes = try a.alloc(NodeRecord, 2);
@@ -12423,137 +10889,6 @@ test "collectNodeDirectDomains extracts xray_xhttp_extra downloadSettings.addres
     try std.testing.expectEqual(@as(usize, 2), out.items.len);
     try std.testing.expectEqualStrings("up.example", out.items[0]);
     try std.testing.expectEqualStrings("dl.special.example", out.items[1]);
-}
-
-test "single-node tags use the stored _id, not id or the position in the list" {
-    const allocator = std.testing.allocator;
-    var rec = try parseNodeRecordFromRawJson(allocator,
-        \\{"_id":"19","id":"1","type":"0","server":"node.example","port":"8388","method":"aes-256-gcm","password":"secret"}
-    );
-    defer rec.deinit(allocator);
-    try std.testing.expectEqualStrings("19", rec.id);
-    const cfg = WebtestRuntimeConfig{
-        .linux_ver = @constCast("41"),
-        .resolv_mode = @constCast("2"),
-        .resolver = @constCast(""),
-    };
-    var result = try buildSingleXrayConfigAlloc(allocator, rec, &.{rec}, cfg, null, null);
-    defer result.deinit(allocator);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, result.config_json, .{});
-    defer parsed.deinit();
-    const root = parsed.value.object;
-    try std.testing.expectEqualStrings("proxy19", root.get("outbounds").?.array.items[0].object.get("tag").?.string);
-    try std.testing.expectEqualStrings("proxy19", root.get("routing").?.object.get("rules").?.array.items[1].object.get("outboundTag").?.string);
-}
-
-test "buildSingleXrayConfigAlloc covers SS, VMess, VLESS, Trojan, Hysteria2, and Chain" {
-    const allocator = std.testing.allocator;
-    const runtime_cfg = WebtestRuntimeConfig{
-        .linux_ver = @constCast("41"),
-        .resolv_mode = @constCast("2"),
-        .resolver = @constCast(""),
-    };
-
-    // 1. Shadowsocks plain + TLS obfs
-    {
-        var ss = try parseNodeRecordFromRawJson(allocator, "{\"_id\":\"1\",\"type\":\"0\",\"server\":\"ss.example.com\",\"port\":\"8388\",\"method\":\"aes-256-gcm\",\"password\":\"secret\",\"ss_obfs\":\"tls\",\"ss_obfs_host\":\"cdn.example.com\"}");
-        defer ss.deinit(allocator);
-        var res = try buildSingleXrayConfigAlloc(allocator, ss, &.{ss}, runtime_cfg, 23555, null);
-        defer res.deinit(allocator);
-        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, res.config_json, .{});
-        defer parsed.deinit();
-        const out0 = parsed.value.object.get("outbounds").?.array.items[0].object;
-        try std.testing.expectEqualStrings("proxy1", out0.get("tag").?.string);
-        try std.testing.expectEqualStrings("shadowsocks", out0.get("protocol").?.string);
-        const api_obj = parsed.value.object.get("api").?.object;
-        try std.testing.expectEqualStrings("api", api_obj.get("tag").?.string);
-        const rules = parsed.value.object.get("routing").?.object.get("rules").?.array.items;
-        try std.testing.expectEqual(@as(usize, 2), rules.len);
-        try std.testing.expectEqualStrings("fss_default", rules[1].object.get("ruleTag").?.string);
-        try std.testing.expectEqualStrings("proxy1", rules[1].object.get("outboundTag").?.string);
-        const srv = out0.get("settings").?.object.get("servers").?.array.items[0].object;
-        try std.testing.expectEqualStrings("127.0.0.1", srv.get("address").?.string);
-        try std.testing.expectEqual(@as(i64, 23555), srv.get("port").?.integer);
-        try std.testing.expect(srv.get("uot") == null);
-    }
-
-    // 2. VMess TCP HTTP header disguise
-    {
-        var vm = try parseNodeRecordFromRawJson(allocator, "{\"_id\":\"2\",\"type\":\"3\",\"server\":\"vm.example.com\",\"port\":\"80\",\"v2ray_uuid\":\"11111111-1111-1111-1111-111111111111\",\"v2ray_network\":\"tcp\",\"v2ray_headtype_tcp\":\"http\",\"v2ray_network_host\":\"a.example.com,b.example.com\",\"v2ray_network_path\":\"/p1\"}");
-        defer vm.deinit(allocator);
-        var res = try buildSingleXrayConfigAlloc(allocator, vm, &.{vm}, runtime_cfg, null, null);
-        defer res.deinit(allocator);
-        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, res.config_json, .{});
-        defer parsed.deinit();
-        const out0 = parsed.value.object.get("outbounds").?.array.items[0].object;
-        try std.testing.expectEqualStrings("proxy2", out0.get("tag").?.string);
-        const raw = out0.get("streamSettings").?.object.get("rawSettings").?.object;
-        try std.testing.expectEqualStrings("http", raw.get("header").?.object.get("type").?.string);
-    }
-
-    // 3. VLESS Reality + XHTTP extra + finalmask
-    {
-        var vl = try parseNodeRecordFromRawJson(allocator, "{\"_id\":\"3\",\"type\":\"4\",\"server\":\"vl.example.com\",\"port\":\"443\",\"xray_prot\":\"vless\",\"xray_uuid\":\"22222222-2222-2222-2222-222222222222\",\"xray_network\":\"xhttp\",\"xray_network_path\":\"/xh\",\"xray_network_security\":\"reality\",\"xray_network_security_sni\":\"www.microsoft.com\",\"xray_publickey\":\"pubkey123\",\"xray_shortid\":\"abcd\",\"xray_xhttp_extra\":\"{\\\"noGRPCHeader\\\":true}\"}");
-        defer vl.deinit(allocator);
-        var res = try buildSingleXrayConfigAlloc(allocator, vl, &.{vl}, runtime_cfg, null, null);
-        defer res.deinit(allocator);
-        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, res.config_json, .{});
-        defer parsed.deinit();
-        const out0 = parsed.value.object.get("outbounds").?.array.items[0].object;
-        try std.testing.expectEqualStrings("vless", out0.get("protocol").?.string);
-        const xh = out0.get("streamSettings").?.object.get("xhttpSettings").?.object;
-        try std.testing.expect(xh.get("extra").?.object.get("noGRPCHeader").?.bool);
-    }
-
-    // 4. Trojan WS
-    {
-        var tr = try parseNodeRecordFromRawJson(allocator, "{\"_id\":\"4\",\"type\":\"5\",\"server\":\"tr.example.com\",\"port\":\"443\",\"trojan_uuid\":\"pw123\",\"trojan_sni\":\"tr.example.com\",\"trojan_plugin\":\"obfs-local\",\"trojan_obfs\":\"websocket\",\"trojan_obfsuri\":\"/ws\",\"trojan_obfshost\":\"tr.example.com\"}");
-        defer tr.deinit(allocator);
-        var res = try buildSingleXrayConfigAlloc(allocator, tr, &.{tr}, runtime_cfg, null, null);
-        defer res.deinit(allocator);
-        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, res.config_json, .{});
-        defer parsed.deinit();
-        const out0 = parsed.value.object.get("outbounds").?.array.items[0].object;
-        try std.testing.expectEqualStrings("trojan", out0.get("protocol").?.string);
-        try std.testing.expectEqualStrings("ws", out0.get("streamSettings").?.object.get("network").?.string);
-    }
-
-    // 5. Hysteria2 IP literal server (empty SNI) + port hopping
-    {
-        var hy = try parseNodeRecordFromRawJson(allocator, "{\"_id\":\"5\",\"type\":\"8\",\"server\":\"1.2.3.4\",\"port\":\"443\",\"hy2_port\":\"20000-20010\",\"hy2_pass\":\"hy2pw\",\"hy2_up\":\"50\",\"hy2_dl\":\"200\"}");
-        defer hy.deinit(allocator);
-        var res = try buildSingleXrayConfigAlloc(allocator, hy, &.{hy}, runtime_cfg, null, null);
-        defer res.deinit(allocator);
-        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, res.config_json, .{});
-        defer parsed.deinit();
-        const out0 = parsed.value.object.get("outbounds").?.array.items[0].object;
-        try std.testing.expectEqualStrings("hysteria", out0.get("protocol").?.string);
-        try std.testing.expectEqual(@as(i64, 20000), out0.get("settings").?.object.get("port").?.integer);
-        const tls = out0.get("streamSettings").?.object.get("tlsSettings").?.object;
-        try std.testing.expectEqualStrings("", tls.get("serverName").?.string);
-        const udp = out0.get("streamSettings").?.object.get("finalmask").?.object.get("udp").?.array;
-        try std.testing.expectEqualStrings("udphop", udp.items[udp.items.len - 1].object.get("type").?.string);
-    }
-
-    // 6. Chain (relay + landing)
-    {
-        var r = try parseNodeRecordFromRawJson(allocator, "{\"_id\":\"10\",\"type\":\"5\",\"server\":\"relay.example.com\",\"port\":\"443\",\"trojan_uuid\":\"rpw\",\"trojan_sni\":\"relay.example.com\"}");
-        defer r.deinit(allocator);
-        var l = try parseNodeRecordFromRawJson(allocator, "{\"_id\":\"11\",\"type\":\"4\",\"server\":\"land.example.com\",\"port\":\"443\",\"xray_prot\":\"vless\",\"xray_uuid\":\"33333333-3333-3333-3333-333333333333\",\"xray_network\":\"tcp\",\"xray_network_security\":\"tls\",\"xray_network_security_sni\":\"land.example.com\"}");
-        defer l.deinit(allocator);
-        var ch = try parseNodeRecordFromRawJson(allocator, "{\"_id\":\"12\",\"type\":\"10\",\"chain_relay_id\":\"10\",\"chain_landing_id\":\"11\"}");
-        defer ch.deinit(allocator);
-        var res = try buildSingleXrayConfigAlloc(allocator, ch, &.{ r, l, ch }, runtime_cfg, null, null);
-        defer res.deinit(allocator);
-        try std.testing.expectEqualStrings("10", res.relay_id);
-        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, res.config_json, .{});
-        defer parsed.deinit();
-        const outs = parsed.value.object.get("outbounds").?.array;
-        try std.testing.expectEqual(@as(usize, 2), outs.items.len);
-        try std.testing.expectEqualStrings("proxy12", outs.items[0].object.get("tag").?.string);
-        try std.testing.expectEqualStrings("proxy10", outs.items[0].object.get("streamSettings").?.object.get("sockopt").?.object.get("dialerProxy").?.string);
-        try std.testing.expectEqualStrings("proxy10", outs.items[1].object.get("tag").?.string);
-    }
 }
 
 fn isStrictBase64Char(ch: u8) bool {
@@ -12717,111 +11052,6 @@ fn runNormalizeSecrets(allocator: std.mem.Allocator, query: QueryOptions) !void 
     try stdout.print("scanned={d} changed_nodes={d} changed_fields={d}\n", .{ nodes.len, changed_nodes, changed_fields });
 }
 
-fn writeSortedCanonicalJson(writer: anytype, val: std.json.Value, allocator: std.mem.Allocator, strip_top_meta: bool) !void {
-    switch (val) {
-        .null => try writer.writeAll("null"),
-        .bool => |b| try writer.writeAll(if (b) "true" else "false"),
-        .integer => |n| try writer.print("{d}", .{n}),
-        .float => |f| try writer.print("{d}", .{f}),
-        .number_string => |s| try writer.writeAll(s),
-        .string => |s| try writeJsonString(writer, s),
-        .array => |arr| {
-            try writer.writeByte('[');
-            for (arr.items, 0..) |item, idx| {
-                if (idx > 0) try writer.writeByte(',');
-                try writeSortedCanonicalJson(writer, item, allocator, false);
-            }
-            try writer.writeByte(']');
-        },
-        .object => |obj| {
-            var keys = std.ArrayList([]const u8){};
-            defer keys.deinit(allocator);
-            var it = obj.iterator();
-            while (it.next()) |entry| {
-                const k = entry.key_ptr.*;
-                if (strip_top_meta) {
-                    if (k.len > 0 and k[0] == '_') continue;
-                    if (std.mem.eql(u8, k, "latency") or std.mem.eql(u8, k, "ping")) continue;
-                }
-                try keys.append(allocator, k);
-            }
-            std.mem.sort([]const u8, keys.items, {}, struct {
-                fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-                    return std.mem.lessThan(u8, a, b);
-                }
-            }.lessThan);
-            try writer.writeByte('{');
-            for (keys.items, 0..) |k, idx| {
-                if (idx > 0) try writer.writeByte(',');
-                try writeJsonString(writer, k);
-                try writer.writeByte(':');
-                try writeSortedCanonicalJson(writer, obj.get(k).?, allocator, false);
-            }
-            try writer.writeByte('}');
-        },
-    }
-}
-
-fn canonicalNodeJsonForStampAlloc(allocator: std.mem.Allocator, raw_json: []const u8) ![]u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw_json, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidJson;
-    var out = std.ArrayList(u8){};
-    errdefer out.deinit(allocator);
-    try writeSortedCanonicalJson(out.writer(allocator), parsed.value, allocator, true);
-    return try out.toOwnedSlice(allocator);
-}
-
-fn computeNodeStampAlloc(allocator: std.mem.Allocator, node: NodeRecord, all_nodes: []const NodeRecord) ![]u8 {
-    const base_json = try canonicalNodeJsonForStampAlloc(allocator, node.raw_json);
-    defer allocator.free(base_json);
-    if (std.mem.eql(u8, node.type_id, "10")) {
-        if (try resolveChainEndpoints(allocator, node, all_nodes)) |pair| {
-            const r_json = try canonicalNodeJsonForStampAlloc(allocator, pair.relay.raw_json);
-            defer allocator.free(r_json);
-            const l_json = try canonicalNodeJsonForStampAlloc(allocator, pair.landing.raw_json);
-            defer allocator.free(l_json);
-            const combined = try std.fmt.allocPrint(allocator, "{s}|{s}|{s}", .{ base_json, r_json, l_json });
-            defer allocator.free(combined);
-            return try md5Hex32Alloc(allocator, combined);
-        }
-    }
-    return try md5Hex32Alloc(allocator, base_json);
-}
-
-fn runNodeStamp(allocator: std.mem.Allocator, query: QueryOptions) !void {
-    const stdout = std.fs.File.stdout().deprecatedWriter();
-    const nodes = try loadSchema2Nodes(allocator, query.socket_path);
-    defer freeNodeSlice(allocator, nodes);
-
-    if (query.node_id) |single_id| {
-        const idx = findNodeIndexById(nodes, single_id) orelse return error.NodeNotFound;
-        const stamp = try computeNodeStampAlloc(allocator, nodes[idx], nodes);
-        defer allocator.free(stamp);
-        try stdout.print("{s}\n", .{stamp});
-        return;
-    }
-
-    if (query.ids_csv) |csv| {
-        var it = std.mem.splitScalar(u8, csv, ',');
-        while (it.next()) |raw_id| {
-            const id = std.mem.trim(u8, raw_id, " \t\r\n");
-            if (id.len == 0) continue;
-            const idx = findNodeIndexById(nodes, id) orelse continue;
-            const stamp = try computeNodeStampAlloc(allocator, nodes[idx], nodes);
-            defer allocator.free(stamp);
-            try stdout.print("{s}\t{s}\n", .{ id, stamp });
-        }
-        return;
-    }
-
-    for (nodes) |node| {
-        const stamp = try computeNodeStampAlloc(allocator, node, nodes);
-        defer allocator.free(stamp);
-        try stdout.print("{s}\t{s}\n", .{ node.id, stamp });
-    }
-}
-
 test "normalizeNodeSecretsJsonAlloc decodes legacy base64 password and anytls UUID" {
     const allocator = std.testing.allocator;
     // "mysecret" -> "bXlzZWNyZXQ="
@@ -12850,32 +11080,9 @@ test "normalizeNodeSecretsJsonAlloc decodes legacy base64 password and anytls UU
     try std.testing.expect((try normalizeNodeSecretsJsonAlloc(allocator, "{\"type\":\"9\",\"anytls_pass\":\"bXlzZWNyZXQ=\"}", true, 999, &cf3)) == null);
 }
 
-test "computeNodeStampAlloc ignores _-prefixed and runtime fields and tracks chain endpoints" {
-    const allocator = std.testing.allocator;
-    var a1 = try parseNodeRecordFromRawJson(allocator, "{\"_id\":\"1\",\"type\":\"5\",\"server\":\"a.test\",\"port\":\"443\",\"_rev\":1,\"latency\":\"50\"}");
-    defer a1.deinit(allocator);
-    var a2 = try parseNodeRecordFromRawJson(allocator, "{\"port\":\"443\",\"server\":\"a.test\",\"type\":\"5\",\"_id\":\"1\",\"_rev\":9,\"ping\":\"12\"}");
-    defer a2.deinit(allocator);
-    const s1 = try computeNodeStampAlloc(allocator, a1, &.{a1});
-    defer allocator.free(s1);
-    const s2 = try computeNodeStampAlloc(allocator, a2, &.{a2});
-    defer allocator.free(s2);
-    try std.testing.expectEqualStrings(s1, s2);
-    try std.testing.expectEqual(@as(usize, 32), s1.len);
-}
-
-
 // ============================================================================
-// airport-dns-runtime & build-shunt-config (v0.1.48)
+// airport-dns-runtime
 // ============================================================================
-
-fn fileNonEmptyCompat(path: []const u8) bool {
-    const file = std.fs.cwd().openFile(path, .{}) catch return false;
-    defer file.close();
-    var buf: [1]u8 = undefined;
-    const n = file.read(&buf) catch return false;
-    return n > 0;
-}
 
 fn isDomainNameStrict(host: []const u8) bool {
     if (host.len == 0) return false;
@@ -13536,984 +11743,6 @@ fn runAirportDnsRuntime(allocator: std.mem.Allocator, query: QueryOptions) !void
     try stdout.print("1{c}{c}{c}{s}{c}{s}{c}{s}\n", .{ sep, matched, sep, chosen_id, sep, out_label, sep, out_plan });
 }
 
-fn isValidWblistDomain(d: []const u8) bool {
-    if (d.len == 0) return false;
-    var dots: usize = 0;
-    var label_len: usize = 0;
-    for (d) |ch| {
-        if (ch == '.') {
-            if (label_len == 0) return false;
-            dots += 1;
-            label_len = 0;
-        } else {
-            if (!((ch >= 'a' and ch <= 'z') or (ch >= '0' and ch <= '9') or ch == '-')) return false;
-            label_len += 1;
-        }
-    }
-    return dots >= 1 and label_len > 0;
-}
-
-fn isValidWblistIpEntry(tok: []const u8) bool {
-    if (tok.len == 0) return false;
-    if (std.mem.indexOfScalar(u8, tok, '/')) |slash| {
-        if (std.mem.indexOfScalar(u8, tok[slash + 1 ..], '/') != null) return false;
-        const addr = tok[0..slash];
-        const mask_s = tok[slash + 1 ..];
-        if (mask_s.len == 0) return false;
-        const mask = std.fmt.parseUnsigned(u16, mask_s, 10) catch return false;
-        if (std.mem.indexOfScalar(u8, addr, ':') != null) {
-            return ip_address.isValidIpv6Strict(addr) and mask >= 1 and mask <= 128;
-        }
-        return ip_address.isValidIpv4Strict(addr) and mask >= 1 and mask <= 32;
-    }
-    if (std.mem.indexOfScalar(u8, tok, ':') != null) {
-        return ip_address.isValidIpv6Strict(tok);
-    }
-    return ip_address.isValidIpv4Strict(tok);
-}
-
-fn stripWblistIpBracketsAlloc(allocator: std.mem.Allocator, tok: []const u8) ![]u8 {
-    if (tok.len >= 3 and tok[0] == '[') {
-        if (std.mem.indexOfScalar(u8, tok, ']')) |rb| {
-            const after = tok[rb + 1 ..];
-            if (after.len == 0 or (after[0] == '/' and after.len > 1)) {
-                return try std.fmt.allocPrint(allocator, "{s}{s}", .{ tok[1..rb], after });
-            }
-        }
-    }
-    return try allocator.dupe(u8, tok);
-}
-
-fn parseWblistDomainsAlloc(allocator: std.mem.Allocator, b64_val: []const u8, out: *std.ArrayList([]u8)) !void {
-    if (b64_val.len == 0) return;
-    const decoded = decodeBase64SmartAlloc(allocator, b64_val) catch return;
-    defer allocator.free(decoded);
-    var lines = std.mem.splitScalar(u8, decoded, '\n');
-    while (lines.next()) |raw_line| {
-        var line = std.mem.trimRight(u8, raw_line, "\r");
-        if (std.mem.indexOfScalar(u8, line, '#')) |hash| line = line[0..hash];
-        var toks = std.mem.tokenizeAny(u8, line, " \t");
-        while (toks.next()) |tok| {
-            const lower = try std.ascii.allocLowerString(allocator, tok);
-            defer allocator.free(lower);
-            const stripped = std.mem.trimLeft(u8, lower, "*.");
-            if (isValidWblistDomain(stripped)) {
-                try out.append(allocator, try std.fmt.allocPrint(allocator, "domain:{s}", .{stripped}));
-            }
-        }
-    }
-}
-
-fn parseWblistIpsAlloc(allocator: std.mem.Allocator, b64_val: []const u8, out: *std.ArrayList([]u8)) !void {
-    if (b64_val.len == 0) return;
-    const decoded = decodeBase64SmartAlloc(allocator, b64_val) catch return;
-    defer allocator.free(decoded);
-    var lines = std.mem.splitScalar(u8, decoded, '\n');
-    while (lines.next()) |raw_line| {
-        var line = std.mem.trimRight(u8, raw_line, "\r");
-        if (std.mem.indexOfScalar(u8, line, '#')) |hash| line = line[0..hash];
-        var toks = std.mem.tokenizeAny(u8, line, " \t,;");
-        while (toks.next()) |tok| {
-            const lower = try std.ascii.allocLowerString(allocator, tok);
-            defer allocator.free(lower);
-            const clean = try stripWblistIpBracketsAlloc(allocator, lower);
-            defer allocator.free(clean);
-            if (isValidWblistIpEntry(clean)) {
-                try out.append(allocator, try allocator.dupe(u8, clean));
-            }
-        }
-    }
-}
-
-fn shuntTargetOutboundTagAlloc(allocator: std.mem.Allocator, target_id: []const u8) ![]u8 {
-    if (std.ascii.eqlIgnoreCase(target_id, "DIRECT")) return try allocator.dupe(u8, "direct");
-    if (std.ascii.eqlIgnoreCase(target_id, "REJECT")) return try allocator.dupe(u8, "reject");
-    return try std.fmt.allocPrint(allocator, "proxy{s}", .{target_id});
-}
-
-fn writeSortedUniqueJsonStringArray(allocator: std.mem.Allocator, writer: anytype, items: []const []const u8) !usize {
-    const copy = try allocator.dupe([]const u8, items);
-    defer allocator.free(copy);
-    std.mem.sort([]const u8, copy, {}, lessThanString);
-    try writer.writeByte('[');
-    var prev: ?[]const u8 = null;
-    var count: usize = 0;
-    for (copy) |s| {
-        if (s.len == 0) continue;
-        if (prev) |p| {
-            if (std.mem.eql(u8, p, s)) continue;
-        }
-        if (count > 0) try writer.writeByte(',');
-        try writeJsonString(writer, s);
-        prev = s;
-        count += 1;
-    }
-    try writer.writeByte(']');
-    return count;
-}
-
-fn shuntArtifactsReadyForIds(allocator: std.mem.Allocator, artifact_dir: []const u8, ids: []const []const u8, expected_config_ts: []const u8) bool {
-    const meta_path = std.fmt.allocPrint(allocator, "{s}/cache.meta", .{artifact_dir}) catch return false;
-    defer allocator.free(meta_path);
-    const meta_content = readFileAllocCompat(allocator, meta_path, 256 * 1024) catch return false;
-    defer allocator.free(meta_content);
-
-    var rev_ok = false;
-    var ts_ok = (expected_config_ts.len == 0 or std.mem.eql(u8, expected_config_ts, "0"));
-    var lines = std.mem.splitScalar(u8, meta_content, '\n');
-    while (lines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
-        if (std.mem.startsWith(u8, line, "gen_rev=")) {
-            if (std.mem.eql(u8, line["gen_rev=".len..], shunt_cache_gen_rev)) rev_ok = true;
-        } else if (!ts_ok and std.mem.startsWith(u8, line, "node_config_ts=")) {
-            if (std.mem.eql(u8, line["node_config_ts=".len..], expected_config_ts)) ts_ok = true;
-        }
-    }
-    if (!rev_ok or !ts_ok) return false;
-
-    for (ids) |id| {
-        const out_path = std.fmt.allocPrint(allocator, "{s}/nodes/{s}_outbounds.json", .{ artifact_dir, id }) catch return false;
-        defer allocator.free(out_path);
-        if (!fileNonEmptyCompat(out_path)) return false;
-    }
-    return true;
-}
-
-fn readNonEmptyLinesAlloc(allocator: std.mem.Allocator, path: []const u8) !std.ArrayList([]u8) {
-    var result = std.ArrayList([]u8){};
-    const content = readFileAllocCompat(allocator, path, 4 * 1024 * 1024) catch return result;
-    defer allocator.free(content);
-    var it = std.mem.splitScalar(u8, content, '\n');
-    while (it.next()) |raw| {
-        const line = std.mem.trimRight(u8, raw, "\r");
-        if (std.mem.trim(u8, line, " \t").len == 0) continue;
-        try result.append(allocator, try allocator.dupe(u8, line));
-    }
-    return result;
-}
-
-fn resetDirEmpty(path: []const u8) !void {
-    if (std.fs.cwd().openDir(path, .{ .iterate = true })) |dir_const| {
-        var dir = dir_const;
-        defer dir.close();
-        var it = dir.iterate();
-        while (it.next() catch null) |entry| {
-            dir.deleteFile(entry.name) catch {};
-        }
-    } else |_| {
-        try ensureDirExistsCompat(path);
-    }
-}
-
-fn writeNormalizedOutboundFragmentAlloc(allocator: std.mem.Allocator, writer: anytype, raw_fragment: []const u8) !void {
-    const trimmed = std.mem.trim(u8, raw_fragment, " \t\r\n");
-    if (std.mem.indexOf(u8, trimmed, "\"uot\"") == null and std.mem.indexOf(u8, trimmed, "\"udpHop\"") == null) {
-        try writer.writeAll(trimmed);
-        return;
-    }
-    // Wrap fragment (which may contain multiple comma-separated outbound objects) into a JSON array, normalize each
-    const wrapped = try std.fmt.allocPrint(allocator, "[{s}]", .{trimmed});
-    defer allocator.free(wrapped);
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, wrapped, .{}) catch {
-        try writer.writeAll(trimmed);
-        return;
-    };
-    defer parsed.deinit();
-    if (parsed.value != .array) {
-        try writer.writeAll(trimmed);
-        return;
-    }
-    for (parsed.value.array.items, 0..) |*item, idx| {
-        try normalizeRuntimeOutboundValue(parsed.arena.allocator(), item, false);
-        if (idx > 0) try writer.writeAll(",\n");
-        const rendered = try std.json.Stringify.valueAlloc(allocator, item.*, .{});
-        defer allocator.free(rendered);
-        try writer.writeAll(rendered);
-    }
-}
-
-fn runBuildShuntConfig(allocator: std.mem.Allocator, query: QueryOptions) !void {
-    const current_id = query.node_id orelse return error.InvalidArguments;
-    const output_path = query.output_path orelse return error.InvalidArguments;
-    const runtime_dir = query.runtime_dir orelse "/tmp/fancyss_shunt";
-    const backend = query.backend orelse "geodata";
-    const presets_file = query.presets_file orelse "/koolshare/ss/rules_ng2/meta/presets.json";
-    const anytls_conf = query.anytls_conf orelse "/tmp/anytls_shunt.json";
-    const arch_label = query.arch_label orelse "32位";
-    const tuic_limit: usize = if (query.tuic_limit) |s| (std.fmt.parseUnsigned(usize, s, 10) catch 0) else 0;
-    const ssr_limit: usize = if (query.ssr_limit) |s| (std.fmt.parseUnsigned(usize, s, 10) catch 0) else 0;
-    const default_target_in = query.default_target orelse current_id;
-    const eff_default_target = if (default_target_in.len > 0) default_target_in else current_id;
-    const default_is_special = std.ascii.eqlIgnoreCase(eff_default_target, "DIRECT") or std.ascii.eqlIgnoreCase(eff_default_target, "REJECT");
-
-    const stdout = std.fs.File.stdout().deprecatedWriter();
-    const stderr = std.fs.File.stderr().deprecatedWriter();
-
-    const artifact_dir = try std.fmt.allocPrint(allocator, "{s}/runtime_artifacts", .{runtime_dir});
-    defer allocator.free(artifact_dir);
-    const outbound_dir = try std.fmt.allocPrint(allocator, "{s}/outbounds", .{runtime_dir});
-    defer allocator.free(outbound_dir);
-    const active_file = try std.fmt.allocPrint(allocator, "{s}/active_rules.tsv", .{runtime_dir});
-    defer allocator.free(active_file);
-    const targets_file = try std.fmt.allocPrint(allocator, "{s}/target_nodes.txt", .{runtime_dir});
-    defer allocator.free(targets_file);
-    const cache_ids_file = try std.fmt.allocPrint(allocator, "{s}/cache_ids.txt", .{runtime_dir});
-    defer allocator.free(cache_ids_file);
-    const hot_state_file = try std.fmt.allocPrint(allocator, "{s}/hot_reload_state.tsv", .{runtime_dir});
-    defer allocator.free(hot_state_file);
-    const sidecars_wanted_file = try std.fmt.allocPrint(allocator, "{s}/sidecars_wanted.tsv", .{runtime_dir});
-    defer allocator.free(sidecars_wanted_file);
-
-    try ensureDirExistsCompat(runtime_dir);
-
-    // 1. Load all nodes once + read skipd settings in one connection
-    var owned_nodes = std.ArrayList(NodeRecord){};
-    defer {
-        for (owned_nodes.items) |*n| n.deinit(allocator);
-        owned_nodes.deinit(allocator);
-    }
-    var loaded_skipd_nodes: ?[]NodeRecord = null;
-    defer if (loaded_skipd_nodes) |s| freeNodeSlice(allocator, s);
-    var all_nodes: []const NodeRecord = &.{};
-
-    var custom_presets_b64: []u8 = try allocator.dupe(u8, "");
-    defer allocator.free(custom_presets_b64);
-    var white_dom_b64: []u8 = try allocator.dupe(u8, "");
-    defer allocator.free(white_dom_b64);
-    var white_ip_b64: []u8 = try allocator.dupe(u8, "");
-    defer allocator.free(white_ip_b64);
-    var black_dom_b64: []u8 = try allocator.dupe(u8, "");
-    defer allocator.free(black_dom_b64);
-    var black_ip_b64: []u8 = try allocator.dupe(u8, "");
-    defer allocator.free(black_ip_b64);
-    var proxy_newb: []u8 = try allocator.dupe(u8, "");
-    defer allocator.free(proxy_newb);
-    var node_config_ts: []u8 = try allocator.dupe(u8, "");
-    defer allocator.free(node_config_ts);
-
-    if (query.node_json_file) |json_file| {
-        const content = try readFileAllocCompat(allocator, json_file, max_skipd_frame);
-        defer allocator.free(content);
-        var line_it = std.mem.splitScalar(u8, content, '\n');
-        var seq: usize = 1;
-        while (line_it.next()) |raw_line| {
-            const trimmed = std.mem.trim(u8, raw_line, " \t\r\n");
-            if (trimmed.len == 0) continue;
-            var rec = try parseNodeRecordFromRawJson(allocator, trimmed);
-            if (rec.id.len == 0) {
-                allocator.free(rec.id);
-                rec.id = try std.fmt.allocPrint(allocator, "{d}", .{seq});
-            }
-            try owned_nodes.append(allocator, rec);
-            seq += 1;
-        }
-        all_nodes = owned_nodes.items;
-    } else {
-        loaded_skipd_nodes = try loadSchema2Nodes(allocator, query.socket_path);
-        all_nodes = loaded_skipd_nodes.?;
-        if (SkipdClient.connect(query.socket_path)) |client_const| {
-            var client = client_const;
-            defer client.deinit();
-            if (client.getAlloc(allocator, "ss_basic_shunt_custom_presets") catch null) |v| {
-                allocator.free(custom_presets_b64);
-                custom_presets_b64 = v;
-            }
-            if (client.getAlloc(allocator, "ss_wan_white_domain") catch null) |v| {
-                allocator.free(white_dom_b64);
-                white_dom_b64 = v;
-            }
-            if (client.getAlloc(allocator, "ss_wan_white_ip") catch null) |v| {
-                allocator.free(white_ip_b64);
-                white_ip_b64 = v;
-            }
-            if (client.getAlloc(allocator, "ss_wan_black_domain") catch null) |v| {
-                allocator.free(black_dom_b64);
-                black_dom_b64 = v;
-            }
-            if (client.getAlloc(allocator, "ss_wan_black_ip") catch null) |v| {
-                allocator.free(black_ip_b64);
-                black_ip_b64 = v;
-            }
-            if (client.getAlloc(allocator, "ss_basic_proxy_newb") catch null) |v| {
-                allocator.free(proxy_newb);
-                proxy_newb = v;
-            }
-            if (client.getAlloc(allocator, "fss_data_node_config_ts") catch null) |v| {
-                allocator.free(node_config_ts);
-                node_config_ts = v;
-            }
-        } else |_| {}
-    }
-
-    // 2. Gather initial IDs (current_id + default_target + targets.txt)
-    var target_ids = try readNonEmptyLinesAlloc(allocator, targets_file);
-    defer {
-        for (target_ids.items) |s| allocator.free(s);
-        target_ids.deinit(allocator);
-    }
-
-    var raw_ids = std.ArrayList([]const u8){};
-    defer raw_ids.deinit(allocator);
-    try raw_ids.append(allocator, current_id);
-    if (!default_is_special and !containsSliceConst(raw_ids.items, eff_default_target)) {
-        try raw_ids.append(allocator, eff_default_target);
-    }
-    for (target_ids.items) |tid| {
-        const t = std.mem.trim(u8, tid, " \t\r\n");
-        if (t.len == 0) continue;
-        if (!containsSliceConst(raw_ids.items, t)) {
-            try raw_ids.append(allocator, t);
-        }
-    }
-    std.mem.sort([]const u8, raw_ids.items, {}, lessThanString);
-
-    // 3. Expand chain nodes & validate chain pairs
-    var cache_ids = std.ArrayList([]const u8){};
-    defer cache_ids.deinit(allocator);
-    const require_bins = fileExists("/koolshare/bin/xray");
-    for (raw_ids.items) |id| {
-        const idx_opt = findNodeIndexById(all_nodes, id);
-        if (idx_opt) |idx| {
-            const node = all_nodes[idx];
-            if (std.mem.eql(u8, node.type_id, "10")) {
-                const pair = (try resolveChainEndpoints(allocator, node, all_nodes)) orelse {
-                    try stderr.print("错误：链式节点 {s} 引用的前置或落地节点不存在。\n", .{id});
-                    std.process.exit(1);
-                };
-                if (try validateChainPairAlloc(allocator, pair.relay, pair.landing, false, require_bins)) |err_msg| {
-                    defer allocator.free(err_msg);
-                    try stderr.print("错误：链式节点 {s} 校验失败：{s}\n", .{ id, err_msg });
-                    std.process.exit(1);
-                }
-                if (!containsSliceConst(cache_ids.items, pair.relay.id)) {
-                    try cache_ids.append(allocator, pair.relay.id);
-                }
-            }
-        }
-        if (!containsSliceConst(cache_ids.items, id)) {
-            try cache_ids.append(allocator, id);
-        }
-    }
-
-    // Write cache_ids.txt
-    {
-        const ids_blob = try joinIdsWithNewlineAlloc(allocator, cache_ids.items);
-        defer allocator.free(ids_blob);
-        try writeFileAtomic(cache_ids_file, ids_blob);
-    }
-
-    // 4. Validate TUIC / SSR protocol quotas
-    var tuic_count: usize = 0;
-    var ssr_count: usize = 0;
-    for (cache_ids.items) |id| {
-        if (findNodeIndexById(all_nodes, id)) |idx| {
-            if (std.mem.eql(u8, all_nodes[idx].type_id, "7")) tuic_count += 1;
-            if (std.mem.eql(u8, all_nodes[idx].type_id, "1")) ssr_count += 1;
-        }
-    }
-    if (tuic_count > tuic_limit) {
-        if (tuic_limit == 0) {
-            try stderr.print("错误：当前插件版本未包含 tuic-client，不支持 TUIC 节点参与 xray 分流。\n", .{});
-        } else {
-            try stderr.print("错误：当前{s}路由器在 xray 分流模式下最多允许 {d} 个 TUIC 节点参与分流（分流+兜底），当前已选 {d} 个！\n", .{ arch_label, tuic_limit, tuic_count });
-        }
-        std.process.exit(1);
-    }
-    if (ssr_count > ssr_limit) {
-        if (ssr_limit == 0) {
-            try stderr.print("错误：当前插件未找到 rss-local，不支持 SSR 节点参与 xray 分流。\n", .{});
-        } else {
-            try stderr.print("错误：当前{s}路由器在 xray 分流模式下最多允许 {d} 个 SSR 节点参与分流（分流+兜底），当前已选 {d} 个！\n", .{ arch_label, ssr_limit, ssr_count });
-        }
-        std.process.exit(1);
-    }
-
-    // 5. Reuse or materialize shunt runtime artifacts
-    var selected_nodes = std.ArrayList(NodeRecord){};
-    defer selected_nodes.deinit(allocator);
-    for (cache_ids.items) |id| {
-        if (findNodeIndexById(all_nodes, id)) |idx| {
-            try selected_nodes.append(allocator, all_nodes[idx]);
-        }
-    }
-
-    var rebuilt: bool = false;
-    if (!shuntArtifactsReadyForIds(allocator, artifact_dir, cache_ids.items, node_config_ts)) {
-        if (query.node_json_file != null) {
-            try stderr.print("error: runtime artifacts missing in offline --node-json-file mode\n", .{});
-            std.process.exit(1);
-        }
-        _ = try materializeRuntimeArtifactsFresh(allocator, query.socket_path, all_nodes, selected_nodes.items, artifact_dir, .shunt);
-        rebuilt = true;
-    }
-
-    // Verify current_id outbound exists
-    const current_art_path = try std.fmt.allocPrint(allocator, "{s}/nodes/{s}_outbounds.json", .{ artifact_dir, current_id });
-    defer allocator.free(current_art_path);
-    if (!fileNonEmptyCompat(current_art_path)) {
-        try stderr.print("error: missing shunt outbound artifact for current node {s}\n", .{current_id});
-        std.process.exit(1);
-    }
-
-    // 6. Refresh runtime_outbounds symlinks (compatible with hot_reload)
-    try resetDirEmpty(outbound_dir);
-    for (cache_ids.items) |id| {
-        const src = try std.fmt.allocPrint(allocator, "{s}/nodes/{s}_outbounds.json", .{ artifact_dir, id });
-        defer allocator.free(src);
-        if (!fileNonEmptyCompat(src)) continue;
-        const dst = try std.fmt.allocPrint(allocator, "{s}/{s}_outbounds.json", .{ outbound_dir, id });
-        defer allocator.free(dst);
-        std.fs.cwd().deleteFile(dst) catch {};
-        try std.posix.symlink(src, dst);
-    }
-
-    // 7. Prune missing targets from targets.txt & active.tsv if any
-    var pruned: bool = false;
-    var kept_target_set = std.StringHashMap(void).init(allocator);
-    defer kept_target_set.deinit();
-    var kept_targets = std.ArrayList([]const u8){};
-    defer kept_targets.deinit(allocator);
-    for (target_ids.items) |tid| {
-        const t = std.mem.trim(u8, tid, " \t\r\n");
-        if (t.len == 0) continue;
-        const out_p = try std.fmt.allocPrint(allocator, "{s}/nodes/{s}_outbounds.json", .{ artifact_dir, t });
-        defer allocator.free(out_p);
-        if (fileNonEmptyCompat(out_p)) {
-            try kept_target_set.put(t, {});
-            try kept_targets.append(allocator, t);
-        } else {
-            pruned = true;
-        }
-    }
-    var active_lines = try readNonEmptyLinesAlloc(allocator, active_file);
-    defer {
-        for (active_lines.items) |s| allocator.free(s);
-        active_lines.deinit(allocator);
-    }
-    if (pruned) {
-        const tblob = try joinIdsWithNewlineAlloc(allocator, kept_targets.items);
-        defer allocator.free(tblob);
-        try writeFileAtomic(targets_file, tblob);
-
-        var kept_active = std.ArrayList(u8){};
-        defer kept_active.deinit(allocator);
-        var new_active_lines = std.ArrayList([]u8){};
-        for (active_lines.items) |line| {
-            var parts = std.mem.splitScalar(u8, line, '|');
-            _ = parts.next();
-            const tid = parts.next() orelse "";
-            if (std.mem.eql(u8, tid, "DIRECT") or std.mem.eql(u8, tid, "REJECT") or kept_target_set.contains(tid)) {
-                try kept_active.appendSlice(allocator, line);
-                try kept_active.append(allocator, '\n');
-                try new_active_lines.append(allocator, try allocator.dupe(u8, line));
-            }
-        }
-        try writeFileAtomic(active_file, kept_active.items);
-        for (active_lines.items) |s| allocator.free(s);
-        active_lines.deinit(allocator);
-        active_lines = new_active_lines;
-    }
-
-    // 8. Sync /tmp/anytls_shunt.json, sidecars/wanted.tsv, and check non-sidecar helpers
-    var has_helpers: bool = false;
-    {
-        var anytls_buf = std.ArrayList(u8){};
-        defer anytls_buf.deinit(allocator);
-        var anytls_count: usize = 0;
-
-        var wanted_buf = std.ArrayList(u8){};
-        defer wanted_buf.deinit(allocator);
-        const ww = wanted_buf.writer(allocator);
-
-        for (cache_ids.items) |id| {
-            // AnyTLS endpoint
-            const ep_path = try std.fmt.allocPrint(allocator, "{s}/nodes/{s}_anytls_endpoint.json", .{ artifact_dir, id });
-            defer allocator.free(ep_path);
-            if (readFileAllocCompat(allocator, ep_path, 256 * 1024)) |ep_raw| {
-                defer allocator.free(ep_raw);
-                const ep_trim = std.mem.trim(u8, ep_raw, " \t\r\n");
-                if (ep_trim.len > 0) {
-                    if (anytls_count == 0) {
-                        try anytls_buf.appendSlice(allocator, "{\"endpoints\":[");
-                    } else {
-                        try anytls_buf.append(allocator, ',');
-                    }
-                    try anytls_buf.appendSlice(allocator, ep_trim);
-                    anytls_count += 1;
-                }
-            } else |_| {}
-
-            // Meta for TUIC / SSR sidecars and helper start scripts
-            const meta_path = try std.fmt.allocPrint(allocator, "{s}/meta/{s}.meta", .{ artifact_dir, id });
-            defer allocator.free(meta_path);
-            if (readFileAllocCompat(allocator, meta_path, 64 * 1024)) |meta_raw| {
-                defer allocator.free(meta_raw);
-                var ntype: []const u8 = "";
-                var sport: []const u8 = "";
-                var has_start = false;
-                var ml = std.mem.splitScalar(u8, meta_raw, '\n');
-                while (ml.next()) |raw_m| {
-                    const m = std.mem.trim(u8, raw_m, " \t\r");
-                    if (std.mem.startsWith(u8, m, "node_type=") and ntype.len == 0) {
-                        ntype = m["node_type=".len..];
-                    } else if (std.mem.startsWith(u8, m, "start_port=") and sport.len == 0) {
-                        sport = m["start_port=".len..];
-                    } else if (std.mem.eql(u8, m, "has_start=1")) {
-                        has_start = true;
-                    }
-                }
-                if (std.mem.eql(u8, ntype, "7")) {
-                    const conf = try std.fmt.allocPrint(allocator, "{s}/nodes/{s}_tuic.json", .{ artifact_dir, id });
-                    defer allocator.free(conf);
-                    if (fileNonEmptyCompat(conf)) {
-                        try ww.print("tuic\t{s}\t{s}\t{s}\n", .{ id, sport, conf });
-                    }
-                } else if (std.mem.eql(u8, ntype, "1")) {
-                    const conf = try std.fmt.allocPrint(allocator, "{s}/nodes/{s}_ssr.json", .{ artifact_dir, id });
-                    defer allocator.free(conf);
-                    if (fileNonEmptyCompat(conf)) {
-                        try ww.print("ssr\t{s}\t{s}\t{s}\n", .{ id, sport, conf });
-                    }
-                } else if (!std.mem.eql(u8, ntype, "9") and has_start) {
-                    has_helpers = true;
-                }
-            } else |_| {}
-        }
-
-        if (anytls_count > 0) {
-            try anytls_buf.appendSlice(allocator, "]}\n");
-            try writeFileAtomic(anytls_conf, anytls_buf.items);
-        } else {
-            std.fs.cwd().deleteFile(anytls_conf) catch {};
-        }
-        try writeFileAtomic(sidecars_wanted_file, wanted_buf.items);
-    }
-
-    // 9. Write hot_reload_rules.tsv
-    {
-        var hot_buf = std.ArrayList(u8){};
-        defer hot_buf.deinit(allocator);
-        if (active_lines.items.len > 0) {
-            const hw = hot_buf.writer(allocator);
-            for (active_lines.items) |line| {
-                var parts = std.mem.splitScalar(u8, line, '|');
-                const rule_id = parts.next() orelse "";
-                const target_id = parts.next() orelse "";
-                const domain_file = parts.next() orelse "";
-                if (rule_id.len == 0) continue;
-                const base = if (std.mem.endsWith(u8, domain_file, ".domains"))
-                    domain_file[0 .. domain_file.len - ".domains".len]
-                else
-                    domain_file;
-                const ip_file = try std.fmt.allocPrint(allocator, "{s}.ips", .{base});
-                defer allocator.free(ip_file);
-                const geoip_file = try std.fmt.allocPrint(allocator, "{s}.geoips", .{base});
-                defer allocator.free(geoip_file);
-                if (fileNonEmptyCompat(domain_file)) {
-                    try hw.print("fss_{s}_domain|{s}|{s}||||prepend\n", .{ rule_id, target_id, domain_file });
-                }
-                if (fileNonEmptyCompat(ip_file) or fileNonEmptyCompat(geoip_file)) {
-                    try hw.print("fss_{s}_ip|{s}||{s},{s}|||prepend\n", .{ rule_id, target_id, ip_file, geoip_file });
-                }
-            }
-            try hw.print("fss_default|{s}|||||append\n", .{eff_default_target});
-        }
-        try writeFileAtomic(hot_state_file, hot_buf.items);
-    }
-
-    // 10. Parse custom preset IDs and presets.json (for geodata backend)
-    var custom_preset_ids = std.StringHashMap(void).init(allocator);
-    defer {
-        var it = custom_preset_ids.keyIterator();
-        while (it.next()) |k| allocator.free(k.*);
-        custom_preset_ids.deinit();
-    }
-    if (custom_presets_b64.len > 0 and !std.mem.eql(u8, custom_presets_b64, "W10=") and !std.mem.eql(u8, custom_presets_b64, "W10")) {
-        if (decodeBase64SmartAlloc(allocator, custom_presets_b64)) |dec| {
-            defer allocator.free(dec);
-            if (std.json.parseFromSlice(std.json.Value, allocator, dec, .{})) |parsed| {
-                defer parsed.deinit();
-                if (parsed.value == .array) {
-                    for (parsed.value.array.items) |item| {
-                        if (item == .object) {
-                            if (item.object.get("id")) |idv| {
-                                if (idv == .string and idv.string.len > 0) {
-                                    if (!custom_preset_ids.contains(idv.string)) {
-                                        try custom_preset_ids.put(try allocator.dupe(u8, idv.string), {});
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } else |_| {}
-        } else |_| {}
-    }
-
-    const PresetAssets = struct {
-        sites: std.ArrayList([]u8),
-        ips: std.ArrayList([]u8),
-    };
-    var preset_map = std.StringHashMap(PresetAssets).init(allocator);
-    defer {
-        var it = preset_map.iterator();
-        while (it.next()) |e| {
-            allocator.free(e.key_ptr.*);
-            for (e.value_ptr.sites.items) |s| allocator.free(s);
-            e.value_ptr.sites.deinit(allocator);
-            for (e.value_ptr.ips.items) |s| allocator.free(s);
-            e.value_ptr.ips.deinit(allocator);
-        }
-        preset_map.deinit();
-    }
-    const use_geodata = std.mem.eql(u8, backend, "geodata");
-    if (use_geodata and active_lines.items.len > 0) {
-        if (readFileAllocCompat(allocator, presets_file, 2 * 1024 * 1024)) |p_raw| {
-            defer allocator.free(p_raw);
-            if (std.json.parseFromSlice(std.json.Value, allocator, p_raw, .{})) |parsed| {
-                defer parsed.deinit();
-                if (parsed.value == .array) {
-                    for (parsed.value.array.items) |item| {
-                        if (item != .object) continue;
-                        const pid_val = item.object.get("id") orelse continue;
-                        if (pid_val != .string or pid_val.string.len == 0) continue;
-                        var sites = std.ArrayList([]u8){};
-                        var ips = std.ArrayList([]u8){};
-                        if (item.object.get("site")) |sv| {
-                            if (sv == .array) {
-                                for (sv.array.items) |a| {
-                                    if (a == .string and a.string.len > 0) {
-                                        try sites.append(allocator, try std.ascii.allocUpperString(allocator, a.string));
-                                    }
-                                }
-                            }
-                        }
-                        if (item.object.get("ip")) |iv| {
-                            if (iv == .array) {
-                                for (iv.array.items) |a| {
-                                    if (a == .string and a.string.len > 0) {
-                                        try ips.append(allocator, try std.ascii.allocUpperString(allocator, a.string));
-                                    }
-                                }
-                            }
-                        }
-                        try preset_map.put(try allocator.dupe(u8, pid_val.string), .{ .sites = sites, .ips = ips });
-                    }
-                }
-            } else |_| {}
-        } else |_| {}
-    }
-
-    // 11. Assemble complete shunt xray.json
-    var out = std.ArrayList(u8){};
-    defer out.deinit(allocator);
-    const w = out.writer(allocator);
-
-    try w.writeAll(
-        \\{
-        \\  "log": {
-        \\    "access": "none",
-        \\    "error": "none",
-        \\    "loglevel": "warning"
-        \\  },
-        \\  "api": {
-        \\    "tag": "api",
-        \\    "services": ["StatsService", "HandlerService", "RoutingService"]
-        \\  },
-        \\  "stats": {},
-        \\  "policy": {
-        \\    "system": {
-        \\      "statsOutboundUplink": true,
-        \\      "statsOutboundDownlink": true
-        \\    }
-        \\  },
-        \\  "inbounds": [
-        \\    {
-        \\      "tag": "socks-in",
-        \\      "port": 23456,
-        \\      "listen": "127.0.0.1",
-        \\      "protocol": "socks",
-        \\      "settings": {
-        \\        "auth": "noauth",
-        \\        "udp": true,
-        \\        "ip": "127.0.0.1"
-        \\      }
-        \\    },
-        \\    {
-        \\      "tag": "tproxy-in",
-        \\      "listen": "0.0.0.0",
-        \\      "port": 3333,
-        \\      "protocol": "dokodemo-door",
-        \\      "settings": {
-        \\        "network": "tcp,udp",
-        \\        "followRedirect": true
-        \\      },
-        \\      "sniffing": {
-        \\        "enabled": true,
-        \\        "destOverride": ["http", "tls"],
-        \\        "routeOnly": true
-        \\      }
-        \\    },
-        \\    {
-        \\      "tag": "api-in",
-        \\      "listen": "127.0.0.1",
-        \\      "port": 10085,
-        \\      "protocol": "dokodemo-door",
-        \\      "settings": {
-        \\        "address": "127.0.0.1"
-        \\      }
-        \\    }
-        \\  ],
-        \\  "outbounds": [
-        \\
-    );
-
-    // Emit outbounds in exact shell order: current_id -> default_target -> targets.txt -> remaining cache_ids.txt -> direct -> reject -> api
-    var emitted_outbounds = std.StringHashMap(void).init(allocator);
-    defer emitted_outbounds.deinit();
-    var outbound_emit_order = std.ArrayList([]const u8){};
-    defer outbound_emit_order.deinit(allocator);
-
-    try outbound_emit_order.append(allocator, current_id);
-    try emitted_outbounds.put(current_id, {});
-    if (!default_is_special and !emitted_outbounds.contains(eff_default_target)) {
-        try outbound_emit_order.append(allocator, eff_default_target);
-        try emitted_outbounds.put(eff_default_target, {});
-    }
-    for (kept_targets.items) |t| {
-        if (!emitted_outbounds.contains(t)) {
-            try outbound_emit_order.append(allocator, t);
-            try emitted_outbounds.put(t, {});
-        }
-    }
-    for (cache_ids.items) |cid| {
-        if (!emitted_outbounds.contains(cid)) {
-            try outbound_emit_order.append(allocator, cid);
-            try emitted_outbounds.put(cid, {});
-        }
-    }
-
-    var emitted_count: usize = 0;
-    for (outbound_emit_order.items) |id| {
-        const p = try std.fmt.allocPrint(allocator, "{s}/nodes/{s}_outbounds.json", .{ artifact_dir, id });
-        defer allocator.free(p);
-        const frag = readFileAllocCompat(allocator, p, 2 * 1024 * 1024) catch continue;
-        defer allocator.free(frag);
-        if (std.mem.trim(u8, frag, " \t\r\n").len == 0) continue;
-        if (emitted_count > 0) try w.writeAll(",\n");
-        try writeNormalizedOutboundFragmentAlloc(allocator, w, frag);
-        emitted_count += 1;
-    }
-    try w.writeAll(",\n        {\"tag\":\"direct\",\"protocol\":\"freedom\",\"settings\":{}}");
-    try w.writeAll(",\n        {\"tag\":\"reject\",\"protocol\":\"blackhole\",\"settings\":{}}");
-    try w.writeAll(",\n        {\"tag\":\"api\",\"protocol\":\"freedom\",\"settings\":{}}\n  ],\n");
-
-    const default_outbound_tag = if (std.ascii.eqlIgnoreCase(eff_default_target, "DIRECT"))
-        try allocator.dupe(u8, "direct")
-    else
-        try std.fmt.allocPrint(allocator, "proxy{s}", .{eff_default_target});
-    defer allocator.free(default_outbound_tag);
-
-    try w.print(
-        \\  "routing": {{
-        \\    "domainStrategy": "AsIs",
-        \\    "rules": [
-        \\      {{"type":"field","ruleTag":"fss_socks_in","inboundTag":["socks-in"],"outboundTag":"proxy{s}"}},
-        \\      {{"type":"field","inboundTag":["api-in"],"outboundTag":"api"}}
-    , .{current_id});
-
-    // Internal policy rules (direct 204 + white domains/IPs + black domains/IPs)
-    {
-        const builtin_direct_204 = @import("shunt_plan_context.zig").direct_204;
-        var wd = std.ArrayList([]u8){};
-        defer {
-            for (wd.items) |s| allocator.free(s);
-            wd.deinit(allocator);
-        }
-        for (builtin_direct_204) |h| try wd.append(allocator, try allocator.dupe(u8, h));
-        try parseWblistDomainsAlloc(allocator, white_dom_b64, &wd);
-        if (wd.items.len > 0) {
-            const slices = try allocator.alloc([]const u8, wd.items.len);
-            defer allocator.free(slices);
-            for (wd.items, 0..) |s, i| slices[i] = s;
-            try w.writeAll(",\n        {\"type\":\"field\",\"ruleTag\":\"fss_internal_direct_site\",\"domain\":");
-            _ = try writeSortedUniqueJsonStringArray(allocator, w, slices);
-            try w.writeAll(",\"outboundTag\":\"direct\"}");
-        }
-
-        var wi = std.ArrayList([]u8){};
-        defer {
-            for (wi.items) |s| allocator.free(s);
-            wi.deinit(allocator);
-        }
-        try parseWblistIpsAlloc(allocator, white_ip_b64, &wi);
-        if (wi.items.len > 0) {
-            const slices = try allocator.alloc([]const u8, wi.items.len);
-            defer allocator.free(slices);
-            for (wi.items, 0..) |s, i| slices[i] = s;
-            try w.writeAll(",\n        {\"type\":\"field\",\"ruleTag\":\"fss_internal_direct_cidr\",\"ip\":");
-            _ = try writeSortedUniqueJsonStringArray(allocator, w, slices);
-            try w.writeAll(",\"outboundTag\":\"direct\"}");
-        }
-
-        var bd = std.ArrayList([]u8){};
-        defer {
-            for (bd.items) |s| allocator.free(s);
-            bd.deinit(allocator);
-        }
-        if (std.mem.eql(u8, proxy_newb, "1")) {
-            try bd.append(allocator, try allocator.dupe(u8, "domain:bing.com"));
-        }
-        try parseWblistDomainsAlloc(allocator, black_dom_b64, &bd);
-        if (bd.items.len > 0) {
-            const slices = try allocator.alloc([]const u8, bd.items.len);
-            defer allocator.free(slices);
-            for (bd.items, 0..) |s, i| slices[i] = s;
-            try w.writeAll(",\n        {\"type\":\"field\",\"ruleTag\":\"fss_internal_proxy_site\",\"domain\":");
-            _ = try writeSortedUniqueJsonStringArray(allocator, w, slices);
-            try w.print(",\"outboundTag\":\"proxy{s}\"}}", .{current_id});
-        }
-
-        var bi = std.ArrayList([]u8){};
-        defer {
-            for (bi.items) |s| allocator.free(s);
-            bi.deinit(allocator);
-        }
-        try parseWblistIpsAlloc(allocator, black_ip_b64, &bi);
-        if (bi.items.len > 0) {
-            const slices = try allocator.alloc([]const u8, bi.items.len);
-            defer allocator.free(slices);
-            for (bi.items, 0..) |s, i| slices[i] = s;
-            try w.writeAll(",\n        {\"type\":\"field\",\"ruleTag\":\"fss_internal_proxy_cidr\",\"ip\":");
-            _ = try writeSortedUniqueJsonStringArray(allocator, w, slices);
-            try w.print(",\"outboundTag\":\"proxy{s}\"}}", .{current_id});
-        }
-    }
-
-    // Active shunt routing rules
-    var emitted_rules: usize = 0;
-    for (active_lines.items) |line| {
-        var parts = std.mem.splitScalar(u8, line, '|');
-        const rule_id = parts.next() orelse "";
-        const target_id = parts.next() orelse "";
-        const domain_file = parts.next() orelse "";
-        const source_type = parts.next() orelse "";
-        const preset = parts.next() orelse "";
-        if (target_id.len == 0 or domain_file.len == 0) continue;
-
-        const out_tag = try shuntTargetOutboundTagAlloc(allocator, target_id);
-        defer allocator.free(out_tag);
-
-        if (use_geodata and std.mem.eql(u8, source_type, "builtin") and !custom_preset_ids.contains(preset)) {
-            if (preset_map.get(preset)) |pa| {
-                if (pa.sites.items.len > 0) {
-                    try w.print(",\n        {{\"type\":\"field\",\"ruleTag\":\"fss_{s}_domain\",\"domain\":[", .{rule_id});
-                    for (pa.sites.items, 0..) |s, si| {
-                        if (si > 0) try w.writeByte(',');
-                        const ref = try std.fmt.allocPrint(allocator, "geosite:{s}", .{s});
-                        defer allocator.free(ref);
-                        try writeJsonString(w, ref);
-                    }
-                    try w.print("],\"outboundTag\":\"{s}\"}}", .{out_tag});
-                    emitted_rules += 1;
-                }
-                if (pa.ips.items.len > 0) {
-                    try w.print(",\n        {{\"type\":\"field\",\"ruleTag\":\"fss_{s}_ip\",\"ip\":[", .{rule_id});
-                    for (pa.ips.items, 0..) |ip_a, ii| {
-                        if (ii > 0) try w.writeByte(',');
-                        const ref = try std.fmt.allocPrint(allocator, "geoip:{s}", .{ip_a});
-                        defer allocator.free(ref);
-                        try writeJsonString(w, ref);
-                    }
-                    try w.print("],\"outboundTag\":\"{s}\"}}", .{out_tag});
-                    emitted_rules += 1;
-                }
-            }
-            continue;
-        }
-
-        const base = if (std.mem.endsWith(u8, domain_file, ".domains"))
-            domain_file[0 .. domain_file.len - ".domains".len]
-        else
-            domain_file;
-        const ip_file = try std.fmt.allocPrint(allocator, "{s}.ips", .{base});
-        defer allocator.free(ip_file);
-        const geoip_file = try std.fmt.allocPrint(allocator, "{s}.geoips", .{base});
-        defer allocator.free(geoip_file);
-
-        var dom_lines = try readNonEmptyLinesAlloc(allocator, domain_file);
-        defer {
-            for (dom_lines.items) |s| allocator.free(s);
-            dom_lines.deinit(allocator);
-        }
-        if (dom_lines.items.len > 0) {
-            try w.print(",\n        {{\"type\":\"field\",\"ruleTag\":\"fss_{s}_domain\",\"domain\":[", .{rule_id});
-            for (dom_lines.items, 0..) |d, di| {
-                if (di > 0) try w.writeByte(',');
-                try writeJsonString(w, d);
-            }
-            try w.print("],\"outboundTag\":\"{s}\"}}", .{out_tag});
-            emitted_rules += 1;
-        }
-
-        var ip_lines = try readNonEmptyLinesAlloc(allocator, ip_file);
-        defer {
-            for (ip_lines.items) |s| allocator.free(s);
-            ip_lines.deinit(allocator);
-        }
-        var geoip_lines = try readNonEmptyLinesAlloc(allocator, geoip_file);
-        defer {
-            for (geoip_lines.items) |s| allocator.free(s);
-            geoip_lines.deinit(allocator);
-        }
-        if (ip_lines.items.len > 0 or geoip_lines.items.len > 0) {
-            try w.print(",\n        {{\"type\":\"field\",\"ruleTag\":\"fss_{s}_ip\",\"ip\":[", .{rule_id});
-            var first_ip = true;
-            for (ip_lines.items) |ip_l| {
-                if (!first_ip) try w.writeByte(',');
-                first_ip = false;
-                try writeJsonString(w, ip_l);
-            }
-            for (geoip_lines.items) |g_l| {
-                if (!first_ip) try w.writeByte(',');
-                first_ip = false;
-                const ref = try std.fmt.allocPrint(allocator, "geoip:{s}", .{g_l});
-                defer allocator.free(ref);
-                try writeJsonString(w, ref);
-            }
-            try w.print("],\"outboundTag\":\"{s}\"}}", .{out_tag});
-            emitted_rules += 1;
-        }
-    }
-
-    try w.print(
-        \\,
-        \\      {{"type":"field","ruleTag":"fss_default","network":"tcp,udp","outboundTag":"{s}"}}
-        \\    ]
-        \\  }}
-        \\}}
-        \\
-    , .{default_outbound_tag});
-
-    try writeFileAtomic(output_path, out.items);
-
-    // Collect artifact summary counts for logging compatibility
-    const meta_dir = try std.fmt.allocPrint(allocator, "{s}/meta", .{artifact_dir});
-    defer allocator.free(meta_dir);
-    var summary = try collectRuntimeArtifactSummary(allocator, meta_dir, selected_nodes.items, .shunt);
-    defer summary.deinit(allocator);
-
-    try stdout.print("rebuilt={d}\n", .{@as(u8, if (rebuilt) 1 else 0)});
-    try stdout.print("pruned={d}\n", .{@as(u8, if (pruned) 1 else 0)});
-    try stdout.print("helpers={d}\n", .{@as(u8, if (has_helpers) 1 else 0)});
-    try stdout.print("native={d}\n", .{summary.native_count});
-    try stdout.print("shell={d}\n", .{summary.shell_count});
-    try stdout.print("missing={d}\n", .{summary.missing_count});
-    try stdout.print("other={d}\n", .{summary.other_count});
-    try stdout.print("outbounds={d}\n", .{emitted_count});
-    try stdout.print("rules={d}\n", .{emitted_rules});
-}
-
 test "airport-dns-runtime partitions policy, default, other and extracts DNS hosts" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -14587,139 +11816,6 @@ test "airport-dns-runtime partitions policy, default, other and extracts DNS hos
     const dns_c = try readFileAllocCompat(allocator, p_dns, 4096);
     defer allocator.free(dns_c);
     try std.testing.expectEqualStrings("dns1.example.com\ndot.vip.net\n", dns_c);
-}
-
-test "build-shunt-config assembles valid shunt xray.json, sidecars and hot_reload_rules offline" {
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const base_dir = try tmp.dir.realpathAlloc(allocator, ".");
-    defer allocator.free(base_dir);
-    const rt_dir = try std.fmt.allocPrint(allocator, "{s}/shunt", .{base_dir});
-    defer allocator.free(rt_dir);
-    const art_nodes = try std.fmt.allocPrint(allocator, "{s}/runtime_artifacts/nodes", .{rt_dir});
-    defer allocator.free(art_nodes);
-    const art_meta = try std.fmt.allocPrint(allocator, "{s}/runtime_artifacts/meta", .{rt_dir});
-    defer allocator.free(art_meta);
-    const rules_dir = try std.fmt.allocPrint(allocator, "{s}/rules", .{rt_dir});
-    defer allocator.free(rules_dir);
-    try ensureDirExistsCompat(art_nodes);
-    try ensureDirExistsCompat(art_meta);
-    try ensureDirExistsCompat(rules_dir);
-
-    const gmeta = try std.fmt.allocPrint(allocator, "{s}/runtime_artifacts/cache.meta", .{rt_dir});
-    defer allocator.free(gmeta);
-    const gmeta_body = try std.fmt.allocPrint(allocator, "gen_rev={s}\n", .{shunt_cache_gen_rev});
-    defer allocator.free(gmeta_body);
-    try writeFileAtomic(gmeta, gmeta_body);
-
-    const n1_ob = try std.fmt.allocPrint(allocator, "{s}/1_outbounds.json", .{art_nodes});
-    defer allocator.free(n1_ob);
-    try writeFileAtomic(n1_ob, "{\"tag\":\"proxy1\",\"protocol\":\"trojan\",\"settings\":{\"servers\":[{\"address\":\"a.test\",\"port\":443,\"password\":\"p\"}]}}");
-    const n2_ob = try std.fmt.allocPrint(allocator, "{s}/2_outbounds.json", .{art_nodes});
-    defer allocator.free(n2_ob);
-    try writeFileAtomic(n2_ob, "{\"tag\":\"proxy2\",\"protocol\":\"socks\",\"settings\":{\"servers\":[{\"address\":\"127.0.0.1\",\"port\":24001}]}}");
-    const n2_ep = try std.fmt.allocPrint(allocator, "{s}/2_anytls_endpoint.json", .{art_nodes});
-    defer allocator.free(n2_ep);
-    try writeFileAtomic(n2_ep, "{\"listen\":\"127.0.0.1:24001\",\"server\":\"b.test:443\"}");
-
-    const r1_dom = try std.fmt.allocPrint(allocator, "{s}/r1.domains", .{rules_dir});
-    defer allocator.free(r1_dom);
-    try writeFileAtomic(r1_dom, "domain:openai.com\n");
-
-    const active_p = try std.fmt.allocPrint(allocator, "{s}/active_rules.tsv", .{rt_dir});
-    defer allocator.free(active_p);
-    const active_body = try std.fmt.allocPrint(allocator, "r1|2|{s}|builtin|ai|AI\n", .{r1_dom});
-    defer allocator.free(active_body);
-    try writeFileAtomic(active_p, active_body);
-
-    const targets_p = try std.fmt.allocPrint(allocator, "{s}/target_nodes.txt", .{rt_dir});
-    defer allocator.free(targets_p);
-    try writeFileAtomic(targets_p, "2\n");
-
-    const presets_p = try std.fmt.allocPrint(allocator, "{s}/presets.json", .{base_dir});
-    defer allocator.free(presets_p);
-    try writeFileAtomic(presets_p, "[{\"id\":\"ai\",\"site\":[\"openai\"],\"ip\":[]}]");
-
-    const nodes_p = try std.fmt.allocPrint(allocator, "{s}/nodes.jsonl", .{base_dir});
-    defer allocator.free(nodes_p);
-    try writeFileAtomic(nodes_p, "{\"id\":\"1\",\"type\":\"5\",\"server\":\"a.test\",\"port\":\"443\"}\n{\"id\":\"2\",\"type\":\"9\",\"server\":\"b.test\",\"port\":\"443\"}\n");
-
-    const xray_out = try std.fmt.allocPrint(allocator, "{s}/xray.json", .{base_dir});
-    defer allocator.free(xray_out);
-    const anytls_out = try std.fmt.allocPrint(allocator, "{s}/anytls_shunt.json", .{base_dir});
-    defer allocator.free(anytls_out);
-
-    try runBuildShuntConfig(allocator, .{
-        .node_id = "1",
-        .output_path = xray_out,
-        .default_target = "1",
-        .runtime_dir = rt_dir,
-        .backend = "geodata",
-        .presets_file = presets_p,
-        .anytls_conf = anytls_out,
-        .tuic_limit = "2",
-        .ssr_limit = "3",
-        .node_json_file = nodes_p,
-    });
-
-    const xray_raw = try readFileAllocCompat(allocator, xray_out, 1024 * 1024);
-    defer allocator.free(xray_raw);
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, xray_raw, .{});
-    defer parsed.deinit();
-    const outbounds = parsed.value.object.get("outbounds").?.array.items;
-    try std.testing.expectEqual(@as(usize, 5), outbounds.len);
-    try std.testing.expectEqualStrings("proxy1", outbounds[0].object.get("tag").?.string);
-    try std.testing.expectEqualStrings("proxy2", outbounds[1].object.get("tag").?.string);
-    const rules = parsed.value.object.get("routing").?.object.get("rules").?.array.items;
-    var found_ai = false;
-    for (rules) |r| {
-        if (r.object.get("ruleTag")) |rt| {
-            if (std.mem.eql(u8, rt.string, "fss_r1_domain")) {
-                try std.testing.expectEqualStrings("geosite:OPENAI", r.object.get("domain").?.array.items[0].string);
-                try std.testing.expectEqualStrings("proxy2", r.object.get("outboundTag").?.string);
-                found_ai = true;
-            }
-        }
-    }
-    try std.testing.expect(found_ai);
-
-    const anytls_raw = try readFileAllocCompat(allocator, anytls_out, 4096);
-    defer allocator.free(anytls_raw);
-    var ap = try std.json.parseFromSlice(std.json.Value, allocator, anytls_raw, .{});
-    defer ap.deinit();
-    try std.testing.expectEqual(@as(usize, 1), ap.value.object.get("endpoints").?.array.items.len);
-}
-
-test "strict IPv4/IPv6/CIDR whitelist-blacklist validation matches shell and UI (audit B1)" {
-    try std.testing.expect(isValidWblistIpEntry("2001:db8::10"));
-    try std.testing.expect(isValidWblistIpEntry("2001:db8::/32"));
-    try std.testing.expect(isValidWblistIpEntry("::ffff:192.0.2.1"));
-    try std.testing.expect(isValidWblistIpEntry("1:2:3:4:5:6:192.0.2.1"));
-    try std.testing.expect(isValidWblistIpEntry("1.2.3.4/24"));
-    try std.testing.expect(!isValidWblistIpEntry("2001:db8:1"));
-    try std.testing.expect(!isValidWblistIpEntry("12345::1"));
-    try std.testing.expect(!isValidWblistIpEntry("::1/0"));
-    try std.testing.expect(!isValidWblistIpEntry("0.0.0.0/0"));
-    try std.testing.expect(!isValidWblistIpEntry("1:2:3:4:5:6:7::8"));
-    try std.testing.expect(!isValidWblistIpEntry("2001:db8::192.0.2.1:1"));
-    try std.testing.expect(!isValidWblistIpEntry("01.2.3.4"));
-
-    const allocator = std.testing.allocator;
-    const raw = "2001:db8:1\n12345::1\n::1/0\n[2001:db8::9]/64\n::ffff:192.0.2.1\n2001:db8::10\n";
-    var encoded: [256]u8 = undefined;
-    const b64 = std.base64.standard.Encoder.encode(&encoded, raw);
-    var out = std.ArrayList([]u8).empty;
-    defer {
-        for (out.items) |it| allocator.free(it);
-        out.deinit(allocator);
-    }
-    try parseWblistIpsAlloc(allocator, b64, &out);
-    try std.testing.expectEqual(@as(usize, 3), out.items.len);
-    try std.testing.expectEqualStrings("2001:db8::9/64", out.items[0]);
-    try std.testing.expectEqualStrings("::ffff:192.0.2.1", out.items[1]);
-    try std.testing.expectEqualStrings("2001:db8::10", out.items[2]);
 }
 
 test "effectiveEndpointValue resolves protocol-specific server and port fields for chains and sniOnly" {

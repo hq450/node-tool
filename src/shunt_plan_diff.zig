@@ -150,7 +150,7 @@ const Projection = struct {
             });
         }
         var def = std.json.ObjectMap.init(a);
-        inline for (.{ "default_acl_mode", "default_gate", "remaining_xray", "blacklist_policy" }) |key|
+        inline for (.{ "default_acl_mode", "default_gate", "remaining_xray" }) |key|
             try def.put(key, c.document.object.get(key).?);
         try result.add(a, remaining, "默认主机", .{ .object = def }, .{
             .position = null,
@@ -232,9 +232,7 @@ const Projection = struct {
             const key = try auth.hash(a, .{ tree.entries, if (dat) p.rulesetRev else "", p.xrayListsDigest });
             const endpoint_key = try auth.hash(a, endpoint_keys.items);
             try result.trees.put(a, tree.inboundTag, key);
-            // A direct default can still own the logical rules used by
-            // follow_shunt. Attribute rule changes without turning that
-            // default into an active listener or replacing its direct tag.
+            // Record the compiled routing signature on the tree's originating card row.
             if (result.rows.getPtr(tree.cardId)) |origin| origin.routing = key;
             for (tree.owners) |owner| {
                 const row = result.rows.getPtr(owner).?;

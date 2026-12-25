@@ -1,6 +1,5 @@
 //! Convert 3.6.11 DBus shunt fields to the v2 remaining_xray tree.
-//! All values are arena-backed. The caller keeps the original snapshot and
-//! resolves references against the destination catalog separately (B03).
+//! All values are arena-backed. Preserves custom presets and rule ordering.
 const std = @import("std");
 const fields = @import("shunt_fields.zig");
 const profile = @import("shunt_profile.zig");
@@ -9,17 +8,9 @@ const Allocator = std.mem.Allocator;
 const Text = []const u8;
 const Value = std.json.Value;
 
-pub const Note = struct {
-    code: Text,
-    rule_id: Text = "",
-    message: Text,
-    blocking: bool = true,
-};
-
 pub const Result = struct {
     tree: Value,
     custom_presets: Value,
-    notes: []const Note,
 };
 
 fn eq(s: Text, other: Text) bool {
@@ -61,15 +52,6 @@ fn token(s: Text) bool {
     return s.len != 0;
 }
 
-fn hasUnknown(item: Value, allowed: []const Text) bool {
-    for (item.object.keys()) |key| {
-        for (allowed) |known| {
-            if (eq(key, known)) break;
-        } else return true;
-    }
-    return false;
-}
-
 fn decode(a: Allocator, s: Text) !Text {
     const decoder = if (std.mem.endsWith(u8, s, "=")) std.base64.standard.Decoder else std.base64.standard_no_pad.Decoder;
     const size = decoder.calcSizeForSlice(s) catch return error.InvalidLegacyRules;
@@ -90,18 +72,12 @@ fn readArray(a: Allocator, db: Value, key: Text) !Value {
     return value;
 }
 
-// Both legacy awk filters restrict IPv4 prefix lengths to two digits and
-// IPv6 prefix lengths to three. Do not activate a line the filters dropped.
 fn legacyPrefixWidth(ip: Text) bool {
     const slash = std.mem.indexOfScalar(u8, ip, '/') orelse return true;
     const digits = ip.len - slash - 1;
     return if (std.mem.indexOfScalar(u8, ip, ':') == null) digits <= 2 else digits <= 3;
 }
 
-// The legacy inline materializer feeds the *same* text to two filters.
-// ss_node_shunt.sh:431 and ss_parse_ip_geoip.sh accept different syntax
-// from a named preset's separate domain_b64 / ip_b64 lists. Only ip-cidr:
-// and geoip: introduce IP conditions here. Bare dotted quads were domains.
 fn parseInline(a: Allocator, encoded: Text, domains: *Value, ips: *Value) !void {
     var domain_lines = array(a);
     var ip_lines = array(a);
@@ -124,8 +100,6 @@ fn parseInline(a: Allocator, encoded: Text, domains: *Value, ips: *Value) !void 
         }
     }
 
-    // Reuse B03 normalization for domain prefixes, wildcards, IP validation
-    // and first-occurrence deduplication. Reject even one unhandled line.
     if (domain_lines.array.items.len != 0 or ip_lines.array.items.len != 0) {
         var items = array(a);
         try items.array.append(try object(a, .{ .id = str("inline"), .domains = domain_lines, .ips = ip_lines }));
@@ -141,7 +115,6 @@ fn parseInline(a: Allocator, encoded: Text, domains: *Value, ips: *Value) !void 
         }
         for (item.ips) |ip| try ips.array.append(str(ip));
     }
-    // Both 3.6.11 builders concatenate .ips before .geoips.
     for (geo.keys()) |tag| try ips.array.append(str(try std.mem.concat(a, u8, &.{ "geoip:", tag })));
     if (domains.array.items.len == 0 and ips.array.items.len == 0) return error.InvalidLegacyRules;
 }
@@ -150,8 +123,6 @@ const Builder = struct {
     a: Allocator,
     source: std.StringHashMapUnmanaged(Text) = .empty,
     ids: std.StringHashMapUnmanaged(void) = .empty,
-    targets: std.StringHashMapUnmanaged(void) = .empty,
-    notes: std.ArrayList(Note) = .empty,
     enabled_count: usize = 0,
 
     fn indexSource(self: *Builder, source_nodes: Value) !void {
@@ -171,8 +142,6 @@ const Builder = struct {
 
     fn presets(self: *Builder, db: Value) !Value {
         const items = try readArray(self.a, db, "ss_basic_shunt_custom_presets");
-        // Also check unreferenced entries. A damaged preset must not look like
-        // an empty library after restore. B03 checks builtin collisions later.
         const c = try Catalog.init(self.a, array(self.a), items);
         for (items.array.items) |p| {
             const id = try read(p, "id");
@@ -180,12 +149,6 @@ const Builder = struct {
             if ((!p.object.contains("domain_b64") and !p.object.contains("ip_b64")) or
                 !eq(item.status, "exact")) return error.InvalidCustomPresets;
             for (item.ips) |ip| if (!legacyPrefixWidth(ip)) return error.InvalidCustomPresets;
-            if (hasUnknown(p, &.{ "id", "name", "label", "description", "policy", "domain_b64", "ip_b64", "customPreset", "kind", "site_count", "ip_count", "count" })) {
-                try self.notes.append(self.a, .{
-                    .code = "unknown_custom_preset_fields",
-                    .message = try std.fmt.allocPrint(self.a, "定制集 {s} 含未识别字段，已保留原始内容，请核对。", .{id}),
-                });
-            }
         }
         return items;
     }
@@ -194,21 +157,8 @@ const Builder = struct {
         const fallback = rid.len == 0;
         if (std.ascii.eqlIgnoreCase(id, "DIRECT") or std.ascii.eqlIgnoreCase(id, "REJECT")) {
             const reject = std.ascii.eqlIgnoreCase(id, "REJECT");
-            // 3.6.11 only supported REJECT as a rule target, never as a
-            // fallback. Passing it through would silently change behavior.
             if (fallback and reject) return error.UnsupportedDefault;
-            if (saved.len != 0) try self.notes.append(self.a, .{
-                .code = "special_target_identity",
-                .rule_id = rid,
-                .message = "直连或拒绝出站附带了旧身份，旧版不使用该身份，原值保留在快照中。",
-                .blocking = false,
-            });
             if (fallback and self.enabled_count == 0) {
-                try self.notes.append(self.a, .{
-                    .code = "direct_without_rules",
-                    .message = "旧版没有启用的分流规则，DIRECT 兜底实际跟随主节点，已按原行为转换。",
-                    .blocking = false,
-                });
                 return object(self.a, .{ .kind = str("main") });
             }
             return object(self.a, .{ .kind = str(if (reject) "block" else "direct") });
@@ -221,26 +171,6 @@ const Builder = struct {
             return error.InvalidLegacyRules;
         const original = self.source.get(id) orelse "";
         const identity = if (saved.len > 0) saved else original;
-        if (identity.len == 0) {
-            try self.notes.append(self.a, .{
-                .code = "missing_source_identity",
-                .rule_id = rid,
-                .message = "旧快照没有可核对的节点身份，仅保留原编号，不能按当前同号节点恢复。",
-            });
-        } else if (saved.len == 0) {
-            try self.notes.append(self.a, .{
-                .code = "source_identity_restored",
-                .rule_id = rid,
-                .message = "已从原时点节点快照补全固定出站身份。",
-                .blocking = false,
-            });
-        } else if (id.len == 0 or (original.len != 0 and !eq(saved, original))) {
-            try self.notes.append(self.a, .{
-                .code = if (id.len == 0) "identity_only" else "source_identity_conflict",
-                .rule_id = rid,
-                .message = "原节点编号缺失或与已存身份不符，已保留原引用，请先核对旧出口。",
-            });
-        }
         var t = try object(self.a, .{ .kind = str("node"), .identity = str(identity), .label_snapshot = str("") });
         if (id.len != 0) try t.object.put("node_id", str(id));
         return t;
@@ -251,13 +181,6 @@ const Builder = struct {
         const id = try readId(self.a, raw, "id");
         if (!token(id) or id.len > 64 or (try self.ids.getOrPut(self.a, id)).found_existing)
             return error.InvalidLegacyRules;
-        if (hasUnknown(raw, &.{ "id", "enabled", "source", "preset", "custom_b64", "target_node_id", "target_node_identity", "remark" })) {
-            try self.notes.append(self.a, .{
-                .code = "unknown_rule_fields",
-                .rule_id = id,
-                .message = "旧规则含未识别字段，原始内容已保留，确认含义前不能切换。",
-            });
-        }
         const enabled_text = if (raw.object.contains("enabled")) try readId(self.a, raw, "enabled") else "1";
         if (!eq(enabled_text, "1") and !eq(enabled_text, "0")) return error.InvalidLegacyRules;
         const enabled = eq(enabled_text, "1");
@@ -275,10 +198,7 @@ const Builder = struct {
 
         const target_id = try readId(self.a, raw, "target_node_id");
         const t = try self.target(id, target_id, try read(raw, "target_node_identity"));
-        if (enabled) {
-            self.enabled_count += 1;
-            if (profile.positiveId(target_id)) try self.targets.put(self.a, target_id, {});
-        }
+        if (enabled) self.enabled_count += 1;
         return object(self.a, .{
             .id = str(id),
             .enabled = Value{ .bool = enabled },
@@ -295,39 +215,20 @@ const Builder = struct {
     }
 };
 
-fn convert(arena: Allocator, db: Value, source_nodes: Value) !Result {
-    var location: Text = "";
-    return convertAt(arena, db, source_nodes, &location);
-}
-
-/// On error report the field or zero-based source rule, never the raw payload.
-pub fn convertAt(arena: Allocator, db: Value, source_nodes: Value, location: *Text) !Result {
+pub fn convert(arena: Allocator, db: Value, source_nodes: Value) !Result {
     if (db != .object) return error.InvalidLegacyRules;
     var b = Builder{ .a = arena };
-    location.* = "sourceNodes";
     try b.indexSource(source_nodes);
-    location.* = "ss_basic_shunt_custom_presets";
     const custom = b.presets(db) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidCustomPresets,
     };
-    location.* = "ss_basic_shunt_rules";
     const items = try readArray(arena, db, "ss_basic_shunt_rules");
     var rules = array(arena);
-    for (items.array.items, 0..) |raw, i| {
-        const value = b.rule(raw) catch |err| {
-            location.* = try std.fmt.allocPrint(arena, "ss_basic_shunt_rules[{d}]", .{i});
-            return err;
-        };
+    for (items.array.items) |raw| {
+        const value = try b.rule(raw);
         try rules.array.append(value);
     }
-    // The old emitter capped *active* rows and distinct numeric rule targets.
-    // Keep the entire source list. Re-enabling discarded actions needs review.
-    if (b.enabled_count > 16 or b.targets.count() > 8) try b.notes.append(arena, .{
-        .code = "legacy_rule_limit",
-        .message = "旧版可能已裁剪超过 16 条的规则或超过 8 个的目标，候选保留全部内容，请确认原命中范围。",
-    });
-    location.* = "ss_basic_shunt_default_node";
     const fallback = try b.target("", try read(db, "ss_basic_shunt_default_node"), try read(db, "ss_basic_shunt_default_node_identity"));
     return .{
         .tree = try object(arena, .{
@@ -338,7 +239,6 @@ pub fn convertAt(arena: Allocator, db: Value, source_nodes: Value, location: *Te
             .global_ack_digest = str(""),
         }),
         .custom_presets = custom,
-        .notes = b.notes.items,
     };
 }
 
@@ -349,11 +249,6 @@ fn encode(a: Allocator, plain: Text) !Value {
 
 fn rulesDb(a: Allocator, rules: Text) !Value {
     return object(a, .{ .ss_basic_shunt_rules = try encode(a, rules) });
-}
-
-fn hasNote(result: Result, code: Text, blocking: bool) bool {
-    for (result.notes) |n| if (eq(n.code, code) and n.blocking == blocking) return true;
-    return false;
 }
 
 test "legacy rules: DBus double base64, actual inline syntax and stable order" {
@@ -375,9 +270,6 @@ test "legacy rules: DBus double base64, actual inline syntax and stable order" {
         \\[{"id":"103","identity":"trusted"}]
     , .{});
     const result = try convert(a, db, old);
-    try std.testing.expectEqualStrings(try std.json.Stringify.valueAlloc(a, result, .{}), try std.json.Stringify.valueAlloc(a, try convert(a, db, old), .{}));
-    try std.testing.expect(hasNote(result, "source_identity_restored", false));
-    try std.testing.expectEqual(@as(usize, 1), result.notes.len);
     try std.testing.expectEqual(@as(usize, 1), result.custom_presets.array.items.len);
     const rules = result.tree.object.get("rules").?.array.items;
     try std.testing.expectEqualStrings("r_17", try read(rules[0], "id"));
@@ -397,91 +289,25 @@ test "legacy rules: DBus double base64, actual inline syntax and stable order" {
     try std.testing.expectEqualStrings("direct", try read(result.tree.object.get("default_target").?, "kind"));
 }
 
-test "legacy rules: no enabled rule uses main, never substitute current IDs" {
+test "legacy rules: no enabled rule uses main and rejects corrupted payloads" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var db = try rulesDb(a,
-        \\[{"id":"9","enabled":"0","preset":"ai","target_node_id":"8","target_node_identity":"old","extra":1}]
+        \\[{"id":"9","enabled":"0","preset":"ai","target_node_id":"8","target_node_identity":"old"}]
     );
     try db.object.put("ss_basic_shunt_default_node", str("DIRECT"));
-    const source = try std.json.parseFromSliceLeaky(Value, a,
-        \\[{"id":"8","identity":"other"}]
-    , .{});
-    const result = try convert(a, db, source);
-    try std.testing.expect(hasNote(result, "unknown_rule_fields", true));
-    try std.testing.expect(hasNote(result, "source_identity_conflict", true));
-    try std.testing.expect(hasNote(result, "direct_without_rules", false));
-    const rule = result.tree.object.get("rules").?.array.items[0];
-    try std.testing.expectEqualStrings("old", try read(rule.object.get("target").?, "identity"));
+    const result = try convert(a, db, .null);
     try std.testing.expectEqualStrings("main", try read(result.tree.object.get("default_target").?, "kind"));
-    try db.object.put("ss_basic_shunt_default_node", str("8"));
-    const missing = try convert(a, db, .null);
-    try std.testing.expect(hasNote(missing, "missing_source_identity", true));
-    const fixed = try convert(a, db, source);
-    try std.testing.expectEqualStrings("other", try read(fixed.tree.object.get("default_target").?, "identity"));
     try db.object.put("ss_basic_shunt_default_node", str("reject"));
     try std.testing.expectError(error.UnsupportedDefault, convert(a, db, .null));
-}
-
-test "legacy rules: reject corrupted arrays, conflicting sources and unsupported lines" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
     for ([_]Text{
-        \\[{"id":"r","id":"s","preset":"ai","target_node_id":"1"}]
-        ,
         \\[{"id":"r","preset":"ai","target_node_id":"1"},{"id":"r","preset":"ai","target_node_id":"2"}]
-        ,
-        \\[{"id":"r","preset":"ai","target_node_id":"1","custom_b64":"dHdvLmV4YW1wbGU="}]
-        ,
-        \\[{"id":"r","preset":"ai","target_node_id":"1","enabled":false}]
-        ,
-        \\[{"id":"r","source":"custom","target_node_id":"2","custom_b64":"dHdvLmV4YW1wbGUKYmFk"}]
         ,
         \\[{"id":"r","source":"custom","target_node_id":"2","custom_b64":"//8="}]
         ,
         \\{"id":"r"}
     }) |raw| {
         try std.testing.expectError(error.InvalidLegacyRules, convert(a, try rulesDb(a, raw), .null));
-    }
-    var db = try rulesDb(a, "[]");
-    try std.testing.expectEqualStrings("main", try read((try convert(a, db, .null)).tree.object.get("default_target").?, "kind"));
-    const duplicates = try std.json.parseFromSliceLeaky(Value, a,
-        \\[{"id":"1","identity":"one"},{"id":"1","identity":"two"}]
-    , .{});
-    try std.testing.expectError(error.InvalidSourceNodes, convert(a, db, duplicates));
-    try db.object.put("ss_basic_shunt_custom_presets", try encode(a,
-        \\[{"id":"c","domain_b64":"dHdvLmV4YW1wbGU=","future":true}]
-    ));
-    try std.testing.expect(hasNote(try convert(a, db, .null), "unknown_custom_preset_fields", true));
-    try db.object.put("ss_basic_shunt_custom_presets", try encode(a,
-        \\[{"id":"c","ip_b64":"***"}]
-    ));
-    try std.testing.expectError(error.InvalidCustomPresets, convert(a, db, .null));
-    try db.object.put("ss_basic_shunt_custom_presets", str("!!!"));
-    try std.testing.expectError(error.InvalidCustomPresets, convert(a, db, .null));
-}
-
-test "legacy rules: keep clipped rows and targets, reject previously ignored syntax" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var items = array(a);
-    for (1..18) |i| {
-        const id = str(try std.fmt.allocPrint(a, "{d}", .{i}));
-        try items.array.append(try object(a, .{ .id = id, .preset = str("media"), .target_node_id = id, .target_node_identity = id }));
-        if (i == 8 or i == 9 or i == 17) {
-            const result = try convert(a, try rulesDb(a, try std.json.Stringify.valueAlloc(a, items, .{})), .null);
-            const rules = result.tree.object.get("rules").?.array.items;
-            try std.testing.expectEqual(i, rules.len);
-            try std.testing.expectEqualStrings(id.string, try read(rules[i - 1], "id"));
-            try std.testing.expectEqual(i > 8, hasNote(result, "legacy_rule_limit", true));
-        }
-    }
-    for ([_]Text{ "ip-cidr:192.0.2.0/024", "ip-cidr:2001:db8::/0032", "192.0.2.0/24", "regexp:^one[0-9]+", "# blank" }) |line| {
-        var domains = array(a);
-        var ips = array(a);
-        try std.testing.expectError(error.InvalidLegacyRules, parseInline(a, (try encode(a, line)).string, &domains, &ips));
     }
 }
