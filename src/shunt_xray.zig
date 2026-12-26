@@ -268,11 +268,11 @@ pub fn verifyCompiled(a: Allocator, snapshot: Value, compiled: *const planner.Co
 }
 
 fn buildBalancerItem(a: Allocator, g: groups_mod.ResolvedGroup) !?Value {
-    if (!g.active or g.selectors.len == 0 or eq(g.strategy, "manual")) return null;
+    if (!g.active or !g.usesBalancer or g.selectors.len == 0) return null;
     const single = g.selectors.len <= 1;
     const st_type: Text = if (single)
         "roundRobin"
-    else if (eq(g.strategy, "failover"))
+    else if (eq(g.strategy, "failover") or eq(g.strategy, "manual"))
         "failover"
     else if (eq(g.strategy, "least_ping"))
         "leastPing"
@@ -280,27 +280,46 @@ fn buildBalancerItem(a: Allocator, g: groups_mod.ResolvedGroup) !?Value {
         "leastLoad"
     else
         "roundRobin";
-    return if (!single and eq(g.strategy, "least_load"))
-        try valueOf(a, .{
+    if (!single and eq(g.strategy, "least_load")) {
+        const tol = @as(f64, @floatFromInt(g.leastLoadTolerancePct)) / 100.0;
+        if (g.leastLoadMaxRttMs > 0) {
+            const rtt_str = if (g.leastLoadMaxRttMs % 1000 == 0)
+                try std.fmt.allocPrint(a, "{d}s", .{g.leastLoadMaxRttMs / 1000})
+            else
+                try std.fmt.allocPrint(a, "{d}ms", .{g.leastLoadMaxRttMs});
+            return try valueOf(a, .{
+                .tag = g.balancerTag,
+                .selector = g.selectors,
+                .strategy = .{
+                    .type = st_type,
+                    .settings = .{
+                        .expected = @as(u32, 1),
+                        .maxRTT = rtt_str,
+                        .tolerance = tol,
+                    },
+                },
+                .fallbackTag = g.fallbackTag,
+            });
+        }
+        return try valueOf(a, .{
             .tag = g.balancerTag,
             .selector = g.selectors,
             .strategy = .{
                 .type = st_type,
                 .settings = .{
                     .expected = @as(u32, 1),
-                    .maxRTT = "3s",
-                    .tolerance = @as(f64, 0.25),
+                    .tolerance = tol,
                 },
             },
             .fallbackTag = g.fallbackTag,
-        })
-    else
-        try valueOf(a, .{
-            .tag = g.balancerTag,
-            .selector = g.selectors,
-            .strategy = .{ .type = st_type },
-            .fallbackTag = g.fallbackTag,
         });
+    }
+    return try valueOf(a, .{
+        .tag = g.balancerTag,
+        .selector = g.selectors,
+        .strategy = .{ .type = st_type },
+        .fallbackTag = g.fallbackTag,
+    });
 }
 
 fn buildBalancers(a: Allocator, p: *const Plan) !?[]const Value {
@@ -319,6 +338,19 @@ fn buildBurstObservatory(a: Allocator, p: *const Plan) !?Value {
     if (!p.observatory.enabled or p.observatory.subjectSelector.len == 0) return null;
     const iv = try std.fmt.allocPrint(a, "{d}s", .{p.observatory.intervalSec});
     const to = try std.fmt.allocPrint(a, "{d}ms", .{p.observatory.timeoutMs});
+    if (p.observatory.connectivity.len > 0) {
+        return try valueOf(a, .{
+            .subjectSelector = p.observatory.subjectSelector,
+            .pingConfig = .{
+                .destination = p.observatory.destination,
+                .connectivity = p.observatory.connectivity,
+                .interval = iv,
+                .sampling = p.observatory.sampling,
+                .timeout = to,
+                .httpMethod = "HEAD",
+            },
+        });
+    }
     return try valueOf(a, .{
         .subjectSelector = p.observatory.subjectSelector,
         .pingConfig = .{
@@ -377,7 +409,7 @@ pub fn renderVerified(a: Allocator, verified: Verified, lists: Value, artifacts:
     };
 }
 
-test "buildBalancerItem emits single-winner leastLoad without baselines and skips manual" {
+test "buildBalancerItem emits single-winner leastLoad and handles balancer vs direct manual groups" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -390,8 +422,8 @@ test "buildBalancerItem emits single-winner leastLoad without baselines and skip
         .name = "mix",
         .balancerTag = "bal_grp_mix",
         .strategy = "least_load",
-        .sourceMode = "manual",
         .active = true,
+        .usesBalancer = true,
         .memberNodeIds = &members,
         .memberTags = &tags,
         .selectors = &selectors,
@@ -409,9 +441,32 @@ test "buildBalancerItem emits single-winner leastLoad without baselines and skip
     const settings = strat.get("settings").?.object;
     try std.testing.expectEqual(@as(i64, 1), settings.get("expected").?.integer);
     try std.testing.expectEqualStrings("3s", settings.get("maxRTT").?.string);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.25), settings.get("tolerance").?.float, 1e-6);
     try std.testing.expect(settings.get("baselines") == null);
 
-    var manual_g = base;
-    manual_g.strategy = "manual";
-    try std.testing.expect((try buildBalancerItem(a, manual_g)) == null);
+    var custom_ll = base;
+    custom_ll.leastLoadMaxRttMs = 1500;
+    custom_ll.leastLoadTolerancePct = 10;
+    const cll_val = (try buildBalancerItem(a, custom_ll)) orelse return error.TestUnexpectedResult;
+    const csettings = cll_val.object.get("strategy").?.object.get("settings").?.object;
+    try std.testing.expectEqualStrings("1500ms", csettings.get("maxRTT").?.string);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.10), csettings.get("tolerance").?.float, 1e-6);
+
+    var nolimit_ll = base;
+    nolimit_ll.leastLoadMaxRttMs = 0;
+    nolimit_ll.leastLoadTolerancePct = 0;
+    const nll_val = (try buildBalancerItem(a, nolimit_ll)) orelse return error.TestUnexpectedResult;
+    const nsettings = nll_val.object.get("strategy").?.object.get("settings").?.object;
+    try std.testing.expect(nsettings.get("maxRTT") == null);
+
+    var manual_bal = base;
+    manual_bal.strategy = "manual";
+    manual_bal.usesBalancer = true;
+    const mb_val = (try buildBalancerItem(a, manual_bal)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("failover", mb_val.object.get("strategy").?.object.get("type").?.string);
+
+    var manual_direct = base;
+    manual_direct.strategy = "manual";
+    manual_direct.usesBalancer = false;
+    try std.testing.expect((try buildBalancerItem(a, manual_direct)) == null);
 }

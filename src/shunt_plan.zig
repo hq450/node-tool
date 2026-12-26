@@ -326,6 +326,5 @@ test {
     _ = kernel;
     _ = outbound;
     _ = groups_mod;
-    _ = @import("shunt_regex.zig");
     _ = ctx;
 }

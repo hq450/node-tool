@@ -192,7 +192,7 @@ pub fn collect(a: Allocator, input: Value, mode: u8, caps: ctx.Capabilities, dir
     }
     for (grp.groups) |g| {
         if (!g.active) continue;
-        if (eq(g.strategy, "manual")) {
+        if (eq(g.strategy, "manual") and !g.usesBalancer) {
             if (g.selectedNodeId.len > 0) {
                 try d.add(g.selectedNodeId, .{ .deviceId = "__group__", .ruleId = g.id, .role = "group_member" });
             }

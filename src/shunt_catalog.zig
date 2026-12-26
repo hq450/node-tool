@@ -192,11 +192,39 @@ fn rotateGroups(doc: *Value, id: Text, new_id: Text, was: Text, now: Text) !void
         if (g.object.getPtr("members")) |mv| if (mv.* == .array) {
             for (mv.array.items) |*m| try rotateMember(m, id, new_id, was, now);
         };
-        if (g.object.getPtr("pinned_members")) |pmv| if (pmv.* == .array) {
-            for (pmv.array.items) |*m| try rotateMember(m, id, new_id, was, now);
+        if (g.object.getPtr("selected_member")) |sm| if (sm.* == .object) {
+            try rotateMember(sm, id, new_id, was, now);
         };
         if (g.object.getPtr("fallback_target")) |ft| if (ft.* == .object) {
             try rotateTarget(ft, id, new_id, was, now);
+        };
+    }
+}
+fn rebindMember(m: *Value, dir: refs.Directory, nodes: Value) !void {
+    if (m.* != .object) return;
+    var ref = refs.Reference{ .kind = "node", .cardId = "__group__", .ruleId = "", .active = true };
+    dir.resolve(&ref, try read(m.*, "node_id", ""), try read(m.*, "identity", ""));
+    if (!ref.status.valid() or ref.nodeId.len == 0) return;
+    try m.object.put("node_id", .{ .string = ref.nodeId });
+    if (ref.identity.len != 0) try m.object.put("identity", .{ .string = ref.identity });
+    if (find(nodes, ref.nodeId)) |live_node| {
+        const nm = try read(live_node, "name", "");
+        if (nm.len != 0) try m.object.put("label_snapshot", .{ .string = nm });
+    }
+}
+fn rebindGroups(doc: *Value, dir: refs.Directory, nodes: Value) !void {
+    const gv = doc.object.getPtr("node_groups") orelse return;
+    if (gv.* != .array) return;
+    for (gv.array.items) |*g| {
+        if (g.* != .object) continue;
+        if (g.object.getPtr("members")) |mv| if (mv.* == .array) {
+            for (mv.array.items) |*m| try rebindMember(m, dir, nodes);
+        };
+        if (g.object.getPtr("selected_member")) |sm| if (sm.* == .object) {
+            try rebindMember(sm, dir, nodes);
+        };
+        if (g.object.getPtr("fallback_target")) |ft| if (ft.* == .object and eq(try read(ft.*, "kind", ""), "node")) {
+            try rebindMember(ft, dir, nodes);
         };
     }
 }
@@ -364,6 +392,7 @@ fn project(audit: *Audit, gen: Value, side: Text, in: Value, query: Value) !Proj
     if (query != .null) return .{ .input = gen, .changed = false };
     for (doc.object.getPtr("devices").?.array.items) |*card| try fixOrder(a, card, old, dir);
     try fixOrder(a, doc.object.getPtr("remaining_xray").?, old, dir);
+    try rebindGroups(&doc, dir, nodes);
     try snap.object.put("profiles", doc);
     for (nodes.array.items) |*n| {
         if (profile.number(try required(n.*, "type")) != 10) continue;

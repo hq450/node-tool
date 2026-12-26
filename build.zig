@@ -15,7 +15,6 @@ pub fn build(b: *std.Build) void {
     });
 
     root_module.addCSourceFile(.{ .file = b.path("src/vendor/musl_sha256.c") });
-    root_module.addCSourceFile(.{ .file = b.path("src/vendor/posix_regex.c") });
 
     const exe = b.addExecutable(.{
         .name = "node-tool",

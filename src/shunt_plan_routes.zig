@@ -474,7 +474,7 @@ pub fn compileWithGroups(a: Allocator, profiles: Value, resolved: resolver.Repor
         if (ref.groupId.len > 0) {
             if (grp) |gres| {
                 if (gres.byId(ref.groupId)) |g| {
-                    if (eq(g.strategy, "manual") and g.selectedTag.len > 0) {
+                    if (eq(g.strategy, "manual") and !g.usesBalancer and g.selectedTag.len > 0) {
                         ref.outboundTag = g.selectedTag;
                     }
                 }

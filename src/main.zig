@@ -7,7 +7,7 @@ const shunt_preview = @import("shunt_preview.zig");
 const ip_address = @import("ip_address.zig");
 const dns_joint_classify = @import("dns_joint_classify.zig");
 
-const app_version = "0.1.73";
+const app_version = "0.1.76";
 const webtest_cache_gen_rev = "20261224_anytls_pcs";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";

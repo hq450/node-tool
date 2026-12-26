@@ -19,10 +19,9 @@ const tree_keys = [_]Text{ "rules", "default_target", "outbound_order", "global_
 const member_keys = [_]Text{ "id", "label", "enabled", "match_mode", "ip", "mac", "mac_hint", "ipv6_mode" };
 const device_keys = tree_keys ++ [_]Text{ "id", "enabled", "name", "icon", "mode", "members", "gate", "port_slot" };
 const rule_keys = [_]Text{ "id", "enabled", "name", "match_type", "preset_id", "custom_domains", "custom_ips", "protocol", "network", "port", "target" };
-const group_keys = [_]Text{ "id", "name", "strategy", "source_mode", "members", "pinned_members", "selected_member", "selector", "probe", "fallback_mode", "fallback_target" };
+const group_keys = [_]Text{ "id", "name", "strategy", "members", "selected_member", "probe", "fallback_mode", "fallback_target" };
 const group_member_keys = [_]Text{ "node_id", "identity", "label_snapshot" };
-const group_selector_keys = [_]Text{ "groups", "include_regex", "exclude_regex", "protocols", "max_members" };
-const group_probe_keys = [_]Text{ "url", "interval_sec", "timeout_ms", "sampling" };
+const group_probe_keys = [_]Text{ "url", "connectivity", "interval_sec", "timeout_ms", "sampling", "max_rtt_ms", "tolerance_pct" };
 const protocols = [_]Text{ "bittorrent", "quic", "tls", "http" };
 
 pub const Status = enum { ok, not_initialized, empty, corrupted, future_schema, @"error" };
@@ -233,43 +232,21 @@ const Validator = struct {
         try self.checkUniqueId(g, base, false);
         try self.object(g, base, &group_keys);
         _ = try self.choice(g, base, "strategy", &.{ "failover", "least_ping", "least_load", "round_robin", "manual" });
-        _ = try self.choice(g, base, "source_mode", &.{ "manual", "dynamic" });
         const members = try self.list(g, base, "members", false);
         for (members, 0..) |m, i| {
             try self.groupMember(m, try std.fmt.allocPrint(self.arena, "{s}.members[{d}]", .{ base, i }));
         }
-        const pinned = try self.list(g, base, "pinned_members", false);
-        for (pinned, 0..) |m, i| {
-            try self.groupMember(m, try std.fmt.allocPrint(self.arena, "{s}.pinned_members[{d}]", .{ base, i }));
-        }
         if (g.object.get("selected_member")) |sm| {
             if (sm != .null) try self.groupMember(sm, try self.path(base, "selected_member"));
-        }
-        if (g.object.get("selector")) |sv| {
-            if (sv != .null) {
-                try self.object(sv, try self.path(base, "selector"), &group_selector_keys);
-                const sbase = try self.path(base, "selector");
-                for (try self.list(sv, sbase, "groups", false), 0..) |item, i| {
-                    if (item != .string or !singleLine(item.string))
-                        return self.invalid(sbase, try std.fmt.allocPrint(self.arena, "groups[{d}]", .{i}), "type", "需要单行字符串");
-                }
-                for (try self.list(sv, sbase, "protocols", false), 0..) |item, i| {
-                    if (item != .string or !singleLine(item.string))
-                        return self.invalid(sbase, try std.fmt.allocPrint(self.arena, "protocols[{d}]", .{i}), "type", "需要单行字符串");
-                }
-                _ = try self.text(sv, sbase, "include_regex", false);
-                _ = try self.text(sv, sbase, "exclude_regex", false);
-                if (sv.object.get("max_members")) |mv| {
-                    const n = number(mv) orelse -1;
-                    if (n < 1 or n > 256) return self.invalid(sbase, "max_members", "invalid_range", "成员上限须在 1–256 之间");
-                }
-            }
         }
         if (g.object.get("probe")) |pv| {
             if (pv != .null) {
                 const pbase = try self.path(base, "probe");
                 try self.object(pv, pbase, &group_probe_keys);
                 _ = try self.text(pv, pbase, "url", false);
+                const conn_url = try self.text(pv, pbase, "connectivity", false);
+                if (conn_url.len > 0 and !std.mem.startsWith(u8, conn_url, "http://") and !std.mem.startsWith(u8, conn_url, "https://"))
+                    return self.invalid(pbase, "connectivity", "invalid_url", "断网预检 URL 须以 http:// 或 https:// 开头");
                 if (pv.object.get("interval_sec")) |iv| {
                     const n = number(iv) orelse -1;
                     if (n < 15 or n > 600) return self.invalid(pbase, "interval_sec", "invalid_range", "探测间隔须在 15–600 秒之间");
@@ -281,6 +258,14 @@ const Validator = struct {
                 if (pv.object.get("sampling")) |sv| {
                     const n = number(sv) orelse -1;
                     if (n < 1 or n > 10) return self.invalid(pbase, "sampling", "invalid_range", "采样窗口须在 1–10 之间");
+                }
+                if (pv.object.get("max_rtt_ms")) |mv| {
+                    const n = number(mv) orelse -1;
+                    if (n != 0 and (n < 100 or n > 15000)) return self.invalid(pbase, "max_rtt_ms", "invalid_range", "最大延迟门槛须为 0（不限制）或 100–15000 毫秒");
+                }
+                if (pv.object.get("tolerance_pct")) |tolv| {
+                    const n = number(tolv) orelse -1;
+                    if (n < 0 or n > 100) return self.invalid(pbase, "tolerance_pct", "invalid_range", "最大失败容忍度须在 0–100% 之间");
                 }
             }
         }
@@ -497,13 +482,8 @@ fn normalize(arena: Allocator, root: *Value) !void {
         for (gv.array.items) |*g| {
             try addDefault(g, "name", .{ .string = "" });
             try addDefault(g, "members", .{ .array = std.json.Array.init(arena) });
-            try addDefault(g, "pinned_members", .{ .array = std.json.Array.init(arena) });
             try addDefault(g, "fallback_mode", .{ .string = "first_member" });
             for (g.object.getPtr("members").?.array.items) |*m| {
-                try addDefault(m, "identity", .{ .string = "" });
-                try addDefault(m, "label_snapshot", .{ .string = "" });
-            }
-            for (g.object.getPtr("pinned_members").?.array.items) |*m| {
                 try addDefault(m, "identity", .{ .string = "" });
                 try addDefault(m, "label_snapshot", .{ .string = "" });
             }

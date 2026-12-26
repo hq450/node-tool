@@ -127,6 +127,7 @@ const Projection = struct {
     dynamic: Index = .empty,
     fixed: Index = .empty,
     balancersSig: Text = "",
+    manualOverridesSig: Text = "",
     observatorySig: Text = "",
 
     fn add(self: *Projection, a: Allocator, id: Text, name: Text, body: Value, scope: Scope) !void {
@@ -194,11 +195,23 @@ const Projection = struct {
         const main_tag = if (p.mainOutboundTag.len > 0) p.mainOutboundTag else try std.mem.concat(a, u8, &.{ "proxy", p.mainId });
         const endpoint = result.endpoints.get(main_tag) orelse "";
         var bal_list: std.ArrayList(Text) = .empty;
+        var manual_list: std.ArrayList(Text) = .empty;
         for (p.nodeGroups) |g| {
-            if (!g.active or eq(g.strategy, "manual")) continue;
-            try bal_list.append(a, try auth.hash(a, .{ g.balancerTag, g.strategy, g.selectors, g.fallbackTag }));
+            if (!g.active or !g.usesBalancer) continue;
+            try bal_list.append(a, try auth.hash(a, .{
+                g.balancerTag,
+                g.strategy,
+                g.selectors,
+                g.fallbackTag,
+                if (eq(g.strategy, "least_load")) g.leastLoadMaxRttMs else 0,
+                if (eq(g.strategy, "least_load")) g.leastLoadTolerancePct else 0,
+            }));
+            if (eq(g.strategy, "manual")) {
+                try manual_list.append(a, try auth.hash(a, .{ g.balancerTag, g.selectedTag }));
+            }
         }
         result.balancersSig = try auth.hash(a, bal_list.items);
+        result.manualOverridesSig = try auth.hash(a, manual_list.items);
         result.observatorySig = try auth.hash(a, p.observatory);
         for (result.rows.values()) |*row| {
             row.scope.targets = row.targets.items;
@@ -381,7 +394,7 @@ pub fn compare(a: Allocator, running: *const compiled.Compiled, candidate: *cons
         .chains = !sameMap(l.chains, r.chains),
         .dnsPolicy = !eq(left.capabilities.dnsPlan, right.capabilities.dnsPlan) or left.dnsFilterAAAA != right.dnsFilterAAAA,
         .demandPool = !sameMap(l.dynamic, r.dynamic) or !sameMap(l.fixed, r.fixed),
-        .routing = !sameMap(l.trees, r.trees) or !eq(l.balancersSig, r.balancersSig) or !eq(left.mainOutboundTag, right.mainOutboundTag),
+        .routing = !sameMap(l.trees, r.trees) or !eq(l.balancersSig, r.balancersSig) or !eq(l.manualOverridesSig, r.manualOverridesSig) or !eq(left.mainOutboundTag, right.mainOutboundTag),
         .staticSets = !sameMap(l.fixed, r.fixed),
         .dns = !sameMap(l.dynamic, r.dynamic) or !sameMap(l.ordinary, r.ordinary) or !sameMap(l.regular, r.regular) or
             !eq(left.capabilities.dnsPlan, right.capabilities.dnsPlan) or left.dnsFilterAAAA != right.dnsFilterAAAA or
@@ -435,4 +448,57 @@ pub fn compare(a: Allocator, running: *const compiled.Compiled, candidate: *cons
 
 fn resolverName(name: Text) Text {
     return if (eq(name, "smartdns")) "SmartDNS" else "ChinaDNS-NG";
+}
+
+test "switching selected_member on native manual balancer group is Tier 1 routing only" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base_tpl =
+        \\{{
+        \\  "mainMode": 7, "mainId": "1", "rulesetRev": "r1", "proxyIpv6": false,
+        \\  "capabilities": {{"arch":"aarch64","isLite":false,"ipv6Ready":false,"ipv6Deferred":false,"xtMacV4":true,"xtMacV6":false,"ipsetV6":false,"dnsPlan":"chinadns-ng","dnsGroupsUsed":2,"dnsGroupsMax":20,"supportedSidecars":["tuic","anytls","ssr"],"unsupportedProtocols":[]}},
+        \\  "presets": [],
+        \\  "nodes": [
+        \\    {{"id":"1","type":4,"name":"HK 01","group":"airportA","identity":"id_1"}},
+        \\    {{"id":"2","type":4,"name":"HK 02","group":"airportA","identity":"id_2"}}
+        \\  ],
+        \\  "profiles": {{
+        \\    "version": 2, "rev": {d}, "updated_at": 1,
+        \\    "default_acl_mode": "follow",
+        \\    "default_gate": {{"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":true,"quic_block":true}},
+        \\    "main_target": {{"kind":"group","group_id":"grp_m"}},
+        \\    "node_groups": [
+        \\      {{"id":"grp_m","name":"Manual HK","strategy":"manual",
+        \\       "members":[{{"node_id":"1","identity":"id_1"}},{{"node_id":"2","identity":"id_2"}}],
+        \\       "selected_member":{{"node_id":"{s}","identity":"{s}"}}}}
+        \\    ],
+        \\    "devices": [],
+        \\    "remaining_xray": {{
+        \\      "rules": [], "default_target": {{"kind":"main"}}, "outbound_order": ["main"], "global_ack": false, "global_ack_digest": ""
+        \\    }}
+        \\  }}
+        \\}}
+    ;
+    const raw_l = try std.fmt.allocPrint(a, base_tpl, .{ @as(u32, 1), "1", "id_1" });
+    const raw_r = try std.fmt.allocPrint(a, base_tpl, .{ @as(u32, 2), "2", "id_2" });
+    const snap_l = try std.json.parseFromSliceLeaky(Value, a, raw_l, .{});
+    const snap_r = try std.json.parseFromSliceLeaky(Value, a, raw_r, .{});
+    const cl = switch (try compiled.build(a, snap_l)) {
+        .compiled => |c| c,
+        .failure => return error.TestUnexpectedResult,
+    };
+    const cr = switch (try compiled.build(a, snap_r)) {
+        .compiled => |c| c,
+        .failure => return error.TestUnexpectedResult,
+    };
+    const sl = try auth.stamp(a, snap_l, &cl);
+    const sr = try auth.stamp(a, snap_r, &cr);
+    const diff = try compare(a, &cl, &cr, sl, sr);
+    try std.testing.expectEqual(@as(u8, 1), diff.tier);
+    try std.testing.expect(diff.actions.routing);
+    try std.testing.expect(!diff.actions.balancers);
+    try std.testing.expect(!diff.actions.observatory);
+    try std.testing.expect(!diff.actions.endpoints);
+    try std.testing.expect(!diff.actions.main);
 }

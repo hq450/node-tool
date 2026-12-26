@@ -364,6 +364,96 @@ fn rematerialize(s: Store, prior: j.Ref, doc: Value, entries: Value) !j.Ref {
     return s.generation(try value(s.a, .{ .snapshot = snap, .options = try required(prev, "options") }));
 }
 
+fn updateManualGroupSelection(a: Allocator, doc: Value, gid: Text, sel: Value) !?Value {
+    var cloned = try value(a, doc);
+    const groups = cloned.object.getPtr("node_groups") orelse return null;
+    if (groups.* != .array) return null;
+    for (groups.array.items) |*g| {
+        if (g.* != .object) continue;
+        if (!eq(try ctx.read(g.*, "id", ""), gid)) continue;
+        if (!eq(try ctx.read(g.*, "strategy", ""), "manual")) return null;
+        try g.object.put("selected_member", sel);
+        return cloned;
+    }
+    return null;
+}
+
+fn manualSelect(s: Store, in: Value, original: Archive, head: ?j.Head, w: *Writer) !void {
+    const a = s.a;
+    const prior = head orelse return error.Uninitialized;
+    const gid = try ctx.read(in, "groupId", "");
+    const nid = try ctx.read(in, "nodeId", "");
+    if (gid.len == 0 or !profile.positiveId(nid)) return error.InvalidCandidate;
+
+    const applied_gen = try s.validate(prior.applied);
+    const applied_snap = try required(applied_gen, "snapshot");
+    const nodes_val = try required(applied_snap, "nodes");
+    if (nodes_val != .array) return error.InvalidCandidate;
+    var ident: Text = "";
+    var label: Text = "";
+    var found_node = false;
+    for (nodes_val.array.items) |n| {
+        if (n != .object) continue;
+        if (eq(try ctx.read(n, "id", ""), nid)) {
+            ident = try ctx.read(n, "identity", "");
+            label = try ctx.read(n, "name", "");
+            found_node = true;
+            break;
+        }
+    }
+    if (!found_node) return error.InvalidCandidate;
+    const sel = try value(a, .{ .node_id = nid, .identity = ident, .label_snapshot = label });
+
+    const orig_applied = original.appliedProfiles orelse return error.NoAppliedProfile;
+    const new_applied = (try updateManualGroupSelection(a, orig_applied, gid, sel)) orelse return error.InvalidCandidate;
+
+    // Validate via full plan compilation that nid is an eligible resolved member
+    // of this active balancer-backed manual group (works for manual & dynamic regex groups).
+    var check_snap = try value(a, applied_snap);
+    try check_snap.object.put("profiles", new_applied);
+    const compiled = switch (try @import("shunt_plan.zig").build(a, check_snap)) {
+        .failure => return error.InvalidCandidate,
+        .compiled => |c| c,
+    };
+    if (!compiled.plan.ok or !compiled.plan.routingCompiled) return error.InvalidCandidate;
+    var member_ok = false;
+    for (compiled.plan.nodeGroups) |g| {
+        if (eq(g.id, gid)) {
+            if (g.active and g.usesBalancer and eq(g.strategy, "manual") and eq(g.selectedNodeId, nid)) {
+                member_ok = true;
+            }
+            break;
+        }
+    }
+    if (!member_ok) return error.InvalidCandidate;
+
+    var r = original;
+    var next = prior;
+    next.applied = try rematerialize(s, prior.applied, new_applied, r.appliedCustomPresets.?);
+    r.appliedProfiles = new_applied;
+    if (eq(prior.applied.key, prior.saved.key)) {
+        next.saved = next.applied;
+        r.profiles = new_applied;
+    } else if (try updateManualGroupSelection(a, original.profiles, gid, sel)) |new_saved| {
+        next.saved = try rematerialize(s, prior.saved, new_saved, r.customPresets);
+        r.profiles = new_saved;
+    }
+    r.appliedKey = next.applied.key;
+    r.savedKey = next.saved.key;
+    try s.write("state.json", next);
+    try save(s, r);
+    try j.gc(s, next);
+    return j.reply(w, .{
+        .ok = true,
+        .status = "updated",
+        .groupId = gid,
+        .nodeId = nid,
+        .selectedMember = sel,
+        .savedRev = try revision(r.profiles),
+        .appliedRev = try revision(r.appliedProfiles.?),
+    });
+}
+
 fn normalize(s: Store, in: Value, original: Archive, head: ?j.Head, w: *Writer) !void {
     var r = original;
     try checkBase(in, r);
@@ -457,6 +547,7 @@ fn execute(s: Store, in: Value, op: Text, w: *Writer) !void {
         return respond(w, r, if (eq(op, "save")) "saved" else "discarded", false);
     }
     if (eq(op, "normalize")) return normalize(s, in, r, head, w);
+    if (eq(op, "manual-select")) return manualSelect(s, in, r, head, w);
     if (eq(op, "install")) return respond(w, r, "existing", false);
     return error.InvalidOperation;
 }

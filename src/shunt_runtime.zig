@@ -282,14 +282,30 @@ fn compile(a: Allocator, input: Value, output: Text, bins: Text, dat: Text, writ
             .bytes = try json(a, .{ .ok = true, .mode = "standalone", .planDigest = verified.plan_digest, .rules = @as(usize, 0), .outbounds = @as(usize, 1) }),
         });
     } else {
+        const ManualOverride = struct {
+            groupId: Text,
+            balancerTag: Text,
+            targetTag: Text,
+        };
         var active_balancers: std.ArrayList(Text) = .empty;
+        var manual_overrides: std.ArrayList(ManualOverride) = .empty;
         for (final.nodeGroups) |g| {
-            if (g.active and !eq(g.strategy, "manual")) try active_balancers.append(a, g.balancerTag);
+            if (g.active and g.usesBalancer) {
+                try active_balancers.append(a, g.balancerTag);
+                if (eq(g.strategy, "manual") and g.selectedTag.len > 0) {
+                    try manual_overrides.append(a, .{
+                        .groupId = g.id,
+                        .balancerTag = g.balancerTag,
+                        .targetTag = g.selectedTag,
+                    });
+                }
+            }
         }
         try exports.append(a, .{ .name = "core.json", .bytes = try json(a, .{
             .mode = "xray",
             .observatory = final.observatory.enabled,
             .balancers = active_balancers.items,
+            .manualOverrides = manual_overrides.items,
         }) });
         var cold = try xray.renderVerified(a, verified, try ctx.required(snap, "xrayLists"), .{ .array = rendered });
         cold[2].name = "cold.receipt";

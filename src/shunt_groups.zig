@@ -1,22 +1,24 @@
-//! Phase 2 Node Groups (Virtual Nodes / Native Xray Balancers + Shared BurstObservatory).
-//! Resolves both manual priority lists and dynamic regex selectors against the
-//! immutable node catalog, enforces protocol/member caps, and emits balancer +
-//! observatory projections consumed by shunt_plan, shunt_plan_outbounds,
-//! shunt_xray and shunt_plan_diff.
+//! Virtual Nodes / Native Xray Balancers + Shared BurstObservatory.
+//! Resolves ordered member lists against the immutable node catalog by stable
+//! identity, enforces protocol/member caps, and emits balancer + observatory
+//! projections consumed by shunt_plan, shunt_plan_outbounds, shunt_xray and
+//! shunt_plan_diff.
 const std = @import("std");
 const ctx = @import("shunt_plan_context.zig");
 const profile = @import("shunt_profile.zig");
 const refs = @import("shunt_resolver.zig");
-const regex = @import("shunt_regex.zig");
 const Value = ctx.Value;
 const Text = ctx.Text;
 const Allocator = ctx.Allocator;
 const eq = ctx.eq;
 
-pub const default_probe_url: Text = "https://www.gstatic.com/generate_204";
+pub const default_probe_url: Text = "http://www.gstatic.com/generate_204";
+pub const default_probe_connectivity: Text = "";
 pub const default_probe_interval_sec: u32 = 60;
 pub const default_probe_timeout_ms: u32 = 3000;
 pub const default_probe_sampling: u32 = 3;
+pub const default_least_load_max_rtt_ms: u32 = 3000;
+pub const default_least_load_tolerance_pct: u32 = 25;
 
 pub fn balancerTag(a: Allocator, group_id: Text) !Text {
     return std.mem.concat(a, u8, &.{ "bal_", group_id });
@@ -31,8 +33,8 @@ pub const ResolvedGroup = struct {
     name: Text,
     balancerTag: Text,
     strategy: Text, // failover | least_ping | least_load | round_robin | manual
-    sourceMode: Text, // manual | dynamic
     active: bool,
+    usesBalancer: bool = false,
     memberNodeIds: []const Text,
     memberTags: []const Text,
     selectors: []const Text, // exact "=proxy<id>"
@@ -41,9 +43,12 @@ pub const ResolvedGroup = struct {
     fallbackTag: Text,
     fallbackNodeId: Text = "",
     probeUrl: Text,
+    probeConnectivity: Text = default_probe_connectivity,
     probeIntervalSec: u32,
     probeTimeoutMs: u32,
     probeSampling: u32,
+    leastLoadMaxRttMs: u32 = default_least_load_max_rtt_ms,
+    leastLoadTolerancePct: u32 = default_least_load_tolerance_pct,
     unresolvedCount: usize = 0,
     status: Text, // ok | empty | partial
 };
@@ -52,6 +57,7 @@ pub const Observatory = struct {
     enabled: bool = false,
     subjectSelector: []const Text = &.{},
     destination: Text = default_probe_url,
+    connectivity: Text = default_probe_connectivity,
     intervalSec: u32 = default_probe_interval_sec,
     timeoutMs: u32 = default_probe_timeout_ms,
     sampling: u32 = default_probe_sampling,
@@ -88,11 +94,28 @@ fn protocolName(row: Value) Text {
     };
 }
 
-fn nodeGroupName(row: Value) Text {
-    if (row.object.get("group")) |v| if (v == .string and v.string.len > 0) return v.string;
-    if (row.object.get("_profile_id")) |v| if (v == .string and v.string.len > 0) return v.string;
-    if (row.object.get("_source_scope")) |v| if (v == .string and v.string.len > 0) return v.string;
-    return "";
+const SidecarRef = struct { id: Text, proto: Text };
+
+fn isSidecarProto(proto: Text) bool {
+    return eq(proto, "ssr") or eq(proto, "tuic") or eq(proto, "anytls");
+}
+
+fn nodeSidecarRef(row: Value, nodes_by_id: *const std.StringHashMapUnmanaged(Value), dir: *const refs.Directory) ?SidecarRef {
+    const proto = protocolName(row);
+    if (isSidecarProto(proto)) return .{ .id = ctx.get(row, "id"), .proto = proto };
+    if (eq(proto, "chain")) {
+        const rid = if (row.object.get("chain_relay_id")) |v| (if (v == .string) v.string else "") else "";
+        const rident = if (row.object.get("chain_relay_identity")) |v| (if (v == .string) v.string else "") else "";
+        var ref = refs.Reference{ .cardId = "__group__", .ruleId = "", .kind = "node", .active = true };
+        dir.resolve(&ref, rid, rident);
+        if (ref.status.valid() and ref.nodeId.len > 0) {
+            if (nodes_by_id.get(ref.nodeId)) |rrow| {
+                const rproto = protocolName(rrow);
+                if (isSidecarProto(rproto)) return .{ .id = ref.nodeId, .proto = rproto };
+            }
+        }
+    }
+    return null;
 }
 
 fn nodeEligibleForGroup(row: Value, caps: ctx.Capabilities) bool {
@@ -243,6 +266,8 @@ pub fn resolveAll(
     var active_count: usize = 0;
     var obs_url: Text = default_probe_url;
     var obs_url_set = false;
+    var obs_conn: Text = default_probe_connectivity;
+    var obs_conn_set = false;
     var obs_interval: u32 = default_probe_interval_sec;
     var obs_interval_set = false;
     var obs_timeout: u32 = default_probe_timeout_ms;
@@ -252,7 +277,6 @@ pub fn resolveAll(
         const gid = ctx.get(g, "id");
         const gname = try ctx.read(g, "name", gid);
         const strategy = ctx.get(g, "strategy");
-        const source_mode = ctx.get(g, "source_mode");
         const active = referenced.contains(gid);
         const strat_cap: u32 = if (eq(strategy, "round_robin"))
             @min(limits.maxGroupMembers, limits.maxRoundRobinMembers)
@@ -260,18 +284,29 @@ pub fn resolveAll(
             limits.maxGroupMembers;
         const hard_member_cap: usize = @max(@as(usize, 1), @as(usize, strat_cap));
 
-        // Probe settings
+        // Probe & leastLoad settings
         var p_url: Text = default_probe_url;
+        var p_conn: Text = default_probe_connectivity;
         var p_interval: u32 = default_probe_interval_sec;
         var p_timeout: u32 = default_probe_timeout_ms;
         var p_sampling: u32 = default_probe_sampling;
+        var p_max_rtt: u32 = default_least_load_max_rtt_ms;
+        var p_tolerance_pct: u32 = default_least_load_tolerance_pct;
         if (g.object.get("probe")) |pv| {
             if (pv == .object) {
                 const raw_url = try ctx.read(pv, "url", "");
                 if (raw_url.len > 0) p_url = raw_url;
+                const raw_conn = try ctx.read(pv, "connectivity", "");
+                if (raw_conn.len > 0) p_conn = raw_conn;
                 p_interval = readU32(pv, "interval_sec", default_probe_interval_sec, 15, 600);
                 p_timeout = readU32(pv, "timeout_ms", default_probe_timeout_ms, 500, 15000);
                 p_sampling = readU32(pv, "sampling", default_probe_sampling, 1, 10);
+                if (pv.object.get("max_rtt_ms")) |mv| {
+                    if (profile.number(mv)) |n| {
+                        p_max_rtt = if (n <= 0) 0 else if (n < 100) 100 else if (n > 15000) 15000 else @intCast(n);
+                    }
+                }
+                p_tolerance_pct = readU32(pv, "tolerance_pct", default_least_load_tolerance_pct, 0, 100);
             }
         }
 
@@ -281,101 +316,10 @@ pub fn resolveAll(
         var selectors: std.ArrayList(Text) = .empty;
         var unresolved: usize = 0;
 
-        if (eq(source_mode, "manual")) {
-            if (g.object.get("members")) |mv| {
-                for (mv.array.items) |m| {
-                    if (member_ids.items.len >= hard_member_cap) break;
-                    try appendMemberRef(a, dir, &nodes_by_id, caps, m, &seen, &member_ids, &member_tags, &selectors, &unresolved);
-                }
-            }
-        } else {
-            // Dynamic mode: pinned_members first (strict priority), then regex-filtered catalog nodes up to max_members
-            var max_members: usize = hard_member_cap;
-            var group_filters: []const Value = &.{};
-            var proto_filters: []const Value = &.{};
-            var inc_pat: Text = "";
-            var exc_pat: Text = "";
-            if (g.object.get("selector")) |sv| {
-                if (sv == .object) {
-                    const req_max = readU32(sv, "max_members", @intCast(hard_member_cap), 1, 256);
-                    max_members = @min(@as(usize, req_max), hard_member_cap);
-                    if (sv.object.get("groups")) |gv| if (gv == .array) {
-                        group_filters = gv.array.items;
-                    };
-                    if (sv.object.get("protocols")) |pv| if (pv == .array) {
-                        proto_filters = pv.array.items;
-                    };
-                    inc_pat = try ctx.read(sv, "include_regex", "");
-                    exc_pat = try ctx.read(sv, "exclude_regex", "");
-                }
-            }
-            if (g.object.get("pinned_members")) |pmv| {
-                for (pmv.array.items) |m| {
-                    if (member_ids.items.len >= max_members) break;
-                    try appendMemberRef(a, dir, &nodes_by_id, caps, m, &seen, &member_ids, &member_tags, &selectors, &unresolved);
-                }
-            }
-            var inc_re: ?regex.Compiled = null;
-            defer if (inc_re) |*r| r.deinit();
-            var exc_re: ?regex.Compiled = null;
-            defer if (exc_re) |*r| r.deinit();
-            var regex_ok = true;
-            if (inc_pat.len > 0) {
-                inc_re = regex.Compiled.init(a, inc_pat) catch blk: {
-                    regex_ok = false;
-                    if (active) try log.fail(.{ .code = "invalid_group_regex", .deviceId = gid, .field = "include_regex", .message = "节点分组包含正则语法无效。" }) else try log.warn(.{ .code = "invalid_group_regex", .deviceId = gid, .field = "include_regex", .message = "节点分组包含正则语法无效。" });
-                    break :blk null;
-                };
-            }
-            if (regex_ok and exc_pat.len > 0) {
-                exc_re = regex.Compiled.init(a, exc_pat) catch blk: {
-                    regex_ok = false;
-                    if (active) try log.fail(.{ .code = "invalid_group_regex", .deviceId = gid, .field = "exclude_regex", .message = "节点分组排除正则语法无效。" }) else try log.warn(.{ .code = "invalid_group_regex", .deviceId = gid, .field = "exclude_regex", .message = "节点分组排除正则语法无效。" });
-                    break :blk null;
-                };
-            }
-            if (regex_ok) {
-                for (all_nodes) |row| {
-                    if (member_ids.items.len >= max_members) break;
-                    const nid = ctx.get(row, "id");
-                    if (seen.contains(nid)) continue;
-                    if (!nodeEligibleForGroup(row, caps)) continue;
-                    if (group_filters.len > 0) {
-                        const gn = nodeGroupName(row);
-                        var hit = false;
-                        for (group_filters) |gf| {
-                            if (gf == .string and eq(gf.string, gn)) {
-                                hit = true;
-                                break;
-                            }
-                        }
-                        if (!hit) continue;
-                    }
-                    if (proto_filters.len > 0) {
-                        const pn = protocolName(row);
-                        var hit = false;
-                        for (proto_filters) |pf| {
-                            if (pf == .string and std.ascii.eqlIgnoreCase(pf.string, pn)) {
-                                hit = true;
-                                break;
-                            }
-                        }
-                        if (!hit) continue;
-                    }
-                    const nname = try ctx.read(row, "name", "");
-                    if (inc_re) |*r| {
-                        if (!try r.matches(a, nname)) continue;
-                    }
-                    if (exc_re) |*r| {
-                        if (try r.matches(a, nname)) continue;
-                    }
-                    try seen.put(a, nid, {});
-                    const tag = try std.mem.concat(a, u8, &.{ "proxy", nid });
-                    const sel = try std.mem.concat(a, u8, &.{ "=", tag });
-                    try member_ids.append(a, nid);
-                    try member_tags.append(a, tag);
-                    try selectors.append(a, sel);
-                }
+        if (g.object.get("members")) |mv| {
+            for (mv.array.items) |m| {
+                if (member_ids.items.len >= hard_member_cap) break;
+                try appendMemberRef(a, dir, &nodes_by_id, caps, m, &seen, &member_ids, &member_tags, &selectors, &unresolved);
             }
         }
 
@@ -401,9 +345,37 @@ pub fn resolveAll(
             }
         }
 
+        var seen_sc: std.StringHashMapUnmanaged(void) = .empty;
+        var tuic_cnt: usize = 0;
+        var ssr_cnt: usize = 0;
+        var anytls_cnt: usize = 0;
+        for (member_ids.items) |nid| {
+            if (nodes_by_id.get(nid)) |row| {
+                if (nodeSidecarRef(row, &nodes_by_id, dir)) |sc| {
+                    if (!(try seen_sc.getOrPut(a, sc.id)).found_existing) {
+                        if (eq(sc.proto, "tuic")) tuic_cnt += 1 else if (eq(sc.proto, "ssr")) ssr_cnt += 1 else if (eq(sc.proto, "anytls")) anytls_cnt += 1;
+                    }
+                }
+            }
+        }
+        const sc_total = tuic_cnt + ssr_cnt + anytls_cnt;
+        const sc_procs = tuic_cnt + ssr_cnt + @as(usize, @intFromBool(anytls_cnt > 0));
+        const sidecars_fit = tuic_cnt <= limits.maxTuic and
+            ssr_cnt <= limits.maxSsr and
+            sc_total <= limits.maxSidecars and
+            (limits.maxAnytls == null or anytls_cnt <= limits.maxAnytls.?) and
+            (limits.maxSidecarProcesses == null or sc_procs <= limits.maxSidecarProcesses.?);
+        const is_active = active and member_ids.items.len > 0;
+        const uses_balancer = is_active and (!eq(strategy, "manual") or sidecars_fit);
+
         // Resolve fallbackTag
         const fb_mode = try ctx.read(g, "fallback_mode", "first_member");
-        var fb_tag: Text = if (selected_tag.len > 0) selected_tag else if (member_tags.items.len > 0) member_tags.items[0] else "";
+        var fb_tag: Text = if (!uses_balancer and selected_tag.len > 0)
+            selected_tag
+        else if (member_tags.items.len > 0)
+            member_tags.items[0]
+        else
+            "";
         var fb_node_id: Text = "";
         if (eq(fb_mode, "direct")) {
             fb_tag = "direct";
@@ -435,14 +407,18 @@ pub fn resolveAll(
         }
 
         const btag = try balancerTag(a, gid);
-        const needs_observatory = active and member_ids.items.len > 1 and !eq(strategy, "manual");
-        if (active and member_ids.items.len > 0) {
+        const needs_observatory = uses_balancer and member_ids.items.len > 1;
+        if (is_active) {
             active_count += 1;
             if (needs_observatory) {
                 for (selectors.items) |sel| try obs_tags.put(a, sel, {});
                 if (!obs_url_set) {
                     obs_url = p_url;
                     obs_url_set = true;
+                }
+                if (!obs_conn_set and p_conn.len > 0) {
+                    obs_conn = p_conn;
+                    obs_conn_set = true;
                 }
                 if (!obs_interval_set or p_interval < obs_interval) {
                     obs_interval = p_interval;
@@ -458,8 +434,8 @@ pub fn resolveAll(
             .name = gname,
             .balancerTag = btag,
             .strategy = strategy,
-            .sourceMode = source_mode,
-            .active = active and member_ids.items.len > 0,
+            .active = is_active,
+            .usesBalancer = uses_balancer,
             .memberNodeIds = member_ids.items,
             .memberTags = member_tags.items,
             .selectors = selectors.items,
@@ -468,9 +444,12 @@ pub fn resolveAll(
             .fallbackTag = fb_tag,
             .fallbackNodeId = fb_node_id,
             .probeUrl = p_url,
+            .probeConnectivity = p_conn,
             .probeIntervalSec = p_interval,
             .probeTimeoutMs = p_timeout,
             .probeSampling = p_sampling,
+            .leastLoadMaxRttMs = p_max_rtt,
+            .leastLoadTolerancePct = p_tolerance_pct,
             .unresolvedCount = unresolved,
             .status = status,
         });
@@ -498,7 +477,7 @@ pub fn resolveAll(
             };
             if (found_main) |fg| {
                 if (fg.active) {
-                    main_out = if (eq(fg.strategy, "manual") and fg.selectedTag.len > 0) fg.selectedTag else fg.balancerTag;
+                    main_out = if (fg.usesBalancer) fg.balancerTag else if (eq(fg.strategy, "manual") and fg.selectedTag.len > 0) fg.selectedTag else fg.balancerTag;
                 }
             } else {
                 try log.fail(.{ .code = "main_group_missing", .deviceId = main_gid, .message = "全局主出口绑定的节点分组不存在。" });
@@ -516,6 +495,7 @@ pub fn resolveAll(
             .enabled = active_count > 0 and sel_keys.len > 0,
             .subjectSelector = sel_keys,
             .destination = obs_url,
+            .connectivity = obs_conn,
             .intervalSec = obs_interval,
             .timeoutMs = obs_timeout,
             .sampling = obs_sampling,
@@ -523,7 +503,7 @@ pub fn resolveAll(
     };
 }
 
-test "resolveAll builds manual failover, dynamic regex groups, shared observatory pool, and rejects naive" {
+test "resolveAll builds ordered failover/least_load groups, shared observatory pool, and skips naive" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -536,7 +516,6 @@ test "resolveAll builds manual failover, dynamic regex groups, shared observator
         \\    {"id":"1","type":4,"name":"🇺🇸 US Main","group":"self","identity":"id_1"},
         \\    {"id":"2","type":8,"name":"🇺🇸 US Backup","group":"self","identity":"id_2"},
         \\    {"id":"3","type":4,"name":"🇭🇰 Hong Kong 01","group":"airportA","identity":"id_3"},
-        \\    {"id":"4","type":4,"name":"🇭🇰 香港 02 剩余流量","group":"airportA","identity":"id_4"},
         \\    {"id":"5","type":5,"name":"🇭🇰 HK 03","group":"airportA","identity":"id_5"},
         \\    {"id":"6","type":6,"name":"🇭🇰 HK Naive","group":"airportA","identity":"id_6"}
         \\  ],
@@ -546,15 +525,14 @@ test "resolveAll builds manual failover, dynamic regex groups, shared observator
         \\    "default_gate": {"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":true,"quic_block":true},
         \\    "main_target": {"kind":"group","group_id":"grp_us_ai"},
         \\    "node_groups": [
-        \\      {"id":"grp_us_ai","name":"US AI","strategy":"failover","source_mode":"manual",
+        \\      {"id":"grp_us_ai","name":"US AI","strategy":"failover",
         \\       "members":[{"node_id":"2","identity":"id_2"},{"node_id":"1","identity":"id_1"}],
         \\       "probe":{"url":"https://www.gstatic.com/generate_204","interval_sec":45,"timeout_ms":2500,"sampling":3},
         \\       "fallback_mode":"first_member"},
-        \\      {"id":"grp_hk","name":"HK Auto","strategy":"least_load","source_mode":"dynamic",
-        \\       "pinned_members":[{"node_id":"2","identity":"id_2"}],
-        \\       "selector":{"groups":["airportA"],"include_regex":"(香港|HK|Hong\\s*Kong)","exclude_regex":"(剩余|过期)","protocols":[],"max_members":8},
+        \\      {"id":"grp_hk","name":"HK Auto","strategy":"least_load",
+        \\       "members":[{"node_id":"2","identity":"id_2"},{"node_id":"3","identity":"id_3"},{"node_id":"5","identity":"id_5"},{"node_id":"6","identity":"id_6"}],
         \\       "probe":{"interval_sec":60,"timeout_ms":3000,"sampling":3}},
-        \\      {"id":"grp_idle","name":"Unused","strategy":"round_robin","source_mode":"manual",
+        \\      {"id":"grp_idle","name":"Unused","strategy":"round_robin",
         \\       "members":[{"node_id":"5","identity":"id_5"}]}
         \\    ],
         \\    "devices": [],
@@ -579,7 +557,7 @@ test "resolveAll builds manual failover, dynamic regex groups, shared observator
     try std.testing.expectEqualStrings("group", res.mainTargetKind);
     try std.testing.expectEqualStrings("bal_grp_us_ai", res.mainOutboundTag);
 
-    // grp_us_ai preserves strict manual priority order: proxy2 then proxy1
+    // grp_us_ai preserves strict member priority order: proxy2 then proxy1
     const g0 = res.byId("grp_us_ai").?;
     try std.testing.expect(g0.active);
     try std.testing.expectEqual(@as(usize, 2), g0.selectors.len);
@@ -587,13 +565,14 @@ test "resolveAll builds manual failover, dynamic regex groups, shared observator
     try std.testing.expectEqualStrings("=proxy1", g0.selectors[1]);
     try std.testing.expectEqualStrings("proxy2", g0.fallbackTag);
 
-    // grp_hk: pinned proxy2 first, then dynamic HK matches (proxy3, proxy5); excludes proxy4 (剩余) and proxy6 (naive)
+    // grp_hk keeps proxy2, proxy3, proxy5 and skips unsupported naive proxy6
     const g1 = res.byId("grp_hk").?;
     try std.testing.expect(g1.active);
     try std.testing.expectEqual(@as(usize, 3), g1.memberNodeIds.len);
     try std.testing.expectEqualStrings("2", g1.memberNodeIds[0]);
     try std.testing.expectEqualStrings("3", g1.memberNodeIds[1]);
     try std.testing.expectEqualStrings("5", g1.memberNodeIds[2]);
+    try std.testing.expectEqual(@as(usize, 1), g1.unresolvedCount);
 
     // grp_idle is unreferenced -> inactive
     const g2 = res.byId("grp_idle").?;
@@ -605,7 +584,7 @@ test "resolveAll builds manual failover, dynamic regex groups, shared observator
     try std.testing.expectEqual(@as(u32, 45), res.observatory.intervalSec);
 }
 
-test "resolveAll supports manual strategy selected_member and skips observatory for manual or single-member groups" {
+test "resolveAll compiles quota-fitting manual group as balancer with observatory, while overflowing sidecar manual stays direct" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -613,11 +592,14 @@ test "resolveAll supports manual strategy selected_member and skips observatory 
         \\{
         \\  "mainMode": 7, "mainId": "1", "rulesetRev": "r1", "proxyIpv6": false,
         \\  "capabilities": {"arch":"aarch64","isLite":false,"ipv6Ready":false,"ipv6Deferred":false,"xtMacV4":true,"xtMacV6":false,"ipsetV6":false,"dnsPlan":"chinadns-ng","dnsGroupsUsed":2,"dnsGroupsMax":20,"supportedSidecars":["tuic","anytls","ssr"],"unsupportedProtocols":[]},
-        \\  "presets": [{"id":"ai","site":["ai"],"ip":[]}],
+        \\  "presets": [{"id":"ai","site":["ai"],"ip":[]},{"id":"google","site":["google"],"ip":[]}],
         \\  "nodes": [
         \\    {"id":"1","type":4,"name":"US 01","group":"self","identity":"id_1"},
-        \\    {"id":"2","type":8,"name":"JP 01","group":"self","identity":"id_2"},
-        \\    {"id":"3","type":4,"name":"SG 01","group":"self","identity":"id_3"}
+        \\    {"id":"2","type":9,"name":"JP AnyTLS","group":"self","identity":"id_2"},
+        \\    {"id":"3","type":4,"name":"SG 01","group":"self","identity":"id_3"},
+        \\    {"id":"4","type":7,"name":"TUIC 01","group":"self","identity":"id_4"},
+        \\    {"id":"5","type":7,"name":"TUIC 02","group":"self","identity":"id_5"},
+        \\    {"id":"6","type":7,"name":"TUIC 03","group":"self","identity":"id_6"}
         \\  ],
         \\  "profiles": {
         \\    "version": 2, "rev": 1, "updated_at": 1,
@@ -625,16 +607,22 @@ test "resolveAll supports manual strategy selected_member and skips observatory 
         \\    "default_gate": {"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":true,"quic_block":true},
         \\    "main_target": {"kind":"group","group_id":"grp_manual"},
         \\    "node_groups": [
-        \\      {"id":"grp_manual","name":"Manual Pick","strategy":"manual","source_mode":"manual",
+        \\      {"id":"grp_manual","name":"Manual Pick","strategy":"manual",
         \\       "members":[{"node_id":"1","identity":"id_1"},{"node_id":"2","identity":"id_2"}],
         \\       "selected_member":{"node_id":"2","identity":"id_2"}},
-        \\      {"id":"grp_single","name":"Single Failover","strategy":"failover","source_mode":"manual",
+        \\      {"id":"grp_manual_sc","name":"Manual Sidecar Overflow","strategy":"manual",
+        \\       "members":[{"node_id":"4","identity":"id_4"},{"node_id":"5","identity":"id_5"},{"node_id":"6","identity":"id_6"}],
+        \\       "selected_member":{"node_id":"5","identity":"id_5"}},
+        \\      {"id":"grp_single","name":"Single Failover","strategy":"failover",
         \\       "members":[{"node_id":"3","identity":"id_3"}]}
         \\    ],
         \\    "devices": [],
         \\    "remaining_xray": {
-        \\      "rules": [{"id":"r1","enabled":true,"name":"AI","match_type":"preset","preset_id":"ai","network":"tcp,udp","port":"","target":{"kind":"group","group_id":"grp_single"}}],
-        \\      "default_target": {"kind":"main"}, "outbound_order": ["group:grp_single","main"], "global_ack": false, "global_ack_digest": ""
+        \\      "rules": [
+        \\        {"id":"r1","enabled":true,"name":"AI","match_type":"preset","preset_id":"ai","network":"tcp,udp","port":"","target":{"kind":"group","group_id":"grp_single"}},
+        \\        {"id":"r2","enabled":true,"name":"Google","match_type":"preset","preset_id":"google","network":"tcp,udp","port":"","target":{"kind":"group","group_id":"grp_manual_sc"}}
+        \\      ],
+        \\      "default_target": {"kind":"main"}, "outbound_order": ["group:grp_single","group:grp_manual_sc","main"], "global_ack": false, "global_ack_digest": ""
         \\    }
         \\  }
         \\}
@@ -649,16 +637,21 @@ test "resolveAll supports manual strategy selected_member and skips observatory 
     var log = ctx.Log{ .arena = a };
     const res = try resolveAll(a, input, doc, 7, caps, limits, &dir, &log);
     try std.testing.expectEqual(@as(usize, 0), log.errors.items.len);
-    try std.testing.expectEqual(@as(usize, 2), res.activeCount);
-    // manual strategy resolves directly to selectedTag for mainOutboundTag
-    try std.testing.expectEqualStrings("proxy2", res.mainOutboundTag);
+    try std.testing.expectEqual(@as(usize, 3), res.activeCount);
+    try std.testing.expectEqualStrings("bal_grp_manual", res.mainOutboundTag);
     const gm = res.byId("grp_manual").?;
+    try std.testing.expect(gm.usesBalancer);
     try std.testing.expectEqualStrings("2", gm.selectedNodeId);
     try std.testing.expectEqualStrings("proxy2", gm.selectedTag);
-    try std.testing.expectEqualStrings("proxy2", gm.fallbackTag);
-    // Neither manual group nor 1-member failover group enables burstObservatory
-    try std.testing.expect(!res.observatory.enabled);
-    try std.testing.expectEqual(@as(usize, 0), res.observatory.subjectSelector.len);
+    try std.testing.expectEqualStrings("proxy1", gm.fallbackTag);
+    const gsc = res.byId("grp_manual_sc").?;
+    try std.testing.expect(!gsc.usesBalancer);
+    try std.testing.expectEqualStrings("5", gsc.selectedNodeId);
+    try std.testing.expectEqualStrings("proxy5", gsc.selectedTag);
+    try std.testing.expect(res.observatory.enabled);
+    try std.testing.expectEqual(@as(usize, 2), res.observatory.subjectSelector.len);
+    try std.testing.expectEqualStrings("=proxy1", res.observatory.subjectSelector[0]);
+    try std.testing.expectEqualStrings("=proxy2", res.observatory.subjectSelector[1]);
 }
 
 test "per-strategy member cap: round_robin conservative vs single-exit large pool" {
@@ -668,12 +661,19 @@ test "per-strategy member cap: round_robin conservative vs single-exit large poo
 
     // Build 80 native SS nodes on 32-bit arm (maxGroupMembers=64, maxRoundRobinMembers=12)
     var nodes_buf = std.ArrayList(u8).empty;
+    var members_buf = std.ArrayList(u8).empty;
     try nodes_buf.appendSlice(a, "[");
+    try members_buf.appendSlice(a, "[");
     for (1..81) |i| {
-        if (i > 1) try nodes_buf.appendSlice(a, ",");
+        if (i > 1) {
+            try nodes_buf.appendSlice(a, ",");
+            try members_buf.appendSlice(a, ",");
+        }
         try nodes_buf.writer(a).print("{{\"id\":\"{d}\",\"identity\":\"id_{d}\",\"name\":\"HK-{d}\",\"type\":0,\"group\":\"airportA\",\"server\":\"1.1.1.1\",\"port\":\"443\"}}", .{ i, i, i });
+        try members_buf.writer(a).print("{{\"node_id\":\"{d}\",\"identity\":\"id_{d}\"}}", .{ i, i });
     }
     try nodes_buf.appendSlice(a, "]");
+    try members_buf.appendSlice(a, "]");
 
     const raw_input = try std.fmt.allocPrint(a,
         \\{{
@@ -686,8 +686,8 @@ test "per-strategy member cap: round_robin conservative vs single-exit large poo
         \\    "default_acl_mode": "follow",
         \\    "default_gate": {{"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":true,"quic_block":true}},
         \\    "node_groups": [
-        \\      {{"id":"grp_big","name":"BigPool","strategy":"least_load","source_mode":"dynamic","selector":{{"groups":["airportA"],"include_regex":"","exclude_regex":"","protocols":[],"max_members":80}}}},
-        \\      {{"id":"grp_rr","name":"RRPool","strategy":"round_robin","source_mode":"dynamic","selector":{{"groups":["airportA"],"include_regex":"","exclude_regex":"","protocols":[],"max_members":80}}}}
+        \\      {{"id":"grp_big","name":"BigPool","strategy":"least_load","members":{s}}},
+        \\      {{"id":"grp_rr","name":"RRPool","strategy":"round_robin","members":{s}}}
         \\    ],
         \\    "devices": [],
         \\    "remaining_xray": {{
@@ -699,7 +699,7 @@ test "per-strategy member cap: round_robin conservative vs single-exit large poo
         \\    }}
         \\  }}
         \\}}
-    , .{nodes_buf.items});
+    , .{ nodes_buf.items, members_buf.items, members_buf.items });
 
     const input = try std.json.parseFromSliceLeaky(Value, a, raw_input, .{});
     const checked = try profile.validateValue(a, input.object.get("profiles").?);
