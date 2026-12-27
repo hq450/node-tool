@@ -7,7 +7,7 @@ const shunt_preview = @import("shunt_preview.zig");
 const ip_address = @import("ip_address.zig");
 const dns_joint_classify = @import("dns_joint_classify.zig");
 
-const app_version = "0.1.76";
+const app_version = "0.1.77";
 const webtest_cache_gen_rev = "20261224_anytls_pcs";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -1377,14 +1377,7 @@ fn runExportSources(allocator: std.mem.Allocator, nodes: []const NodeRecord, que
     const meta_path = query.meta_path orelse return error.InvalidArguments;
     const format = try resolveExportSourcesFormat(query.format);
 
-    std.fs.cwd().makePath(output_dir) catch |err| {
-        if (std.fs.cwd().openDir(output_dir, .{})) |opened_dir| {
-            var dir = opened_dir;
-            dir.close();
-        } else |_| {
-            return err;
-        }
-    };
+    try ensureDirExistsCompat(output_dir);
 
     var buckets = std.ArrayList(SourceExportBucket){};
     defer {
@@ -4212,14 +4205,37 @@ fn ensureCleanDir(path: []const u8) !void {
 }
 
 fn ensureDirExistsCompat(path: []const u8) !void {
-    std.fs.cwd().makePath(path) catch |err| {
-        if (std.fs.cwd().openDir(path, .{})) |opened_dir| {
-            var dir = opened_dir;
-            dir.close();
-        } else |_| {
-            return err;
+    if (path.len == 0) return error.BadPathName;
+    // Fast path: existing directory check via openat(O_DIRECTORY), avoiding Zig Dir.makePath -> statFile -> statx (syscall 291),
+    // which is unsupported on Linux < 4.11 (e.g. RT-AC86U 4.1.27, RT-AX86U 4.1.52, RT-AC88U 2.6.36).
+    if (std.fs.cwd().openDir(path, .{})) |opened_dir| {
+        var dir = opened_dir;
+        dir.close();
+        return;
+    } else |open_err| switch (open_err) {
+        error.FileNotFound, error.NotDir => {},
+        else => return open_err,
+    }
+
+    var end: usize = 0;
+    if (path[0] == '/') {
+        while (end < path.len and path[end] == '/') : (end += 1) {}
+        if (end == path.len) return;
+    }
+    while (end < path.len) {
+        while (end < path.len and path[end] != '/') : (end += 1) {}
+        const prefix = path[0..end];
+        if (prefix.len > 0) {
+            std.fs.cwd().makeDir(prefix) catch |err| switch (err) {
+                error.PathAlreadyExists => {
+                    var dir = try std.fs.cwd().openDir(prefix, .{});
+                    dir.close();
+                },
+                else => return err,
+            };
         }
-    };
+        while (end < path.len and path[end] == '/') : (end += 1) {}
+    }
 }
 
 fn replaceDirAtomic(target: []const u8, tmp_dir: []const u8, old_dir: []const u8) !void {
@@ -11850,6 +11866,30 @@ test "effectiveEndpointValue resolves protocol-specific server and port fields f
     const compact_ep = effectiveEndpointValue(a, compact_hy2);
     try std.testing.expectEqualStrings("compact.example.org", compact_ep.server);
     try std.testing.expectEqualStrings("443", compact_ep.port);
+}
+
+test "ensureDirExistsCompat creates nested dirs without statx and rejects regular files" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const a = std.testing.allocator;
+    const base = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(base);
+
+    const nested = try std.fmt.allocPrint(a, "{s}/level1/level2/level3/", .{base});
+    defer a.free(nested);
+    try ensureDirExistsCompat(nested);
+    // Calling again on an already-existing nested directory must succeed via openDir fast path.
+    try ensureDirExistsCompat(nested);
+
+    const file_path = try std.fmt.allocPrint(a, "{s}/regular_file", .{base});
+    defer a.free(file_path);
+    try writeFileAtomic(file_path, "ok");
+    try std.testing.expectError(error.NotDir, ensureDirExistsCompat(file_path));
+
+    const under_file = try std.fmt.allocPrint(a, "{s}/regular_file/child", .{base});
+    defer a.free(under_file);
+    try std.testing.expectError(error.NotDir, ensureDirExistsCompat(under_file));
 }
 
 test {
