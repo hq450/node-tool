@@ -211,7 +211,7 @@ fn objEqualIgnoring(a: std.json.ObjectMap, b: std.json.ObjectMap, skip: []const 
 }
 
 fn fixedEqual(old_obj: std.json.ObjectMap, cand_obj: std.json.ObjectMap) bool {
-    if (!objEqualIgnoring(old_obj, cand_obj, &.{ "outbounds", "routing" })) return false;
+    if (!objEqualIgnoring(old_obj, cand_obj, &.{ "outbounds", "routing", "burstObservatory" })) return false;
     const old_r = old_obj.get("routing");
     const cand_r = cand_obj.get("routing");
     if (old_r == null and cand_r == null) return true;
@@ -703,7 +703,9 @@ pub fn run(allocator: Allocator, opts: Options) !void {
     } else {
         const old_bal = old_routing.object.get("balancers") orelse Value.null;
         const cand_bal = cand_routing.object.get("balancers") orelse Value.null;
-        if (main_rules.items.len == 0 and jsonEqual(cand_bal, old_bal)) return error.ColdRequired;
+        const old_bo_chk = old_doc.object.get("burstObservatory") orelse Value.null;
+        const cand_bo_chk = cand_doc.object.get("burstObservatory") orelse Value.null;
+        if (main_rules.items.len == 0 and jsonEqual(cand_bal, old_bal) and jsonEqual(cand_bo_chk, old_bo_chk)) return error.ColdRequired;
         for (old_rules) |r| {
             if (r == .object) {
                 const rt = strFieldOrEmpty(r.object, "ruleTag");
@@ -743,6 +745,11 @@ pub fn run(allocator: Allocator, opts: Options) !void {
     var next_doc_obj = try cloneObject(a, old_doc.object);
     try next_doc_obj.put("routing", .{ .object = next_routing_obj });
     try next_doc_obj.put("outbounds", .{ .array = std.json.Array{ .items = next_obs.items, .capacity = next_obs.capacity, .allocator = a } });
+    if (cand_doc.object.get("burstObservatory")) |cand_bo| {
+        try next_doc_obj.put("burstObservatory", cand_bo);
+    } else {
+        _ = next_doc_obj.orderedRemove("burstObservatory");
+    }
     const next_doc = Value{ .object = next_doc_obj };
 
     // 7. Retirement planning on next.json
@@ -862,64 +869,9 @@ pub fn run(allocator: Allocator, opts: Options) !void {
     const post_checks = try renderRouteChecksAlloc(a, final_doc);
     if (pre_checks.len == 0 or post_checks.len == 0) return error.ColdRequired;
 
-    // 9. Probe tags (missing minus relay-only skip_tags)
-    var probe_tags = std.ArrayList(Text){};
-    var skip_tags = std.ArrayList(Text){};
-    for (missing_tags.items) |t| {
-        var in_rules_or_bal = false;
-        for (next_rules.items) |r| {
-            if (r == .object and eq(strFieldOrEmpty(r.object, "outboundTag"), t)) {
-                in_rules_or_bal = true;
-                break;
-            }
-        }
-        if (!in_rules_or_bal) {
-            if (next_routing_obj.get("balancers")) |bv| {
-                if (bv == .array) {
-                    for (bv.array.items) |b| {
-                        if (b != .object) continue;
-                        if (eq(strFieldOrEmpty(b.object, "fallbackTag"), t)) {
-                            in_rules_or_bal = true;
-                            break;
-                        }
-                        if (b.object.get("selector")) |sv| {
-                            if (sv == .array) {
-                                for (sv.array.items) |si| {
-                                    if (si == .string and eq(stripEqPrefix(si.string), t)) {
-                                        in_rules_or_bal = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if (in_rules_or_bal) break;
-                    }
-                }
-            }
-        }
-        var dep_by_added = false;
-        if (!in_rules_or_bal) {
-            for (next_obs.items) |ob| {
-                const ct = strField(ob.object, "tag").?;
-                if (!hasText(missing_tags.items, ct)) continue;
-                var ebuf: [2]Text = undefined;
-                for (outboundEdges(ob.object, &ebuf)) |d| {
-                    if (eq(d, t)) {
-                        dep_by_added = true;
-                        break;
-                    }
-                }
-                if (dep_by_added) break;
-            }
-        }
-        if (!in_rules_or_bal and dep_by_added) {
-            try skip_tags.append(a, t);
-        } else {
-            try probe_tags.append(a, t);
-        }
-    }
-
-    // 10. Extract socks_port and main_tag for meta.env
+    // 9. Extract socks_port, main_tag, observatory diff and probe_tags.
+    // Only probe a newly-added direct single main outbound (never rule-only
+    // outbounds or virtual node members, which burstObservatory probes asynchronously).
     var socks_port: i64 = 0;
     var socks_count: usize = 0;
     if (old_doc.object.get("inbounds")) |iv| {
@@ -948,6 +900,39 @@ pub fn run(allocator: Allocator, opts: Options) !void {
                 main_tag = ot;
                 break;
             }
+        }
+    }
+
+    var probe_tags = std.ArrayList(Text){};
+    var skip_tags = std.ArrayList(Text){};
+    for (missing_tags.items) |t| {
+        if (main_tag.len > 0 and eq(t, main_tag)) {
+            try probe_tags.append(a, t);
+        } else {
+            var dep_by_added = false;
+            for (next_obs.items) |ob| {
+                const ct = strField(ob.object, "tag").?;
+                if (!hasText(missing_tags.items, ct)) continue;
+                var ebuf: [2]Text = undefined;
+                for (outboundEdges(ob.object, &ebuf)) |d| {
+                    if (eq(d, t)) {
+                        dep_by_added = true;
+                        break;
+                    }
+                }
+                if (dep_by_added) break;
+            }
+            if (dep_by_added) try skip_tags.append(a, t);
+        }
+    }
+
+    const old_bo_val = old_doc.object.get("burstObservatory") orelse Value.null;
+    const cand_bo_val = cand_doc.object.get("burstObservatory") orelse Value.null;
+    const obs_changed = !jsonEqual(old_bo_val, cand_bo_val);
+    var obs_active = false;
+    if (cand_bo_val == .object) {
+        if (cand_bo_val.object.get("subjectSelector")) |sv| {
+            if (sv == .array and sv.array.items.len > 0) obs_active = true;
         }
     }
 
@@ -986,12 +971,14 @@ pub fn run(allocator: Allocator, opts: Options) !void {
         try writeJsonFile(a, out_dir, "rep.add.json", .{ .object = rep_obj });
     }
 
-    const meta = try std.fmt.allocPrint(a, "hot_socks_port={d}\nhot_main_tag={s}\nhot_added_count={d}\nhot_replaced_count={d}\nhot_retire_count={d}\n", .{
+    const meta = try std.fmt.allocPrint(a, "hot_socks_port={d}\nhot_main_tag={s}\nhot_added_count={d}\nhot_replaced_count={d}\nhot_retire_count={d}\nhot_obs_changed={d}\nhot_obs_active={d}\n", .{
         socks_port,
         main_tag,
         missing_tags.items.len,
         replaced_tags.items.len,
         retire_tags.items.len,
+        @as(u8, if (obs_changed) 1 else 0),
+        @as(u8, if (obs_active) 1 else 0),
     });
     try writeFile(out_dir, "meta.env", meta);
 }
@@ -1060,4 +1047,69 @@ test "shunt_hot plans Tier 2 main switch, chain skip_tags, replacement cascade a
     const post = try readFileAlloc(a, try std.fs.path.join(a, &.{ out_p, "post" }), 4096);
     try std.testing.expect(std.mem.indexOf(u8, post, "socks-in|tcp|80||||proxy3\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, post, "redir-in|tcp|443|example.com|||proxy3\n") != null);
+}
+
+test "shunt_hot supports node to vnode observatory hot-update and skips blocking curl on rule/vnode outbounds" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realpathAlloc(a, ".");
+
+    const old_json =
+        \\{"api":{"tag":"api","services":["StatsService","HandlerService","RoutingService","ObservatoryService"]},
+        \\ "burstObservatory":{"subjectSelector":[],"pingConfig":{"destination":"https://www.gstatic.com/generate_204","interval":"60s","sampling":3,"timeout":"3000ms","httpMethod":"HEAD"}},
+        \\ "inbounds":[{"tag":"socks-in","protocol":"socks","port":23456}],
+        \\ "outbounds":[
+        \\   {"tag":"direct","protocol":"freedom"},
+        \\   {"tag":"proxy1","protocol":"vless","settings":{"address":"1.1.1.1"}}
+        \\ ],
+        \\ "routing":{"rules":[
+        \\   {"type":"field","ruleTag":"fss_socks_in","inboundTag":["socks-in"],"outboundTag":"proxy1"},
+        \\   {"type":"field","ruleTag":"fss_current_main","inboundTag":["redir-in"],"outboundTag":"proxy1"}
+        \\ ]}}
+    ;
+    const cand_json =
+        \\{"api":{"tag":"api","services":["StatsService","HandlerService","RoutingService","ObservatoryService"]},
+        \\ "burstObservatory":{"subjectSelector":["=proxy2","=proxy3"],"pingConfig":{"destination":"https://www.gstatic.com/generate_204","interval":"60s","sampling":3,"timeout":"3000ms","httpMethod":"HEAD"}},
+        \\ "inbounds":[{"tag":"socks-in","protocol":"socks","port":23456}],
+        \\ "outbounds":[
+        \\   {"tag":"direct","protocol":"freedom"},
+        \\   {"tag":"proxy2","protocol":"vless","settings":{"address":"2.2.2.2"}},
+        \\   {"tag":"proxy3","protocol":"vless","settings":{"address":"3.3.3.3"}}
+        \\ ],
+        \\ "routing":{"balancers":[{"tag":"bal_grp1","selector":["=proxy2","=proxy3"],"fallbackTag":"proxy2","strategy":{"type":"leastLoad"}}],
+        \\ "rules":[
+        \\   {"type":"field","ruleTag":"fss_socks_in","inboundTag":["socks-in"],"balancerTag":"bal_grp1"},
+        \\   {"type":"field","ruleTag":"fss_current_main","inboundTag":["redir-in"],"balancerTag":"bal_grp1"}
+        \\ ]}}
+    ;
+    try writeFile(tmp.dir, "old.json", old_json);
+    try writeFile(tmp.dir, "cand.json", cand_json);
+    try writeFile(tmp.dir, "live.tags", "direct\nproxy1\napi\n");
+    try tmp.dir.makeDir("out");
+
+    const out_p = try std.fs.path.join(a, &.{ dir_path, "out" });
+    try run(a, .{
+        .old_path = try std.fs.path.join(a, &.{ dir_path, "old.json" }),
+        .candidate_path = try std.fs.path.join(a, &.{ dir_path, "cand.json" }),
+        .live_tags_path = try std.fs.path.join(a, &.{ dir_path, "live.tags" }),
+        .managed_core = "100:200",
+        .out_dir = out_p,
+    });
+
+    const probe_tags = try readFileAlloc(a, try std.fs.path.join(a, &.{ out_p, "probe.tags" }), 4096);
+    try std.testing.expectEqualStrings("", probe_tags);
+
+    const retire = try readFileAlloc(a, try std.fs.path.join(a, &.{ out_p, "retire" }), 4096);
+    try std.testing.expectEqualStrings("proxy1\n", retire);
+
+    const meta = try readFileAlloc(a, try std.fs.path.join(a, &.{ out_p, "meta.env" }), 4096);
+    try std.testing.expect(std.mem.indexOf(u8, meta, "hot_obs_changed=1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, meta, "hot_obs_active=1\n") != null);
+
+    const final_json = try readFileAlloc(a, try std.fs.path.join(a, &.{ out_p, "final.json" }), 8192);
+    try std.testing.expect(std.mem.indexOf(u8, final_json, "\"=proxy2\"") != null);
 }

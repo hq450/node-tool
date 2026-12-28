@@ -59,9 +59,9 @@ pub const Actions = struct {
     dns: bool = false,
 
     fn tier(self: Actions, cold_tier: bool) u8 {
-        if (cold_tier or self.listeners or self.setLayout or self.observatory or self.balancers) return 4;
+        if (cold_tier or self.listeners or self.setLayout) return 4;
         if (self.dns) return 3;
-        if (self.firewall or self.staticSets or self.endpoints or self.replaced or self.main or self.sidecars or self.chains) return 2;
+        if (self.firewall or self.staticSets or self.endpoints or self.replaced or self.main or self.sidecars or self.chains or self.observatory or self.balancers) return 2;
         return if (self.routing) 1 else 0;
     }
 };
@@ -408,7 +408,7 @@ pub fn compare(a: Allocator, running: *const compiled.Compiled, candidate: *cons
         .chains = !sameMap(l.chains, r.chains),
         .dnsPolicy = !eq(left.capabilities.dnsPlan, right.capabilities.dnsPlan) or left.dnsFilterAAAA != right.dnsFilterAAAA,
         .demandPool = !sameMap(l.dynamic, r.dynamic) or !sameMap(l.fixed, r.fixed),
-        .routing = !sameMap(l.trees, r.trees) or !eq(l.balancersSig, r.balancersSig) or !eq(l.manualOverridesSig, r.manualOverridesSig) or !eq(left.mainOutboundTag, right.mainOutboundTag),
+        .routing = !sameMap(l.trees, r.trees) or !eq(l.balancersSig, r.balancersSig) or !eq(l.manualOverridesSig, r.manualOverridesSig) or !eq(l.observatorySig, r.observatorySig) or !eq(left.mainOutboundTag, right.mainOutboundTag),
         .staticSets = !sameMap(l.fixed, r.fixed),
         .dns = !sameMap(l.dynamic, r.dynamic) or !sameMap(l.ordinary, r.ordinary) or !sameMap(l.regular, r.regular) or
             !eq(left.capabilities.dnsPlan, right.capabilities.dnsPlan) or left.dnsFilterAAAA != right.dnsFilterAAAA or
@@ -437,8 +437,10 @@ pub fn compare(a: Allocator, running: *const compiled.Compiled, candidate: *cons
     const mode_changed = left.mainMode != right.mainMode;
     const uses_xray_left = left.mainMode == 7 or left.resources.xrayCards > 0 or left.activeGroups > 0;
     const uses_xray_right = right.mainMode == 7 or right.resources.xrayCards > 0 or right.activeGroups > 0;
-    const core_kind_changed = (uses_xray_left != uses_xray_right) and (!xrayNativeMain(left) or !xrayNativeMain(right));
-    const non_xray_main = !mode_changed and !uses_xray_right and (actions.main or actions.endpoints) and (!xrayNativeMain(left) or !xrayNativeMain(right));
+    const left_is_xray = uses_xray_left or xrayNativeMain(left);
+    const right_is_xray = uses_xray_right or xrayNativeMain(right);
+    const core_kind_changed = left_is_xray != right_is_xray;
+    const non_xray_main = !mode_changed and !left_is_xray and !right_is_xray and (actions.main or actions.endpoints);
     const sidecar_cold = actions.sidecars and sidecarNeedsCold(left, right, l.helpers, r.helpers);
     const tier = actions.tier(mode_changed or core_kind_changed or non_xray_main or sidecar_cold);
     if (tier != 0 and devices.items.len == 0) try devices.append(a, .{
@@ -515,4 +517,65 @@ test "switching selected_member on native manual balancer group is Tier 1 routin
     try std.testing.expect(!diff.actions.observatory);
     try std.testing.expect(!diff.actions.endpoints);
     try std.testing.expect(!diff.actions.main);
+}
+
+test "node to vnode and vnode to node switches are Tier 2 hot-reload" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tpl =
+        \\{{
+        \\  "mainMode": 7, "mainId": "1", "rulesetRev": "r1", "proxyIpv6": false,
+        \\  "capabilities": {{"arch":"aarch64","isLite":false,"ipv6Ready":false,"ipv6Deferred":false,"xtMacV4":true,"xtMacV6":false,"ipsetV6":false,"dnsPlan":"chinadns-ng","dnsGroupsUsed":2,"dnsGroupsMax":20,"supportedSidecars":["tuic","anytls","ssr"],"unsupportedProtocols":[]}},
+        \\  "presets": [],
+        \\  "nodes": [
+        \\    {{"id":"1","type":4,"name":"HK 01","group":"airportA","identity":"id_1"}},
+        \\    {{"id":"2","type":4,"name":"HK 02","group":"airportA","identity":"id_2"}},
+        \\    {{"id":"3","type":4,"name":"HK 03","group":"airportA","identity":"id_3"}}
+        \\  ],
+        \\  "profiles": {{
+        \\    "version": 2, "rev": {d}, "updated_at": 1,
+        \\    "default_acl_mode": "follow",
+        \\    "default_gate": {{"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":true,"quic_block":true}},
+        \\    {s}
+        \\    "node_groups": [
+        \\      {{"id":"grp_a","name":"Auto HK","strategy":"least_load",
+        \\       "members":[{{"node_id":"1","identity":"id_1"}},{{"node_id":"2","identity":"id_2"}}]}},
+        \\      {{"id":"grp_b","name":"Ping HK","strategy":"least_ping",
+        \\       "members":[{{"node_id":"2","identity":"id_2"}},{{"node_id":"3","identity":"id_3"}}]}}
+        \\    ],
+        \\    "devices": [],
+        \\    "remaining_xray": {{
+        \\      "rules": [], "default_target": {{"kind":"main"}}, "outbound_order": ["main"], "global_ack": false, "global_ack_digest": ""
+        \\    }}
+        \\  }}
+        \\}}
+    ;
+    const raw_node = try std.fmt.allocPrint(a, tpl, .{ @as(u32, 1), "" });
+    const raw_va = try std.fmt.allocPrint(a, tpl, .{ @as(u32, 2), "\"main_target\": {\"kind\":\"group\",\"group_id\":\"grp_a\"}," });
+    const raw_vb = try std.fmt.allocPrint(a, tpl, .{ @as(u32, 3), "\"main_target\": {\"kind\":\"group\",\"group_id\":\"grp_b\"}," });
+
+    const s_node = try std.json.parseFromSliceLeaky(Value, a, raw_node, .{});
+    const s_va = try std.json.parseFromSliceLeaky(Value, a, raw_va, .{});
+    const s_vb = try std.json.parseFromSliceLeaky(Value, a, raw_vb, .{});
+
+    const c_node = switch (try compiled.build(a, s_node)) { .compiled => |c| c, .failure => return error.TestUnexpectedResult };
+    const c_va = switch (try compiled.build(a, s_va)) { .compiled => |c| c, .failure => return error.TestUnexpectedResult };
+    const c_vb = switch (try compiled.build(a, s_vb)) { .compiled => |c| c, .failure => return error.TestUnexpectedResult };
+
+    const st_node = try auth.stamp(a, s_node, &c_node);
+    const st_va = try auth.stamp(a, s_va, &c_va);
+    const st_vb = try auth.stamp(a, s_vb, &c_vb);
+
+    const d1 = try compare(a, &c_node, &c_va, st_node, st_va);
+    try std.testing.expectEqual(@as(u8, 2), d1.tier);
+    try std.testing.expect(d1.actions.routing and d1.actions.observatory and d1.actions.balancers);
+
+    const d2 = try compare(a, &c_va, &c_vb, st_va, st_vb);
+    try std.testing.expectEqual(@as(u8, 2), d2.tier);
+    try std.testing.expect(d2.actions.routing and d2.actions.observatory and d2.actions.balancers);
+
+    const d3 = try compare(a, &c_va, &c_node, st_va, st_node);
+    try std.testing.expectEqual(@as(u8, 2), d3.tier);
+    try std.testing.expect(d3.actions.routing and d3.actions.observatory and d3.actions.balancers);
 }

@@ -422,8 +422,20 @@ fn buildBalancers(a: Allocator, p: *const Plan) !?[]const Value {
     return list_bal.items;
 }
 
-fn buildBurstObservatory(a: Allocator, p: *const Plan) !?Value {
-    if (!p.observatory.enabled or p.observatory.subjectSelector.len == 0) return null;
+fn buildBurstObservatory(a: Allocator, p: *const Plan) !Value {
+    if (!p.observatory.enabled or p.observatory.subjectSelector.len == 0) {
+        const empty_sel: []const Text = &.{};
+        return try valueOf(a, .{
+            .subjectSelector = empty_sel,
+            .pingConfig = .{
+                .destination = "https://www.gstatic.com/generate_204",
+                .interval = "60s",
+                .sampling = @as(u32, 3),
+                .timeout = "3000ms",
+                .httpMethod = "HEAD",
+            },
+        });
+    }
     const iv = try std.fmt.allocPrint(a, "{d}s", .{p.observatory.intervalSec});
     const to = try std.fmt.allocPrint(a, "{d}ms", .{p.observatory.timeoutMs});
     if (p.observatory.connectivity.len > 0) {
@@ -460,12 +472,10 @@ pub fn renderVerified(a: Allocator, verified: Verified, lists: Value, artifacts:
     try b.render(p, lists);
     const balancers = try buildBalancers(a, p);
     const burst_obs = try buildBurstObservatory(a, p);
-    const services_with_obs = [_]Text{ "StatsService", "HandlerService", "RoutingService", "ObservatoryService" };
-    const services_plain = [_]Text{ "StatsService", "HandlerService", "RoutingService" };
-    const services: []const Text = if (burst_obs != null) &services_with_obs else &services_plain;
+    const services = [_]Text{ "StatsService", "HandlerService", "RoutingService", "ObservatoryService" };
     const config = try json(a, .{
         .log = .{ .access = "none", .@"error" = "none", .loglevel = "warning" },
-        .api = .{ .tag = "api", .services = services },
+        .api = .{ .tag = "api", .services = &services },
         .stats = struct {}{},
         .policy = .{ .system = .{ .statsOutboundUplink = true, .statsOutboundDownlink = true } },
         .burstObservatory = burst_obs,
