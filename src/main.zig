@@ -4,10 +4,11 @@ const shunt_journal = @import("shunt_journal.zig");
 const shunt_plan = @import("shunt_plan.zig");
 const shunt_runtime = @import("shunt_runtime.zig");
 const shunt_preview = @import("shunt_preview.zig");
+const shunt_hot = @import("shunt_hot.zig");
 const ip_address = @import("ip_address.zig");
 const dns_joint_classify = @import("dns_joint_classify.zig");
 
-const app_version = "0.1.79";
+const app_version = "0.1.80";
 const webtest_cache_gen_rev = "20261228_xray_flat_settings";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -45,7 +46,7 @@ const Command = enum {
     shunt_request,
     shunt_digest,
     shunt_preview,
-    shunt_confirm,
+    shunt_hot_prepare,
     version,
 };
 
@@ -82,7 +83,6 @@ const QueryOptions = struct {
     airport_identity: ?[]const u8 = null,
     group: ?[]const u8 = null,
     protocol: ?[]const u8 = null,
-    name: ?[]const u8 = null,
     identity: ?[]const u8 = null,
     format: ?[]const u8 = null,
     input: ?[]const u8 = null,
@@ -91,7 +91,6 @@ const QueryOptions = struct {
     bin_dir: ?[]const u8 = null,
     dat_dir: ?[]const u8 = null,
     meta_path: ?[]const u8 = null,
-    accounts_path: ?[]const u8 = null,
     all_jsonl_path: ?[]const u8 = null,
     active_source_tags_path: ?[]const u8 = null,
     plan_input: ?[]const u8 = null,
@@ -117,10 +116,13 @@ const QueryOptions = struct {
     stdin_input: bool = false,
     all: bool = false,
     all_subscribe: bool = false,
-    warm_env: bool = false,
     warm_json: bool = false,
     warm_direct_domains: bool = false,
     warm_webtest: bool = false,
+    hot_old_path: ?[]const u8 = null,
+    hot_candidate_path: ?[]const u8 = null,
+    hot_live_tags_path: ?[]const u8 = null,
+    hot_core: ?[]const u8 = null,
     relay_id: ?[]const u8 = null,
     landing_id: ?[]const u8 = null,
     resolve_dns: bool = false,
@@ -688,6 +690,7 @@ pub fn main() void {
                 std.process.exit(0);
             },
             error.ProfileRejected => std.process.exit(1),
+            error.ColdRequired => std.process.exit(2),
             error.InvalidArguments => {
                 printUsage(stderr) catch {};
             },
@@ -763,7 +766,14 @@ fn run() !void {
                 .chn_path = options.query.chn_path orelse return error.InvalidArguments,
             });
         },
-        .shunt_plan, .shunt_bundle, .shunt_journal, .shunt_request, .shunt_digest, .shunt_preview, .shunt_confirm => try runShuntProfile(allocator, options.query, options.command),
+        .shunt_plan, .shunt_bundle, .shunt_journal, .shunt_request, .shunt_digest, .shunt_preview => try runShuntProfile(allocator, options.query, options.command),
+        .shunt_hot_prepare => try shunt_hot.run(allocator, .{
+            .old_path = options.query.hot_old_path orelse return error.InvalidArguments,
+            .candidate_path = options.query.hot_candidate_path orelse return error.InvalidArguments,
+            .live_tags_path = options.query.hot_live_tags_path orelse return error.InvalidArguments,
+            .managed_core = options.query.hot_core orelse return error.InvalidArguments,
+            .out_dir = options.query.output_dir orelse return error.InvalidArguments,
+        }),
         .prune_export_sources => {
             try runPruneExportSources(allocator, options.query);
         },
@@ -860,7 +870,7 @@ fn parseArgs(args: []const []const u8) !Options {
         if (std.mem.eql(u8, args[1], "shunt-bundle")) break :blk Command.shunt_bundle;
         if (std.mem.eql(u8, args[1], "shunt-plan")) break :blk Command.shunt_plan;
         if (std.mem.eql(u8, args[1], "shunt-preview")) break :blk Command.shunt_preview;
-        if (std.mem.eql(u8, args[1], "shunt-confirm")) break :blk Command.shunt_confirm;
+        if (std.mem.eql(u8, args[1], "shunt-hot-prepare")) break :blk Command.shunt_hot_prepare;
         if (std.mem.eql(u8, args[1], "version")) break :blk Command.version;
         return error.InvalidArguments;
     };
@@ -897,10 +907,31 @@ fn parseArgs(args: []const []const u8) !Options {
         }
         return .{ .command = command, .query = query };
     }
+    if (command == .shunt_hot_prepare) {
+        var pos: usize = 2;
+        while (pos < args.len) : (pos += 1) {
+            const option = args[pos];
+            if (pos + 1 >= args.len) return error.InvalidArguments;
+            pos += 1;
+            const val = args[pos];
+            if (std.mem.eql(u8, option, "--old")) {
+                query.hot_old_path = val;
+            } else if (std.mem.eql(u8, option, "--candidate")) {
+                query.hot_candidate_path = val;
+            } else if (std.mem.eql(u8, option, "--live-tags")) {
+                query.hot_live_tags_path = val;
+            } else if (std.mem.eql(u8, option, "--core")) {
+                query.hot_core = val;
+            } else if (std.mem.eql(u8, option, "--out-dir") or std.mem.eql(u8, option, "--output-dir")) {
+                query.output_dir = val;
+            } else return error.InvalidArguments;
+        }
+        return .{ .command = command, .query = query };
+    }
     // These offline commands have no socket or live output path. Only the
     // bundle compiler and journal accept a private export directory.
     const exporting = command == .shunt_bundle or command == .shunt_journal;
-    if (exporting or command == .shunt_plan or command == .shunt_preview or command == .shunt_confirm or command == .shunt_request or command == .shunt_digest) {
+    if (exporting or command == .shunt_plan or command == .shunt_preview or command == .shunt_request or command == .shunt_digest) {
         if (args.len == 3 and (std.mem.eql(u8, args[2], "--help") or std.mem.eql(u8, args[2], "-h"))) {
             try printCommandUsage(command, std.fs.File.stdout().deprecatedWriter());
             std.process.exit(0);
@@ -977,10 +1008,6 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             query.protocol = args[i];
-        } else if (std.mem.eql(u8, arg, "--name")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            query.name = args[i];
         } else if (std.mem.eql(u8, arg, "--identity")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -1005,10 +1032,6 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             query.meta_path = args[i];
-        } else if (std.mem.eql(u8, arg, "--accounts")) {
-            i += 1;
-            if (i >= args.len) return error.InvalidArguments;
-            query.accounts_path = args[i];
         } else if (std.mem.eql(u8, arg, "--plan")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -1091,8 +1114,6 @@ fn parseArgs(args: []const []const u8) !Options {
             query.all = true;
         } else if (std.mem.eql(u8, arg, "--all-subscribe")) {
             query.all_subscribe = true;
-        } else if (std.mem.eql(u8, arg, "--env")) {
-            query.warm_env = true;
         } else if (std.mem.eql(u8, arg, "--json")) {
             query.warm_json = true;
         } else if (std.mem.eql(u8, arg, "--direct-domains")) {
@@ -1171,7 +1192,6 @@ fn resolveCurrentEnvDirectId(query: QueryOptions) ?[]const u8 {
         query.airport_identity != null or
         query.group != null or
         query.protocol != null or
-        query.name != null or
         query.identity != null or
         query.ids_file != null or
         query.all or
@@ -1359,18 +1379,13 @@ fn runStat(allocator: std.mem.Allocator, nodes: []NodeRecord, query: QueryOption
 
 fn runExportSources(allocator: std.mem.Allocator, nodes: []const NodeRecord, query: QueryOptions) !void {
     if (query.from_profiles) {
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
         const output_dir = query.output_dir orelse return error.InvalidArguments;
         try ensureDirExistsCompat(output_dir);
-        const accounts = try loadAccountsFromProfilesAlloc(allocator, query.socket_path, output_dir);
-        defer {
-            for (accounts) |*acc| acc.deinit(allocator);
-            allocator.free(accounts);
-        }
-        try runExportSourcesWithAccountList(allocator, nodes, query, accounts);
-        return;
-    }
-    if (query.accounts_path) |accounts_path| {
-        try runExportSourcesWithAccounts(allocator, nodes, query, accounts_path);
+        const accounts = try loadAccountsFromProfilesAlloc(a, query.socket_path, output_dir);
+        try runExportSourcesWithAccountList(a, nodes, query, accounts);
         return;
     }
     const output_dir = query.output_dir orelse return error.InvalidArguments;
@@ -1828,20 +1843,18 @@ fn runWarmCache(allocator: std.mem.Allocator, state: *SchemaState, query: QueryO
         try filterNodeSliceByIdsFileInPlace(allocator, &targets, ids_file);
     }
 
-    const no_specific = !query.warm_env and !query.warm_json and !query.warm_direct_domains and !query.warm_webtest;
-    const do_env = query.warm_env;
+    const no_specific = !query.warm_json and !query.warm_direct_domains and !query.warm_webtest;
     const do_json = query.warm_json or no_specific;
     const do_direct = query.warm_direct_domains or no_specific;
     const do_webtest = query.warm_webtest or no_specific;
 
     var json_count: usize = 0;
-    var env_count: usize = 0;
+    const env_count: usize = 0;
     var direct_count: usize = 0;
     var webtest_count: usize = 0;
 
     const allow_json_skip = targets.len == state.nodes.len;
     if (do_json) json_count = try warmJsonCache(allocator, query.socket_path, targets, allow_json_skip);
-    if (do_env) env_count = try warmEnvCache(allocator, query.socket_path, targets);
     if (do_direct) direct_count = try warmDirectDomainsCache(allocator, query.socket_path, state.nodes);
     if (do_webtest) {
         if (!do_json) json_count = try warmJsonCache(allocator, query.socket_path, targets, allow_json_skip);
@@ -2654,8 +2667,8 @@ fn runShuntProfile(allocator: std.mem.Allocator, query: QueryOptions, command: C
 
     var buffer: [4096]u8 = undefined;
     var output = std.fs.File.stdout().writerStreaming(&buffer);
-    if ((command == .shunt_preview or command == .shunt_confirm) and document == .value) {
-        const ok = try shunt_preview.run(arena.allocator(), document.value, &output.interface, if (command == .shunt_preview) .preview else .confirm);
+    if (command == .shunt_preview and document == .value) {
+        const ok = try shunt_preview.run(arena.allocator(), document.value, &output.interface, .preview);
         try output.interface.flush();
         if (!ok) return error.ProfileRejected;
         return;
@@ -2693,14 +2706,13 @@ fn runShuntProfile(allocator: std.mem.Allocator, query: QueryOptions, command: C
     return error.ProfileRejected;
 }
 
-test "preview and confirmation accept snapshot input only" {
-    for ([_][]const u8{ "shunt-preview", "shunt-confirm" }) |cmd| {
-        try std.testing.expect((try parseArgs(&.{ "node-tool", cmd, "--stdin" })).query.stdin_input);
-        try std.testing.expectEqualStrings("draft 2.json", (try parseArgs(&.{ "node-tool", cmd, "--file", "draft 2.json" })).query.input.?);
-        for ([_][]const u8{ "--socket", "--output", "--output-dir", "--plan", "--source" }) |option|
-            try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "node-tool", cmd, option, "unused" }));
-        try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "node-tool", cmd, "--file", "file", "--stdin" }));
-    }
+test "preview accepts snapshot input only" {
+    const cmd = "shunt-preview";
+    try std.testing.expect((try parseArgs(&.{ "node-tool", cmd, "--stdin" })).query.stdin_input);
+    try std.testing.expectEqualStrings("draft 2.json", (try parseArgs(&.{ "node-tool", cmd, "--file", "draft 2.json" })).query.input.?);
+    for ([_][]const u8{ "--socket", "--output", "--output-dir", "--plan", "--source" }) |option|
+        try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "node-tool", cmd, option, "unused" }));
+    try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "node-tool", cmd, "--file", "file", "--stdin" }));
 }
 
 test "shunt-plan accepts only snapshot input" {
@@ -2725,6 +2737,7 @@ test {
     _ = @import("shunt_ondemand.zig");
     _ = shunt_journal;
     _ = shunt_preview;
+    _ = shunt_hot;
     _ = @import("shunt_migration_files.zig");
     _ = @import("shunt_migrate_rules.zig");
     _ = @import("shunt_presets.zig");
@@ -3622,7 +3635,7 @@ fn importNodeDocument(allocator: std.mem.Allocator, state: *SchemaState, raw_doc
 }
 
 fn deleteMatchingNodes(allocator: std.mem.Allocator, state: *SchemaState, query: QueryOptions, single_only: bool) !usize {
-    if (!query.all and !query.all_subscribe and query.ids_csv == null and query.source == null and query.source_tag == null and query.profile_id == null and query.airport_identity == null and query.group == null and query.protocol == null and query.name == null and query.identity == null) {
+    if (!query.all and !query.all_subscribe and query.ids_csv == null and query.source == null and query.source_tag == null and query.profile_id == null and query.airport_identity == null and query.group == null and query.protocol == null and query.identity == null) {
         return error.InvalidArguments;
     }
 
@@ -3643,8 +3656,7 @@ fn deleteMatchingNodes(allocator: std.mem.Allocator, state: *SchemaState, query:
                 matchOptionalExact(query.airport_identity orelse "", node.airport_identity) and
                 matchOptionalExact(query.group orelse "", node.group) and
                 matchOptionalExactCaseFold(query.protocol orelse "", node.protocol) and
-                matchOptionalExact(query.identity orelse "", node.identity) and
-                matchOptionalSubstringCaseFold(query.name orelse "", node.name);
+                matchOptionalExact(query.identity orelse "", node.identity);
 
         if (matched and (!single_only or removed == 0)) {
             removed += 1;
@@ -4188,42 +4200,6 @@ fn warmJsonCache(allocator: std.mem.Allocator, socket_path: []const u8, nodes: [
     return nodes.len;
 }
 
-fn warmEnvCache(allocator: std.mem.Allocator, socket_path: []const u8, nodes: []const NodeRecord) !usize {
-    const cache_dir = "/koolshare/configs/fancyss/node_env_cache";
-    const tmp_dir = "/koolshare/configs/fancyss/node_env_cache.tmp.node_tool";
-    const old_dir = "/koolshare/configs/fancyss/node_env_cache.old.node_tool";
-    const meta_file = "/koolshare/configs/fancyss/node_env_cache.meta";
-    const obfs_file = "/koolshare/configs/fancyss/node_env_cache/ss_obfs_ids.txt";
-    const config_ts = readSkipdTimestampOrNow(allocator, socket_path, "fss_node_config_ts");
-
-    try ensureCleanDir(tmp_dir);
-    var obfs_ids = std.ArrayList(u8){};
-    defer obfs_ids.deinit(allocator);
-
-    for (nodes) |node| {
-        const env_path = try std.fmt.allocPrint(allocator, "{s}/{s}.env", .{ tmp_dir, node.id });
-        defer allocator.free(env_path);
-        const env_content = try renderNodeEnvAlloc(allocator, node.raw_json);
-        defer allocator.free(env_content);
-        try writeFileAtomic(env_path, env_content);
-
-        if (std.mem.eql(u8, node.type_id, "0")) {
-            if (containsSsObfs(node.raw_json)) {
-                if (obfs_ids.items.len > 0) try obfs_ids.append(allocator, '\n');
-                try obfs_ids.appendSlice(allocator, node.id);
-            }
-        }
-    }
-
-    const obfs_path = try allocator.dupe(u8, try std.fmt.allocPrint(allocator, "{s}/ss_obfs_ids.txt", .{tmp_dir}));
-    defer allocator.free(obfs_path);
-    try writeFileAtomic(obfs_path, obfs_ids.items);
-    try replaceDirAtomic(cache_dir, tmp_dir, old_dir);
-    try writeSimpleMeta(meta_file, "config_ts", config_ts);
-    _ = obfs_file;
-    return nodes.len;
-}
-
 fn warmDirectDomainsCache(allocator: std.mem.Allocator, socket_path: []const u8, nodes: []const NodeRecord) !usize {
     const cache_file = "/koolshare/configs/fancyss/node_direct_domains.txt";
     const meta_file = "/koolshare/configs/fancyss/node_direct_domains.meta";
@@ -4367,47 +4343,6 @@ fn writeJsonIndexFile(allocator: std.mem.Allocator, dir_path: []const u8, nodes:
     const path = try std.fmt.allocPrint(allocator, "{s}/nodes_index.txt", .{dir_path});
     defer allocator.free(path);
     try writeFileAtomic(path, out.items);
-}
-
-fn renderNodeEnvAlloc(allocator: std.mem.Allocator, raw_json: []const u8) ![]u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw_json, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidArguments;
-
-    var keys = std.ArrayList([]const u8){};
-    defer keys.deinit(allocator);
-    var it = parsed.value.object.iterator();
-    while (it.next()) |entry| {
-        if (entry.key_ptr.*.len == 0) continue;
-        if (entry.key_ptr.*[0] == '_') continue;
-        if (entry.value_ptr.* == .null) continue;
-        const rendered = try jsonValueToPlainStringAlloc(allocator, entry.value_ptr.*);
-        defer allocator.free(rendered);
-        if (rendered.len == 0) continue;
-        try keys.append(allocator, try allocator.dupe(u8, entry.key_ptr.*));
-    }
-    defer for (keys.items) |key| allocator.free(key);
-    std.mem.sort([]const u8, keys.items, {}, lessThanString);
-
-    var out = std.ArrayList(u8){};
-    defer out.deinit(allocator);
-    const writer = out.writer(allocator);
-    try writer.writeAll("WT_NODE_ENV_FIELDS=");
-    for (keys.items, 0..) |key, idx| {
-        if (idx > 0) try writer.writeByte(' ');
-        try writer.writeAll(key);
-    }
-    try writer.writeByte('\n');
-
-    for (keys.items) |key| {
-        const value = parsed.value.object.get(key).?;
-        const plain = try jsonValueToPlainStringAlloc(allocator, value);
-        defer allocator.free(plain);
-        const quoted = try shellQuoteAlloc(allocator, plain);
-        defer allocator.free(quoted);
-        try writer.print("WTN_{s}={s}\n", .{ key, quoted });
-    }
-    return try out.toOwnedSlice(allocator);
 }
 
 const FancyssEnvField = struct {
@@ -7770,7 +7705,6 @@ fn filterNodeSliceInPlace(allocator: std.mem.Allocator, nodes: *[]NodeRecord, qu
     const airport_value = query.airport_identity orelse "";
     const group_value = query.group orelse "";
     const protocol_value = query.protocol orelse "";
-    const name_value = query.name orelse "";
     const identity_value = query.identity orelse "";
     const ids_csv_value = query.ids_csv orelse "";
     const profile_states = if (query.effective) try loadProfileStatesAlloc(allocator, query.socket_path) else try allocator.alloc(ProfileState, 0);
@@ -7788,7 +7722,6 @@ fn filterNodeSliceInPlace(allocator: std.mem.Allocator, nodes: *[]NodeRecord, qu
         if (!matchOptionalExact(group_value, node.group)) continue;
         if (!matchOptionalExactCaseFold(protocol_value, node.protocol)) continue;
         if (!matchOptionalExact(identity_value, node.identity)) continue;
-        if (!matchOptionalSubstringCaseFold(name_value, node.name)) continue;
         if (query.effective and !profileEnabled(profile_states, node.profile_id)) continue;
         try kept.append(allocator, node);
     }
@@ -7827,21 +7760,6 @@ fn matchOptionalExact(filter_value: []const u8, value: []const u8) bool {
 fn matchOptionalExactCaseFold(filter_value: []const u8, value: []const u8) bool {
     if (filter_value.len == 0) return true;
     return std.ascii.eqlIgnoreCase(filter_value, value);
-}
-
-fn matchOptionalSubstringCaseFold(filter_value: []const u8, value: []const u8) bool {
-    if (filter_value.len == 0) return true;
-    return containsAsciiCaseFold(value, filter_value);
-}
-
-fn containsAsciiCaseFold(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (needle.len > haystack.len) return false;
-    var idx: usize = 0;
-    while (idx + needle.len <= haystack.len) : (idx += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[idx .. idx + needle.len], needle)) return true;
-    }
-    return false;
 }
 
 fn containsSliceOwned(items: [][]u8, value: []const u8) bool {
@@ -8741,75 +8659,44 @@ fn writeJsonString(writer: anytype, input: []const u8) !void {
 
 fn printUsage(writer: anytype) !void {
     try writer.writeAll(
-        "Usage:\n" ++
-            "  node-tool list [options]\n" ++
-            "  node-tool stat [options]\n" ++
-            "  node-tool current-env [options]\n" ++
-            "  node-tool airport-domains [options]\n" ++
-            "  node-tool export-sources [options]\n" ++
-            "  node-tool prune-export-sources [options]\n" ++
-            "  node-tool sync-refs [options]\n" ++
-            "  node-tool dedup-offline [options]\n" ++
-            "  node-tool bind-ids [options]\n" ++
-            "  node-tool validate-jsonl [options]\n" ++
-            "  node-tool webtest-groups [options]\n" ++
-            "  node-tool node2json [options]\n" ++
-            "  node-tool sync-source [options]\n" ++
-            "  node-tool json2node [options]\n" ++
-            "  node-tool delete-node [options]\n" ++
-            "  node-tool delete-nodes [options]\n" ++
-            "  node-tool compact-ids [options]\n" ++
-            "  node-tool warm-cache [options]\n" ++
-            "  node-tool validate-chain [options]\n" ++
-            "  node-tool migrate-legacy [options]\n" ++
-            "  node-tool normalize-secrets [options]\n" ++
-            "  node-tool airport-dns-runtime [options]\n" ++
-            "  node-tool dns-joint-classify --engine <china|smart> --output-dir <dir> --protected <p> --gfw <p> --regular-tokens <p> --od-domains <p> --od-full <p> --chn <p>\n" ++
-            "  node-tool shunt-journal --output-dir <private>/shunt-ledger --stdin\n" ++
-            "  node-tool shunt-plan [--file path | --stdin]\n" ++
-            "  node-tool shunt-bundle --output-dir /tmp/private/material [--bin-dir path] [--dat-dir path] [--file path | --stdin]\n" ++
-            "  node-tool shunt-preview [--file path | --stdin]\n" ++
-            "  node-tool shunt-confirm [--file path | --stdin]\n" ++
-            "  node-tool shunt-request --stdin\n" ++
-            "  node-tool shunt-digest --stdin\n" ++
-            "  node-tool version\n",
+        \\Usage: node-tool <command> [options]
+        \\  node-tool list
+        \\  node-tool stat
+        \\  node-tool current-env
+        \\  node-tool airport-domains
+        \\  node-tool export-sources
+        \\  node-tool prune-export-sources
+        \\  node-tool sync-refs
+        \\  node-tool dedup-offline
+        \\  node-tool bind-ids
+        \\  node-tool validate-jsonl
+        \\  node-tool webtest-groups
+        \\  node-tool node2json
+        \\  node-tool sync-source
+        \\  node-tool json2node
+        \\  node-tool delete-node
+        \\  node-tool delete-nodes
+        \\  node-tool compact-ids
+        \\  node-tool warm-cache
+        \\  node-tool validate-chain
+        \\  node-tool migrate-legacy
+        \\  node-tool normalize-secrets
+        \\  node-tool airport-dns-runtime
+        \\  node-tool dns-joint-classify
+        \\  node-tool shunt-request
+        \\  node-tool shunt-digest
+        \\  node-tool shunt-journal
+        \\  node-tool shunt-bundle
+        \\  node-tool shunt-plan
+        \\  node-tool shunt-preview
+        \\  node-tool shunt-hot-prepare
+        \\  node-tool version
+        \\
     );
 }
 
 fn printCommandUsage(command: Command, writer: anytype) !void {
-    switch (command) {
-        .list => try writer.writeAll("Usage: node-tool list [--ids 1,2,3] [--source user|subscribe] [--source-tag tag] [--profile-id value] [--effective] [--airport-identity value] [--protocol type] [--name keyword] [--identity value] [--format table|json|jsonl] [--socket path]\n"),
-        .stat => try writer.writeAll("Usage: node-tool stat [--ids 1,2,3] [--source user|subscribe] [--source-tag tag] [--profile-id value] [--effective] [--airport-identity value] [--protocol type] [--name keyword] [--identity value] [--format text|json|summary] [--socket path]\n"),
-        .current_env => try writer.writeAll("Usage: node-tool current-env [--ids 23 | --identity xxx_yyy] [--fields name,type,server] [--socket path]\n"),
-        .airport_domains => try writer.writeAll("Usage: node-tool airport-domains [--ids 1,2,3] [--source user|subscribe] [--source-tag tag] [--profile-id value] [--airport-identity value] [--group name] [--protocol type] [--name keyword] [--identity value] [--format text|json] [--socket path]\n"),
-        .export_sources => try writer.writeAll("Usage: node-tool export-sources --output-dir /tmp/fancyss_subs --meta /tmp/fancyss_subs/local_split_meta.tsv [--accounts /tmp/fancyss_subs/accounts.json] [--all-jsonl /tmp/fancyss_subs/ss_nodes_spl.txt] [--source user|subscribe] [--source-tag tag] [--profile-id value] [--airport-identity value] [--group name] [--protocol type] [--name keyword] [--identity value] [--format text|json|shell] [--socket path]\n"),
-        .prune_export_sources => try writer.writeAll("Usage: node-tool prune-export-sources --meta /tmp/fancyss_subs/local_split_meta.tsv --active-source-tags /tmp/fancyss_subs/active_source_tags.txt [--format text|json|shell]\n"),
-        .sync_refs => try writer.writeAll("Usage: node-tool sync-refs [--plan /tmp/plan.tsv] [--old-current-id id] [--old-current-name name] [--old-failover-id id] [--old-failover-name name] [--format shell|text] [--socket path]\n"),
-        .dedup_offline => try writer.writeAll("Usage: node-tool dedup-offline --input in.jsonl --output out.jsonl [--renamed-output renamed.txt] [--socket path]\n"),
-        .bind_ids => try writer.writeAll("Usage: node-tool bind-ids --input in.jsonl --output out.jsonl --from source.jsonl [--profile-id id]\n"),
-        .validate_jsonl => try writer.writeAll("Usage: node-tool validate-jsonl --input in.jsonl [--check-fast-append] [--meta local_split_meta.tsv] [--socket path]\n"),
-        .webtest_groups => try writer.writeAll("Usage: node-tool webtest-groups --output-dir /tmp/fancyss_webtest [--ids 1,2,3 | --ids-file /tmp/ids.txt | --source user|subscribe | --source-tag tag | --profile-id value | --effective | --airport-identity value | --group name | --protocol type | --name keyword | --identity value] [--socket path]\n"),
-        .node2json => try writer.writeAll("Usage: node-tool node2json [--schema2] [--ids 1,2,3] [--source user|subscribe] [--source-tag tag] [--profile-id value] [--airport-identity value] [--name keyword] [--identity value] [--format json|jsonl] [--canonical] [--socket path]\n"),
-        .sync_source => try writer.writeAll("Usage: node-tool sync-source --source-tag tag [--input nodes.jsonl | --stdin] [--reuse-ids] [--normalized-output file] [--plan-output file] [--plan-format shell|json|text] [--dry-run] [--socket path]\n"),
-        .json2node => try writer.writeAll("Usage: node-tool json2node [--input nodes.jsonl | --stdin] [--mode append|replace] [--reuse-ids] [--source user|subscribe] [--normalized-output file] [--plan-output file] [--plan-format shell|json|text] [--dry-run] [--socket path]\n"),
-        .delete_node => try writer.writeAll("Usage: node-tool delete-node [--ids 23 | --identity xxx_yyy | --name keyword] [--dry-run] [--socket path]\n"),
-        .delete_nodes => try writer.writeAll("Usage: node-tool delete-nodes [--ids 1,2,3 | --identity xxx_yyy | --name keyword | --source-tag tag | --profile-id value | --source user|subscribe | --group name | --airport-identity value | --protocol type | --all-subscribe | --all] [--dry-run] [--socket path]\n"),
-        .compact_ids => try writer.writeAll("Usage: node-tool compact-ids [--dry-run] [--socket path]\n"),
-        .warm_cache => try writer.writeAll("Usage: node-tool warm-cache [--env] [--json] [--direct-domains] [--webtest] [--ids 1,2,3 | --ids-file /tmp/ids.txt] [--source user|subscribe] [--source-tag tag] [--profile-id value] [--effective] [--airport-identity value] [--group name] [--protocol type] [--name keyword] [--identity value] [--socket path]\n"),
-        .validate_chain => try writer.writeAll("Usage: node-tool validate-chain --relay-id <id> --landing-id <id> [--resolve-dns] [--socket path]\n"),
-        .migrate_legacy => try writer.writeAll("Usage: node-tool migrate-legacy [--meta /tmp/legacy_subscribe_sources.tsv] [--dry-run] [--socket path]\n"),
-        .normalize_secrets => try writer.writeAll("Usage: node-tool normalize-secrets [--force] [--anytls-only] [--dry-run] [--socket path]\n"),
-        .airport_dns_runtime => try writer.writeAll("Usage: node-tool airport-dns-runtime [--conf-dir /koolshare/configs/fancyss] [--airport-domains path] [--output-dir /tmp] [--current-airport id]\n"),
-        .dns_joint_classify => try writer.writeAll("Usage: node-tool dns-joint-classify --engine <china|smart> --output-dir <dir> --protected <p> --gfw <p> --regular-tokens <p> --od-domains <p> --od-full <p> --chn <p>\n"),
-        .shunt_request => try writer.writeAll("Usage: node-tool shunt-request --stdin\n"),
-        .shunt_digest => try writer.writeAll("Usage: node-tool shunt-digest --stdin\n"),
-        .shunt_journal => try writer.writeAll("Usage: node-tool shunt-journal --output-dir <private>/shunt-ledger --stdin\nArchive operations: archive-install, archive-info, archive-load, archive-boot, archive-save, archive-discard, archive-normalize, archive-export, archive-restore\n"),
-        .shunt_bundle => try writer.writeAll("Usage: node-tool shunt-bundle --output-dir /tmp/private/material [--bin-dir dir] [--dat-dir dir] [--file path | --stdin]\n"),
-        .shunt_plan => try writer.writeAll("Usage: node-tool shunt-plan [--file path | --input path | --stdin] (default: stdin)\n"),
-        .shunt_preview => try writer.writeAll("Usage: node-tool shunt-preview [--file path | --input path | --stdin] (default: stdin)\n"),
-        .shunt_confirm => try writer.writeAll("Usage: node-tool shunt-confirm [--file path | --input path | --stdin] (default: stdin)\n"),
-        .version => try writer.writeAll("Usage: node-tool version\n"),
-    }
+    try writer.print("Usage: node-tool {s} [options]\n", .{@tagName(command)});
 }
 
 test "parse version command" {
@@ -9767,7 +9654,7 @@ fn extractDomainFromUrl(url: []const u8) []const u8 {
 }
 
 fn loadAccountsFromProfilesAlloc(
-    allocator: std.mem.Allocator,
+    a: std.mem.Allocator,
     socket_path: []const u8,
     output_dir: []const u8,
 ) ![]AccountEntry {
@@ -9775,40 +9662,22 @@ fn loadAccountsFromProfilesAlloc(
     defer client.deinit();
 
     var list = std.ArrayList(AccountEntry){};
-    errdefer {
-        for (list.items) |*a| a.deinit(allocator);
-        list.deinit(allocator);
-    }
-
     const RawRow = struct { id: []u8, url: []u8, name: []u8 };
     var raw_rows = std.ArrayList(RawRow){};
-    defer {
-        for (raw_rows.items) |r| {
-            allocator.free(r.id);
-            allocator.free(r.url);
-            allocator.free(r.name);
-        }
-        raw_rows.deinit(allocator);
-    }
 
-    const ids_val = try dupOrEmpty(allocator, try client.getAlloc(allocator, "ss_subprof_ids"));
-    defer allocator.free(ids_val);
+    const ids_val = try dupOrEmpty(a, try client.getAlloc(a, "ss_subprof_ids"));
     if (ids_val.len > 0) {
         var it = std.mem.splitScalar(u8, ids_val, ',');
         while (it.next()) |raw_id| {
             const pid = std.mem.trim(u8, raw_id, " \t\r\n");
             if (pid.len == 0) continue;
-            const key = try std.fmt.allocPrint(allocator, "ss_subprof_{s}", .{pid});
-            defer allocator.free(key);
-            const val_opt = try client.getAlloc(allocator, key);
+            const key = try std.fmt.allocPrint(a, "ss_subprof_{s}", .{pid});
+            const val_opt = try client.getAlloc(a, key);
             if (val_opt == null) continue;
-            defer allocator.free(val_opt.?);
-            const decoded = try base64DecodeOrDupAlloc(allocator, val_opt.?);
-            defer allocator.free(decoded);
-            var parsed = std.json.parseFromSlice(std.json.Value, allocator, decoded, .{}) catch continue;
-            defer parsed.deinit();
-            if (parsed.value != .object) continue;
-            const obj = parsed.value.object;
+            const decoded = try base64DecodeOrDupAlloc(a, val_opt.?);
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, decoded, .{}) catch continue;
+            if (parsed != .object) continue;
+            const obj = parsed.object;
             if (obj.get("enabled")) |en| {
                 if (en == .bool and !en.bool) continue;
             }
@@ -9823,62 +9692,42 @@ fn loadAccountsFromProfilesAlloc(
                 if (n1.len > 0) break :blk n1;
                 break :blk std.mem.trim(u8, jsonObjStrField(obj, "alias"), " \t\r\n");
             };
-            try raw_rows.append(allocator, .{
-                .id = try allocator.dupe(u8, id_str),
-                .url = try allocator.dupe(u8, url_str),
-                .name = try sanitizeDisplayLabelAlloc(allocator, name_str),
+            try raw_rows.append(a, .{
+                .id = try a.dupe(u8, id_str),
+                .url = try a.dupe(u8, url_str),
+                .name = try sanitizeDisplayLabelAlloc(a, name_str),
             });
         }
     } else {
-        const links_b64 = try dupOrEmpty(allocator, try client.getAlloc(allocator, "ss_online_links"));
-        defer allocator.free(links_b64);
+        const links_b64 = try dupOrEmpty(a, try client.getAlloc(a, "ss_online_links"));
         if (links_b64.len > 0) {
-            const links_raw = try base64DecodeOrDupAlloc(allocator, links_b64);
-            defer allocator.free(links_raw);
+            const links_raw = try base64DecodeOrDupAlloc(a, links_b64);
             var lit = std.mem.tokenizeAny(u8, links_raw, "\r\n");
             while (lit.next()) |line_raw| {
                 const line = std.mem.trim(u8, line_raw, " \t");
                 if (line.len == 0 or line[0] == '#') continue;
                 if (!std.mem.startsWith(u8, line, "http://") and !std.mem.startsWith(u8, line, "https://")) continue;
-                try raw_rows.append(allocator, .{
-                    .id = try allocator.dupe(u8, ""),
-                    .url = try allocator.dupe(u8, line),
-                    .name = try allocator.dupe(u8, ""),
+                try raw_rows.append(a, .{
+                    .id = try a.dupe(u8, ""),
+                    .url = try a.dupe(u8, line),
+                    .name = try a.dupe(u8, ""),
                 });
             }
         }
     }
 
     var tsv_buf = std.ArrayList(u8){};
-    defer tsv_buf.deinit(allocator);
-    const tsv_w = tsv_buf.writer(allocator);
+    const tsv_w = tsv_buf.writer(a);
 
-    var seen_id_hash = std.StringHashMap(void).init(allocator);
-    defer {
-        var it = seen_id_hash.keyIterator();
-        while (it.next()) |k| allocator.free(k.*);
-        seen_id_hash.deinit();
-    }
-    var seen_full_hash = std.StringHashMap(void).init(allocator);
-    defer {
-        var it = seen_full_hash.keyIterator();
-        while (it.next()) |k| allocator.free(k.*);
-        seen_full_hash.deinit();
-    }
-    var prefix_counts = std.StringHashMap(usize).init(allocator);
-    defer {
-        var it = prefix_counts.keyIterator();
-        while (it.next()) |k| allocator.free(k.*);
-        prefix_counts.deinit();
-    }
+    var seen_id_hash = std.StringHashMap(void).init(a);
+    var seen_full_hash = std.StringHashMap(void).init(a);
+    var prefix_counts = std.StringHashMap(usize).init(a);
 
     for (raw_rows.items) |row| {
-        const url_nl = try std.fmt.allocPrint(allocator, "{s}\n", .{row.url});
-        defer allocator.free(url_nl);
+        const url_nl = try std.fmt.allocPrint(a, "{s}\n", .{row.url});
         const full_hash = md5HexLower(url_nl);
 
-        const url_clean = try replacePercent20Alloc(allocator, row.url);
-        defer allocator.free(url_clean);
+        const url_clean = try replacePercent20Alloc(a, row.url);
         const legacy_hash = md5HexLower(url_clean);
         const legacy_tag = legacy_hash[0..4];
 
@@ -9887,83 +9736,60 @@ fn loadAccountsFromProfilesAlloc(
         if (domain_name.len > 0) {
             const d_md5 = md5HexLower(domain_name);
             const raw_tag = d_md5[0..4];
-            const alias_key = try std.fmt.allocPrint(allocator, "ss_online_hash_{s}", .{raw_tag});
-            defer allocator.free(alias_key);
-            const alias_val = try dupOrEmpty(allocator, try client.getAlloc(allocator, alias_key));
-            defer allocator.free(alias_val);
-            domain_tag_owned = try allocator.dupe(u8, if (alias_val.len > 0) alias_val else raw_tag);
+            const alias_key = try std.fmt.allocPrint(a, "ss_online_hash_{s}", .{raw_tag});
+            const alias_val = try dupOrEmpty(a, try client.getAlloc(a, alias_key));
+            domain_tag_owned = try a.dupe(u8, if (alias_val.len > 0) alias_val else raw_tag);
         } else {
-            domain_tag_owned = try allocator.dupe(u8, "");
+            domain_tag_owned = try a.dupe(u8, "");
         }
-        defer allocator.free(domain_tag_owned);
 
         try tsv_w.print("{s}\t{s}\t{s}\t{s}\n", .{ row.id, full_hash, domain_tag_owned, legacy_tag });
 
         if (!seen_full_hash.contains(&full_hash)) {
-            try seen_full_hash.put(try allocator.dupe(u8, &full_hash), {});
-            const p4 = full_hash[0..4];
+            const fh_dup = try a.dupe(u8, &full_hash);
+            try seen_full_hash.put(fh_dup, {});
+            const p4 = fh_dup[0..4];
             if (prefix_counts.getPtr(p4)) |ptr| {
                 ptr.* += 1;
             } else {
-                try prefix_counts.put(try allocator.dupe(u8, p4), 1);
+                try prefix_counts.put(p4, 1);
             }
         }
 
-        const dedup_key = try std.fmt.allocPrint(allocator, "{s}\x1f{s}", .{ row.id, full_hash });
+        const dedup_key = try std.fmt.allocPrint(a, "{s}\x1f{s}", .{ row.id, full_hash });
         if (!seen_id_hash.contains(dedup_key)) {
             try seen_id_hash.put(dedup_key, {});
             const url_host_raw = if (domain_name.len > 0) domain_name else url_clean;
-            try list.append(allocator, .{
-                .id = try allocator.dupe(u8, row.id),
-                .hash = try allocator.dupe(u8, &full_hash),
-                .domain = try allocator.dupe(u8, domain_tag_owned),
-                .legacy = try allocator.dupe(u8, legacy_tag),
-                .name = try allocator.dupe(u8, row.name),
-                .url_host = try sanitizeDisplayLabelAlloc(allocator, url_host_raw),
+            try list.append(a, .{
+                .id = row.id,
+                .hash = try a.dupe(u8, &full_hash),
+                .domain = domain_tag_owned,
+                .legacy = try a.dupe(u8, legacy_tag),
+                .name = row.name,
+                .url_host = try sanitizeDisplayLabelAlloc(a, url_host_raw),
             });
-        } else {
-            allocator.free(dedup_key);
         }
     }
 
-    const hashes_path = try std.fmt.allocPrint(allocator, "{s}/account_hashes.tsv", .{output_dir});
-    defer allocator.free(hashes_path);
+    const hashes_path = try std.fmt.allocPrint(a, "{s}/account_hashes.tsv", .{output_dir});
     try writeBytesToPath(hashes_path, tsv_buf.items);
 
     var shared_buf = std.ArrayList(u8){};
-    defer shared_buf.deinit(allocator);
     var pit = prefix_counts.iterator();
     while (pit.next()) |e| {
         if (e.value_ptr.* > 1) {
-            try shared_buf.appendSlice(allocator, e.key_ptr.*);
-            try shared_buf.append(allocator, '\n');
+            try shared_buf.appendSlice(a, e.key_ptr.*);
+            try shared_buf.append(a, '\n');
         }
     }
-    const shared_path = try std.fmt.allocPrint(allocator, "{s}/shared_url_prefixes", .{output_dir});
-    defer allocator.free(shared_path);
+    const shared_path = try std.fmt.allocPrint(a, "{s}/shared_url_prefixes", .{output_dir});
     try writeBytesToPath(shared_path, shared_buf.items);
 
-    return try list.toOwnedSlice(allocator);
-}
-
-fn runExportSourcesWithAccounts(
-    allocator: std.mem.Allocator,
-    nodes: []const NodeRecord,
-    query: QueryOptions,
-    accounts_path: []const u8,
-) !void {
-    const accounts_raw = try readFileAllocCompat(allocator, accounts_path, 4 * 1024 * 1024);
-    defer allocator.free(accounts_raw);
-    const accounts = try parseAccountsJsonAlloc(allocator, accounts_raw);
-    defer {
-        for (accounts) |*acc| acc.deinit(allocator);
-        allocator.free(accounts);
-    }
-    try runExportSourcesWithAccountList(allocator, nodes, query, accounts);
+    return list.items;
 }
 
 fn runExportSourcesWithAccountList(
-    allocator: std.mem.Allocator,
+    a: std.mem.Allocator,
     nodes: []const NodeRecord,
     query: QueryOptions,
     accounts: []const AccountEntry,
@@ -9975,47 +9801,21 @@ fn runExportSourcesWithAccountList(
     try ensureDirExistsCompat(output_dir);
 
     var buckets = std.ArrayList(SourceExportBucket){};
-    defer {
-        for (buckets.items) |*bucket| bucket.deinit(allocator);
-        buckets.deinit(allocator);
-    }
     var all_jsonl = std.ArrayList(u8){};
-    defer all_jsonl.deinit(allocator);
-
     var account_tags_buf = std.ArrayList(u8){};
-    defer account_tags_buf.deinit(allocator);
     var seen_tags = std.ArrayList([]u8){};
-    defer {
-        for (seen_tags.items) |v| allocator.free(v);
-        seen_tags.deinit(allocator);
-    }
-
     var unbound_buf = std.ArrayList(u8){};
-    defer unbound_buf.deinit(allocator);
     var seen_unbound = std.ArrayList([]u8){};
-    defer {
-        for (seen_unbound.items) |v| allocator.free(v);
-        seen_unbound.deinit(allocator);
-    }
-
     var long_hash_buf = std.ArrayList(u8){};
-    defer long_hash_buf.deinit(allocator);
     var seen_long_hash = std.ArrayList([]u8){};
-    defer {
-        for (seen_long_hash.items) |v| allocator.free(v);
-        seen_long_hash.deinit(allocator);
-    }
 
     var next_sub_idx: usize = 0;
     for (nodes) |node| {
         const raw_group = if (node.group.len > 0) node.group else "null";
-        const group_label = try sanitizeGroupLabelAlloc(allocator, raw_group);
-        defer allocator.free(group_label);
+        const group_label = try sanitizeGroupLabelAlloc(a, raw_group);
         const physical = extractPhysicalGroupHash(raw_group, group_label);
-        const bucket_key = try resolveNodeAccountBucketAlloc(allocator, node, accounts, physical);
-        defer allocator.free(bucket_key);
+        const bucket_key = try resolveNodeAccountBucketAlloc(a, node, accounts, physical);
 
-        // Track sidecars matching nodes2files
         if (node.profile_id.len == 0) {
             var found = false;
             for (seen_unbound.items) |s| if (std.mem.eql(u8, s, bucket_key)) {
@@ -10023,9 +9823,9 @@ fn runExportSourcesWithAccountList(
                 break;
             };
             if (!found) {
-                try seen_unbound.append(allocator, try allocator.dupe(u8, bucket_key));
-                try unbound_buf.appendSlice(allocator, bucket_key);
-                try unbound_buf.append(allocator, '\n');
+                try seen_unbound.append(a, bucket_key);
+                try unbound_buf.appendSlice(a, bucket_key);
+                try unbound_buf.append(a, '\n');
             }
         }
         if (node.source_url_hash.len == 32) {
@@ -10035,28 +9835,25 @@ fn runExportSourcesWithAccountList(
                 break;
             };
             if (!found) {
-                try seen_long_hash.append(allocator, try allocator.dupe(u8, bucket_key));
-                try long_hash_buf.appendSlice(allocator, bucket_key);
-                try long_hash_buf.append(allocator, '\n');
+                try seen_long_hash.append(a, bucket_key);
+                try long_hash_buf.appendSlice(a, bucket_key);
+                try long_hash_buf.append(a, '\n');
             }
         }
         {
-            const tag_pair = try std.fmt.allocPrint(allocator, "{s}\t{s}", .{ bucket_key, physical });
+            const tag_pair = try std.fmt.allocPrint(a, "{s}\t{s}", .{ bucket_key, physical });
             var found = false;
             for (seen_tags.items) |s| if (std.mem.eql(u8, s, tag_pair)) {
                 found = true;
                 break;
             };
             if (!found) {
-                try seen_tags.append(allocator, tag_pair);
-                try account_tags_buf.appendSlice(allocator, tag_pair);
-                try account_tags_buf.append(allocator, '\n');
-            } else {
-                allocator.free(tag_pair);
+                try seen_tags.append(a, tag_pair);
+                try account_tags_buf.appendSlice(a, tag_pair);
+                try account_tags_buf.append(a, '\n');
             }
         }
 
-        // Find or create bucket
         var bucket_idx: ?usize = null;
         for (buckets.items, 0..) |b, idx| {
             if (std.mem.eql(u8, b.key, bucket_key)) {
@@ -10067,17 +9864,15 @@ fn runExportSourcesWithAccountList(
         if (bucket_idx == null) {
             const is_user = std.mem.eql(u8, bucket_key, "user");
             const path = if (is_user)
-                try std.fmt.allocPrint(allocator, "{s}/local_0_user.txt", .{output_dir})
+                try std.fmt.allocPrint(a, "{s}/local_0_user.txt", .{output_dir})
             else blk: {
                 next_sub_idx += 1;
-                break :blk try std.fmt.allocPrint(allocator, "{s}/local_{d}_{s}.txt", .{ output_dir, next_sub_idx, bucket_key });
+                break :blk try std.fmt.allocPrint(a, "{s}/local_{d}_{s}.txt", .{ output_dir, next_sub_idx, bucket_key });
             };
-            errdefer allocator.free(path);
-            const display_label = try resolveBucketDisplayLabelAlloc(allocator, bucket_key, node, group_label, accounts);
-            errdefer allocator.free(display_label);
-            try buckets.append(allocator, .{
-                .source = try allocator.dupe(u8, if (is_user) "user" else "subscribe"),
-                .key = try allocator.dupe(u8, bucket_key),
+            const display_label = try resolveBucketDisplayLabelAlloc(a, bucket_key, node, group_label, accounts);
+            try buckets.append(a, .{
+                .source = try a.dupe(u8, if (is_user) "user" else "subscribe"),
+                .key = bucket_key,
                 .label = display_label,
                 .path = path,
                 .count = 0,
@@ -10087,34 +9882,31 @@ fn runExportSourcesWithAccountList(
         }
 
         var bucket = &buckets.items[bucket_idx.?];
-        try bucket.content.appendSlice(allocator, node.raw_json);
-        try bucket.content.append(allocator, '\n');
+        try bucket.content.appendSlice(a, node.raw_json);
+        try bucket.content.append(a, '\n');
         bucket.count += 1;
 
-        try all_jsonl.appendSlice(allocator, node.raw_json);
-        try all_jsonl.append(allocator, '\n');
+        try all_jsonl.appendSlice(a, node.raw_json);
+        try all_jsonl.append(a, '\n');
     }
 
     if (query.all_jsonl_path) |all_jsonl_path| {
         try writeFileAtomic(all_jsonl_path, all_jsonl.items);
     }
-    try writeSourceBuckets(allocator, &buckets);
-    try writeSourceMetaFile(allocator, meta_path, buckets.items);
+    try writeSourceBuckets(a, &buckets);
+    try writeSourceMetaFile(a, meta_path, buckets.items);
 
-    const tags_path = try std.fmt.allocPrint(allocator, "{s}/account_tags.tsv", .{output_dir});
-    defer allocator.free(tags_path);
+    const tags_path = try std.fmt.allocPrint(a, "{s}/account_tags.tsv", .{output_dir});
     try writeFileAtomic(tags_path, account_tags_buf.items);
 
-    const unbound_path = try std.fmt.allocPrint(allocator, "{s}/unbound_accounts", .{output_dir});
-    defer allocator.free(unbound_path);
+    const unbound_path = try std.fmt.allocPrint(a, "{s}/unbound_accounts", .{output_dir});
     if (unbound_buf.items.len > 0) {
         try writeFileAtomic(unbound_path, unbound_buf.items);
     } else {
         std.fs.cwd().deleteFile(unbound_path) catch {};
     }
 
-    const long_hash_path = try std.fmt.allocPrint(allocator, "{s}/long_hash_accounts", .{output_dir});
-    defer allocator.free(long_hash_path);
+    const long_hash_path = try std.fmt.allocPrint(a, "{s}/long_hash_accounts", .{output_dir});
     if (long_hash_buf.items.len > 0) {
         try writeFileAtomic(long_hash_path, long_hash_buf.items);
     } else {
@@ -10124,7 +9916,7 @@ fn runExportSourcesWithAccountList(
     switch (format) {
         .text => try writeSourceExportText(std.fs.File.stdout().deprecatedWriter(), buckets.items, nodes.len),
         .shell => try writeSourceExportShell(std.fs.File.stdout().deprecatedWriter(), buckets.items, nodes.len),
-        .json => try writeSourceExportJson(allocator, std.fs.File.stdout().deprecatedWriter(), buckets.items, nodes.len),
+        .json => try writeSourceExportJson(a, std.fs.File.stdout().deprecatedWriter(), buckets.items, nodes.len),
         else => unreachable,
     }
 }
@@ -10212,18 +10004,6 @@ fn appendRefNotice(
         .new_id = try allocator.dupe(u8, new_id),
         .reason = try allocator.dupe(u8, reason),
     });
-}
-
-fn jsonValueToTextAlloc(allocator: std.mem.Allocator, val: ?std.json.Value) ![]u8 {
-    const v = val orelse return try allocator.dupe(u8, "");
-    return switch (v) {
-        .string => |s| try allocator.dupe(u8, s),
-        .integer => |n| try std.fmt.allocPrint(allocator, "{d}", .{n}),
-        .float => |f| try std.fmt.allocPrint(allocator, "{d}", .{f}),
-        .bool => |b| try allocator.dupe(u8, if (b) "true" else "false"),
-        .null => try allocator.dupe(u8, ""),
-        else => try allocator.dupe(u8, ""),
-    };
 }
 
 fn serializeNoticePayloadAlloc(allocator: std.mem.Allocator, notices: []const RefNoticeItem, ts_ms: u64) ![]u8 {
@@ -11356,32 +11136,25 @@ fn writeSortedUniqueLinesFile(allocator: std.mem.Allocator, path: []const u8, it
 }
 
 const AirportTargetRow = struct {
-    target_id: []u8,
-    airport_identity: []u8,
-    label: []u8,
-    plan: []u8,
-    domain_file: []u8,
-    urls_file: []u8,
-    urls: std.ArrayList([]u8),
-
-    fn deinit(self: *AirportTargetRow, allocator: std.mem.Allocator) void {
-        allocator.free(self.target_id);
-        allocator.free(self.airport_identity);
-        allocator.free(self.label);
-        allocator.free(self.plan);
-        allocator.free(self.domain_file);
-        allocator.free(self.urls_file);
-        for (self.urls.items) |u| allocator.free(u);
-        self.urls.deinit(allocator);
-    }
+    target_id: []const u8,
+    airport_identity: []const u8,
+    label: []const u8,
+    plan: []const u8,
+    domain_file: []const u8,
+    urls_file: []const u8,
+    urls: []const []const u8,
 };
 
 const AirportMeta = struct {
-    label: []u8,
-    plan: []u8,
+    label: []const u8,
+    plan: []const u8,
 };
 
 fn runAirportDnsRuntime(allocator: std.mem.Allocator, query: QueryOptions) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
     const conf_dir = query.conf_dir orelse "/koolshare/configs/fancyss";
     const airport_domains_path = query.airport_domains_path orelse "/koolshare/configs/fancyss/node_airport_domains.txt";
     const out_dir = query.output_dir orelse "/tmp";
@@ -11391,28 +11164,17 @@ fn runAirportDnsRuntime(allocator: std.mem.Allocator, query: QueryOptions) !void
 
     clearAirportRuntimeFiles(out_dir);
 
-    const index_path = try std.fmt.allocPrint(allocator, "{s}/airport_special.list", .{conf_dir});
-    defer allocator.free(index_path);
-
-    const index_content = readFileAllocCompat(allocator, index_path, 1024 * 1024) catch {
+    const index_path = try std.fmt.allocPrint(a, "{s}/airport_special.list", .{conf_dir});
+    const index_content = readFileAllocCompat(a, index_path, 1024 * 1024) catch {
         try stdout.print("0{c}0{c}{c}{c}\n", .{ sep, sep, sep, sep });
         return;
     };
-    defer allocator.free(index_content);
-
-    const domains_content = readFileAllocCompat(allocator, airport_domains_path, 4 * 1024 * 1024) catch {
+    const domains_content = readFileAllocCompat(a, airport_domains_path, 4 * 1024 * 1024) catch {
         try stdout.print("0{c}0{c}{c}{c}\n", .{ sep, sep, sep, sep });
         return;
     };
-    defer allocator.free(domains_content);
 
-    // Map airport_id -> list of domains (borrowed slices into domains_content)
-    var domains_by_airport = std.StringHashMap(std.ArrayList([]const u8)).init(allocator);
-    defer {
-        var it = domains_by_airport.valueIterator();
-        while (it.next()) |list| list.deinit(allocator);
-        domains_by_airport.deinit();
-    }
+    var domains_by_airport = std.StringHashMap(std.ArrayList([]const u8)).init(a);
     {
         var lines = std.mem.splitScalar(u8, domains_content, '\n');
         while (lines.next()) |raw_line| {
@@ -11424,30 +11186,24 @@ fn runAirportDnsRuntime(allocator: std.mem.Allocator, query: QueryOptions) !void
             const dom = if (std.mem.indexOfScalar(u8, rest, '\t')) |t2| rest[0..t2] else rest;
             if (aid.len == 0 or dom.len == 0) continue;
             const gop = try domains_by_airport.getOrPut(aid);
-            if (!gop.found_existing) {
-                gop.value_ptr.* = std.ArrayList([]const u8){};
-            }
-            try gop.value_ptr.append(allocator, dom);
+            if (!gop.found_existing) gop.value_ptr.* = .{};
+            try gop.value_ptr.append(a, dom);
         }
     }
 
-    // Active identities in index order (first_active uses index order; processing uses sorted unique)
     var active_in_order = std.ArrayList([]const u8){};
-    defer active_in_order.deinit(allocator);
-    var active_set = std.StringHashMap(void).init(allocator);
-    defer active_set.deinit();
+    var active_set = std.StringHashMap(void).init(a);
     {
         var lines = std.mem.splitScalar(u8, index_content, '\n');
         while (lines.next()) |raw_line| {
             const line = std.mem.trim(u8, raw_line, " \t\r\n");
             if (line.len == 0 or line[0] == '#') continue;
             if (!domains_by_airport.contains(line)) continue;
-            const conf_path = try std.fmt.allocPrint(allocator, "{s}/{s}.conf", .{ conf_dir, line });
-            defer allocator.free(conf_path);
+            const conf_path = try std.fmt.allocPrint(a, "{s}/{s}.conf", .{ conf_dir, line });
             if (!fileExists(conf_path)) continue;
             if (!active_set.contains(line)) {
                 try active_set.put(line, {});
-                try active_in_order.append(allocator, line);
+                try active_in_order.append(a, line);
             }
         }
     }
@@ -11458,68 +11214,37 @@ fn runAirportDnsRuntime(allocator: std.mem.Allocator, query: QueryOptions) !void
     }
 
     var other_domains = std.ArrayList([]const u8){};
-    defer other_domains.deinit(allocator);
     var airport_all_domains = std.ArrayList([]const u8){};
-    defer airport_all_domains.deinit(allocator);
 
-    // Non-active airport domains go directly to other_domains
     {
         var it = domains_by_airport.iterator();
         while (it.next()) |entry| {
             if (!active_set.contains(entry.key_ptr.*)) {
-                for (entry.value_ptr.items) |dom| {
-                    try other_domains.append(allocator, dom);
-                }
+                for (entry.value_ptr.items) |dom| try other_domains.append(a, dom);
             }
         }
     }
 
-    const active_sorted = try allocator.dupe([]const u8, active_in_order.items);
-    defer allocator.free(active_sorted);
+    const active_sorted = try a.dupe([]const u8, active_in_order.items);
     std.mem.sort([]const u8, active_sorted, {}, lessThanString);
 
-    var metas = std.StringHashMap(AirportMeta).init(allocator);
-    defer {
-        var it = metas.valueIterator();
-        while (it.next()) |m| {
-            allocator.free(m.label);
-            allocator.free(m.plan);
-        }
-        metas.deinit();
-    }
-
+    var metas = std.StringHashMap(AirportMeta).init(a);
     var targets = std.ArrayList(AirportTargetRow){};
-    defer {
-        for (targets.items) |*t| t.deinit(allocator);
-        targets.deinit(allocator);
-    }
 
     for (active_sorted) |aid| {
-        const conf_path = try std.fmt.allocPrint(allocator, "{s}/{s}.conf", .{ conf_dir, aid });
-        defer allocator.free(conf_path);
-        const conf_content = readFileAllocCompat(allocator, conf_path, 1024 * 1024) catch continue;
-        defer allocator.free(conf_content);
+        const conf_path = try std.fmt.allocPrint(a, "{s}/{s}.conf", .{ conf_dir, aid });
+        const conf_content = readFileAllocCompat(a, conf_path, 1024 * 1024) catch continue;
 
         var conf_label: []const u8 = "";
         var conf_plan: []const u8 = "";
         var default_urls = std.ArrayList([]const u8){};
-        defer default_urls.deinit(allocator);
 
         const PolicyPat = struct {
-            pat_lower: []u8,
-            urls: std.ArrayList([]u8),
+            pat_lower: []const u8,
+            urls: std.ArrayList([]const u8),
         };
         var pol_pats = std.ArrayList(PolicyPat){};
-        defer {
-            for (pol_pats.items) |*pp| {
-                allocator.free(pp.pat_lower);
-                for (pp.urls.items) |u| allocator.free(u);
-                pp.urls.deinit(allocator);
-            }
-            pol_pats.deinit(allocator);
-        }
-        var pat_index = std.StringHashMap(usize).init(allocator);
-        defer pat_index.deinit();
+        var pat_index = std.StringHashMap(usize).init(a);
 
         var lines = std.mem.splitScalar(u8, conf_content, '\n');
         while (lines.next()) |raw_line| {
@@ -11541,9 +11266,8 @@ fn runAirportDnsRuntime(allocator: std.mem.Allocator, query: QueryOptions) !void
                 const pat_raw = pol[0..bar];
                 const url_raw = pol[bar + 1 ..];
                 if (pat_raw.len == 0 or url_raw.len == 0) continue;
-                const pat_lower = try std.ascii.allocLowerString(allocator, pat_raw);
+                const pat_lower = try std.ascii.allocLowerString(a, pat_raw);
                 if (pat_index.get(pat_lower)) |pidx| {
-                    allocator.free(pat_lower);
                     var dup = false;
                     for (pol_pats.items[pidx].urls.items) |existing| {
                         if (std.mem.eql(u8, existing, url_raw)) {
@@ -11551,115 +11275,88 @@ fn runAirportDnsRuntime(allocator: std.mem.Allocator, query: QueryOptions) !void
                             break;
                         }
                     }
-                    if (!dup) {
-                        try pol_pats.items[pidx].urls.append(allocator, try allocator.dupe(u8, url_raw));
-                    }
+                    if (!dup) try pol_pats.items[pidx].urls.append(a, url_raw);
                 } else {
                     const pidx = pol_pats.items.len;
-                    var ulist = std.ArrayList([]u8){};
-                    try ulist.append(allocator, try allocator.dupe(u8, url_raw));
-                    try pol_pats.append(allocator, .{ .pat_lower = pat_lower, .urls = ulist });
-                    try pat_index.put(pol_pats.items[pidx].pat_lower, pidx);
+                    var ulist = std.ArrayList([]const u8){};
+                    try ulist.append(a, url_raw);
+                    try pol_pats.append(a, .{ .pat_lower = pat_lower, .urls = ulist });
+                    try pat_index.put(pat_lower, pidx);
                 }
                 continue;
             }
             if (isKeyValueConfLine(line)) continue;
-            try default_urls.append(allocator, line);
+            try default_urls.append(a, line);
         }
 
         const eff_label = if (conf_label.len > 0) conf_label else aid;
         const eff_plan = if (conf_plan.len > 0) conf_plan else "smartdns";
-        try metas.put(aid, .{
-            .label = try allocator.dupe(u8, eff_label),
-            .plan = try allocator.dupe(u8, eff_plan),
-        });
+        try metas.put(aid, .{ .label = eff_label, .plan = eff_plan });
 
-        const default_urls_file = try std.fmt.allocPrint(allocator, "{s}/ss_node_domains_airport_urls_{s}.txt", .{ out_dir, aid });
-        defer allocator.free(default_urls_file);
-        const default_domain_file = try std.fmt.allocPrint(allocator, "{s}/ss_node_domains_airport_{s}.txt", .{ out_dir, aid });
-        defer allocator.free(default_domain_file);
+        const default_urls_file = try std.fmt.allocPrint(a, "{s}/ss_node_domains_airport_urls_{s}.txt", .{ out_dir, aid });
+        const default_domain_file = try std.fmt.allocPrint(a, "{s}/ss_node_domains_airport_{s}.txt", .{ out_dir, aid });
 
-        const has_default_urls = try writeSortedUniqueLinesFile(allocator, default_urls_file, default_urls.items);
+        const has_default_urls = try writeSortedUniqueLinesFile(a, default_urls_file, default_urls.items);
         const raw_doms = domains_by_airport.get(aid).?.items;
-        // Deduplicate & sort airport domains
-        const sorted_doms_buf = try allocator.dupe([]const u8, raw_doms);
-        defer allocator.free(sorted_doms_buf);
+        const sorted_doms_buf = try a.dupe([]const u8, raw_doms);
         std.mem.sort([]const u8, sorted_doms_buf, {}, lessThanString);
         var unique_doms = std.ArrayList([]const u8){};
-        defer unique_doms.deinit(allocator);
         for (sorted_doms_buf) |d| {
             if (unique_doms.items.len > 0 and std.mem.eql(u8, unique_doms.items[unique_doms.items.len - 1], d)) continue;
-            try unique_doms.append(allocator, d);
+            try unique_doms.append(a, d);
         }
 
         if (pol_pats.items.len == 0) {
             if (has_default_urls and unique_doms.items.len > 0) {
-                _ = try writeSortedUniqueLinesFile(allocator, default_domain_file, unique_doms.items);
-                for (unique_doms.items) |d| try airport_all_domains.append(allocator, d);
-                var row_urls = std.ArrayList([]u8){};
-                for (default_urls.items) |u| try row_urls.append(allocator, try allocator.dupe(u8, u));
-                try targets.append(allocator, .{
-                    .target_id = try allocator.dupe(u8, aid),
-                    .airport_identity = try allocator.dupe(u8, aid),
-                    .label = try allocator.dupe(u8, eff_label),
-                    .plan = try allocator.dupe(u8, eff_plan),
-                    .domain_file = try allocator.dupe(u8, default_domain_file),
-                    .urls_file = try allocator.dupe(u8, default_urls_file),
-                    .urls = row_urls,
+                _ = try writeSortedUniqueLinesFile(a, default_domain_file, unique_doms.items);
+                for (unique_doms.items) |d| try airport_all_domains.append(a, d);
+                try targets.append(a, .{
+                    .target_id = aid,
+                    .airport_identity = aid,
+                    .label = eff_label,
+                    .plan = eff_plan,
+                    .domain_file = default_domain_file,
+                    .urls_file = default_urls_file,
+                    .urls = default_urls.items,
                 });
             } else {
                 std.fs.cwd().deleteFile(default_urls_file) catch {};
                 std.fs.cwd().deleteFile(default_domain_file) catch {};
-                for (unique_doms.items) |d| try other_domains.append(allocator, d);
+                for (unique_doms.items) |d| try other_domains.append(a, d);
             }
         } else {
-            // Group patterns by identical \n-joined URL signature (1-based group index p1, p2...)
             const PolicyGroup = struct {
-                sig: []u8,
-                urls: []const []u8,
+                sig: []const u8,
+                urls: []const []const u8,
                 domains: std.ArrayList([]const u8),
             };
             var groups = std.ArrayList(PolicyGroup){};
-            defer {
-                for (groups.items) |*g| {
-                    allocator.free(g.sig);
-                    g.domains.deinit(allocator);
-                }
-                groups.deinit(allocator);
-            }
-            var sig_to_grp = std.StringHashMap(usize).init(allocator);
-            defer sig_to_grp.deinit();
-            var pat_grp = try allocator.alloc(usize, pol_pats.items.len);
-            defer allocator.free(pat_grp);
+            var sig_to_grp = std.StringHashMap(usize).init(a);
+            var pat_grp = try a.alloc(usize, pol_pats.items.len);
 
             for (pol_pats.items, 0..) |pp, pi| {
                 var sig_buf = std.ArrayList(u8){};
-                defer sig_buf.deinit(allocator);
                 for (pp.urls.items, 0..) |u, ui| {
-                    if (ui > 0) try sig_buf.append(allocator, '\n');
-                    try sig_buf.appendSlice(allocator, u);
+                    if (ui > 0) try sig_buf.append(a, '\n');
+                    try sig_buf.appendSlice(a, u);
                 }
                 if (sig_to_grp.get(sig_buf.items)) |gidx| {
                     pat_grp[pi] = gidx;
                 } else {
                     const gidx = groups.items.len;
-                    const sig_owned = try allocator.dupe(u8, sig_buf.items);
-                    try groups.append(allocator, .{
-                        .sig = sig_owned,
+                    try groups.append(a, .{
+                        .sig = sig_buf.items,
                         .urls = pp.urls.items,
-                        .domains = std.ArrayList([]const u8){},
+                        .domains = .{},
                     });
-                    try sig_to_grp.put(sig_owned, gidx);
+                    try sig_to_grp.put(sig_buf.items, gidx);
                     pat_grp[pi] = gidx;
                 }
             }
 
             var def_doms = std.ArrayList([]const u8){};
-            defer def_doms.deinit(allocator);
-
             for (unique_doms.items) |orig_dom| {
-                const dom_lower = try std.ascii.allocLowerString(allocator, orig_dom);
-                defer allocator.free(dom_lower);
+                const dom_lower = try std.ascii.allocLowerString(a, orig_dom);
                 var best_score: usize = 0;
                 var best_grp: ?usize = null;
                 for (pol_pats.items, 0..) |pp, pi| {
@@ -11667,26 +11364,18 @@ fn runAirportDnsRuntime(allocator: std.mem.Allocator, query: QueryOptions) !void
                     var sc: usize = 0;
                     if (std.mem.startsWith(u8, p, "+.")) {
                         const suf = p[2..];
-                        if (std.mem.eql(u8, dom_lower, suf) or endsWithDotLabel(dom_lower, suf)) {
-                            sc = 1000 + suf.len;
-                        }
+                        if (std.mem.eql(u8, dom_lower, suf) or endsWithDotLabel(dom_lower, suf)) sc = 1000 + suf.len;
                     } else if (std.mem.startsWith(u8, p, "*.")) {
                         const suf = p[2..];
                         if (endsWithDotLabel(dom_lower, suf)) {
                             const prefix = dom_lower[0 .. dom_lower.len - suf.len - 1];
-                            if (std.mem.indexOfScalar(u8, prefix, '.') == null) {
-                                sc = 1000 + suf.len;
-                            }
+                            if (std.mem.indexOfScalar(u8, prefix, '.') == null) sc = 1000 + suf.len;
                         }
                     } else if (std.mem.startsWith(u8, p, ".")) {
                         const suf = p[1..];
-                        if (endsWithDotLabel(dom_lower, suf)) {
-                            sc = 1000 + suf.len;
-                        }
-                    } else {
-                        if (std.mem.eql(u8, dom_lower, p)) {
-                            sc = 2000 + p.len;
-                        }
+                        if (endsWithDotLabel(dom_lower, suf)) sc = 1000 + suf.len;
+                    } else if (std.mem.eql(u8, dom_lower, p)) {
+                        sc = 2000 + p.len;
                     }
                     if (sc > best_score) {
                         best_score = sc;
@@ -11694,27 +11383,25 @@ fn runAirportDnsRuntime(allocator: std.mem.Allocator, query: QueryOptions) !void
                     }
                 }
                 if (best_grp) |gidx| {
-                    try groups.items[gidx].domains.append(allocator, orig_dom);
+                    try groups.items[gidx].domains.append(a, orig_dom);
                 } else if (has_default_urls) {
-                    try def_doms.append(allocator, orig_dom);
+                    try def_doms.append(a, orig_dom);
                 } else {
-                    try other_domains.append(allocator, orig_dom);
+                    try other_domains.append(a, orig_dom);
                 }
             }
 
             if (has_default_urls and def_doms.items.len > 0) {
-                _ = try writeSortedUniqueLinesFile(allocator, default_domain_file, def_doms.items);
-                for (def_doms.items) |d| try airport_all_domains.append(allocator, d);
-                var row_urls = std.ArrayList([]u8){};
-                for (default_urls.items) |u| try row_urls.append(allocator, try allocator.dupe(u8, u));
-                try targets.append(allocator, .{
-                    .target_id = try allocator.dupe(u8, aid),
-                    .airport_identity = try allocator.dupe(u8, aid),
-                    .label = try allocator.dupe(u8, eff_label),
-                    .plan = try allocator.dupe(u8, eff_plan),
-                    .domain_file = try allocator.dupe(u8, default_domain_file),
-                    .urls_file = try allocator.dupe(u8, default_urls_file),
-                    .urls = row_urls,
+                _ = try writeSortedUniqueLinesFile(a, default_domain_file, def_doms.items);
+                for (def_doms.items) |d| try airport_all_domains.append(a, d);
+                try targets.append(a, .{
+                    .target_id = aid,
+                    .airport_identity = aid,
+                    .label = eff_label,
+                    .plan = eff_plan,
+                    .domain_file = default_domain_file,
+                    .urls_file = default_urls_file,
+                    .urls = default_urls.items,
                 });
             } else {
                 std.fs.cwd().deleteFile(default_domain_file) catch {};
@@ -11724,45 +11411,35 @@ fn runAirportDnsRuntime(allocator: std.mem.Allocator, query: QueryOptions) !void
             for (groups.items, 0..) |g, gi| {
                 if (g.domains.items.len == 0) continue;
                 const gnum = gi + 1;
-                const tid = try std.fmt.allocPrint(allocator, "{s}_p{d}", .{ aid, gnum });
-                defer allocator.free(tid);
-                const d_file = try std.fmt.allocPrint(allocator, "{s}/ss_node_domains_airport_{s}_p{d}.txt", .{ out_dir, aid, gnum });
-                defer allocator.free(d_file);
-                const u_file = try std.fmt.allocPrint(allocator, "{s}/ss_node_domains_airport_urls_{s}_p{d}.txt", .{ out_dir, aid, gnum });
-                defer allocator.free(u_file);
+                const tid = try std.fmt.allocPrint(a, "{s}_p{d}", .{ aid, gnum });
+                const d_file = try std.fmt.allocPrint(a, "{s}/ss_node_domains_airport_{s}_p{d}.txt", .{ out_dir, aid, gnum });
+                const u_file = try std.fmt.allocPrint(a, "{s}/ss_node_domains_airport_urls_{s}_p{d}.txt", .{ out_dir, aid, gnum });
 
-                const u_blob = try std.fmt.allocPrint(allocator, "{s}\n", .{g.sig});
-                defer allocator.free(u_blob);
+                const u_blob = try std.fmt.allocPrint(a, "{s}\n", .{g.sig});
                 try writeFileAtomic(u_file, u_blob);
-                _ = try writeSortedUniqueLinesFile(allocator, d_file, g.domains.items);
-                for (g.domains.items) |d| try airport_all_domains.append(allocator, d);
+                _ = try writeSortedUniqueLinesFile(a, d_file, g.domains.items);
+                for (g.domains.items) |d| try airport_all_domains.append(a, d);
 
-                var row_urls = std.ArrayList([]u8){};
-                for (g.urls) |u| try row_urls.append(allocator, try allocator.dupe(u8, u));
-                try targets.append(allocator, .{
-                    .target_id = try allocator.dupe(u8, tid),
-                    .airport_identity = try allocator.dupe(u8, aid),
-                    .label = try allocator.dupe(u8, eff_label),
-                    .plan = try allocator.dupe(u8, eff_plan),
-                    .domain_file = try allocator.dupe(u8, d_file),
-                    .urls_file = try allocator.dupe(u8, u_file),
-                    .urls = row_urls,
+                try targets.append(a, .{
+                    .target_id = tid,
+                    .airport_identity = aid,
+                    .label = eff_label,
+                    .plan = eff_plan,
+                    .domain_file = d_file,
+                    .urls_file = u_file,
+                    .urls = g.urls,
                 });
             }
         }
     }
 
-    const targets_path = try std.fmt.allocPrint(allocator, "{s}/ss_node_domains_airport_targets.tsv", .{out_dir});
-    defer allocator.free(targets_path);
-    const airport_path = try std.fmt.allocPrint(allocator, "{s}/ss_node_domains_airport.txt", .{out_dir});
-    defer allocator.free(airport_path);
-    const other_path = try std.fmt.allocPrint(allocator, "{s}/ss_node_domains_other.txt", .{out_dir});
-    defer allocator.free(other_path);
-    const dns_all_path = try std.fmt.allocPrint(allocator, "{s}/ss_node_domains_airport_dns.txt", .{out_dir});
-    defer allocator.free(dns_all_path);
+    const targets_path = try std.fmt.allocPrint(a, "{s}/ss_node_domains_airport_targets.tsv", .{out_dir});
+    const airport_path = try std.fmt.allocPrint(a, "{s}/ss_node_domains_airport.txt", .{out_dir});
+    const other_path = try std.fmt.allocPrint(a, "{s}/ss_node_domains_other.txt", .{out_dir});
+    const dns_all_path = try std.fmt.allocPrint(a, "{s}/ss_node_domains_airport_dns.txt", .{out_dir});
 
-    _ = try writeSortedUniqueLinesFile(allocator, airport_path, airport_all_domains.items);
-    _ = try writeSortedUniqueLinesFile(allocator, other_path, other_domains.items);
+    _ = try writeSortedUniqueLinesFile(a, airport_path, airport_all_domains.items);
+    _ = try writeSortedUniqueLinesFile(a, other_path, other_domains.items);
 
     if (targets.items.len == 0) {
         std.fs.cwd().deleteFile(targets_path) catch {};
@@ -11773,8 +11450,7 @@ fn runAirportDnsRuntime(allocator: std.mem.Allocator, query: QueryOptions) !void
 
     {
         var tbuf = std.ArrayList(u8){};
-        defer tbuf.deinit(allocator);
-        const tw = tbuf.writer(allocator);
+        const tw = tbuf.writer(a);
         for (targets.items) |t| {
             try tw.print("{s}{c}{s}{c}{s}{c}{s}{c}{s}{c}{s}\n", .{
                 t.target_id, sep, t.airport_identity, sep, t.label, sep, t.plan, sep, t.domain_file, sep, t.urls_file,
@@ -11783,40 +11459,22 @@ fn runAirportDnsRuntime(allocator: std.mem.Allocator, query: QueryOptions) !void
         try writeFileAtomic(targets_path, tbuf.items);
     }
 
-    // Write ss_node_domains_airport_dns.txt and per-airport ss_node_domains_airport_dns_<id>.txt
-    var all_dns_hosts = std.ArrayList([]u8){};
-    defer {
-        for (all_dns_hosts.items) |h| allocator.free(h);
-        all_dns_hosts.deinit(allocator);
-    }
+    var all_dns_hosts = std.ArrayList([]const u8){};
     for (active_sorted) |aid| {
-        var per_hosts = std.ArrayList([]u8){};
-        defer {
-            for (per_hosts.items) |h| allocator.free(h);
-            per_hosts.deinit(allocator);
-        }
+        var per_hosts = std.ArrayList([]const u8){};
         for (targets.items) |t| {
             if (!std.mem.eql(u8, t.airport_identity, aid)) continue;
-            for (t.urls.items) |u| {
-                if (try extractAirportDnsHostAlloc(allocator, u)) |h| {
-                    try per_hosts.append(allocator, h);
-                    try all_dns_hosts.append(allocator, try allocator.dupe(u8, h));
+            for (t.urls) |u| {
+                if (try extractAirportDnsHostAlloc(a, u)) |h| {
+                    try per_hosts.append(a, h);
+                    try all_dns_hosts.append(a, h);
                 }
             }
         }
-        const per_dns_path = try std.fmt.allocPrint(allocator, "{s}/ss_node_domains_airport_dns_{s}.txt", .{ out_dir, aid });
-        defer allocator.free(per_dns_path);
-        const per_slices = try allocator.alloc([]const u8, per_hosts.items.len);
-        defer allocator.free(per_slices);
-        for (per_hosts.items, 0..) |h, i| per_slices[i] = h;
-        _ = try writeSortedUniqueLinesFile(allocator, per_dns_path, per_slices);
+        const per_dns_path = try std.fmt.allocPrint(a, "{s}/ss_node_domains_airport_dns_{s}.txt", .{ out_dir, aid });
+        _ = try writeSortedUniqueLinesFile(a, per_dns_path, per_hosts.items);
     }
-    {
-        const all_slices = try allocator.alloc([]const u8, all_dns_hosts.items.len);
-        defer allocator.free(all_slices);
-        for (all_dns_hosts.items, 0..) |h, i| all_slices[i] = h;
-        _ = try writeSortedUniqueLinesFile(allocator, dns_all_path, all_slices);
-    }
+    _ = try writeSortedUniqueLinesFile(a, dns_all_path, all_dns_hosts.items);
 
     var matched: u8 = '0';
     var chosen_id: []const u8 = active_in_order.items[0];

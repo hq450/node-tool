@@ -458,25 +458,72 @@ pub fn run(s: Store, in: Value, op: Text, w: *std.Io.Writer) !void {
         return reply(w, .{ .ok = true, .status = "applied", .savedRev = x.next.saved.rev, .appliedRev = x.next.applied.rev });
     }
     if (job != null) return error.RecoveryRequired;
-    if (!ctx.includes(&.{ "usage", "check", "stage" }, op)) return error.InvalidOperation;
+    if (!ctx.includes(&.{ "usage", "check", "stage", "prepare" }, op)) return error.InvalidOperation;
     try archive.guard(s, h, "catalog", in);
     const usage = eq(op, "usage");
-    if (!usage and (try required(in, "catalog")) != .object) return error.InvalidCatalog;
+    const preparing = eq(op, "prepare");
     const query = if (usage) try required(in, "query") else Value.null;
     if (usage and (query != .object or !ctx.includes(&.{ "node", "preset" }, try read(query, "kind", "")) or (try read(query, "id", "")).len == 0)) return error.InvalidQuery;
     const running = try s.validate(h.applied);
-    const live = try project(&audit, running, "applied", in, query);
+    var eff_in = in;
+    if (preparing and (in.object.get("catalog") == null or in.object.get("catalog").? == .null)) {
+        const sw = in.object.get("switchMain") orelse return error.InvalidCatalog;
+        if (sw != .object) return error.InvalidCatalog;
+        const to_id = try read(sw, "toId", "");
+        const to_ident = try read(sw, "toIdentity", "");
+        if (to_id.len == 0) return error.InvalidCatalog;
+        const rsnap = try required(running, "snapshot");
+        const rnodes = try required(rsnap, "nodes");
+        if (rnodes != .array) return error.InvalidCatalog;
+        const cur_main = try read(rsnap, "mainId", "");
+        var found_to: ?Value = null;
+        var cur_ident: Text = "";
+        for (rnodes.array.items) |n| {
+            if (n != .object) continue;
+            const nid = try read(n, "id", "");
+            if (eq(nid, cur_main)) cur_ident = try read(n, "identity", "");
+            if (eq(nid, to_id)) found_to = n;
+        }
+        const tn = found_to orelse {
+            try w.writeAll("{\"ok\":false,\"status\":\"need_full_catalog\"}\n");
+            return;
+        };
+        const tn_ident = try read(tn, "identity", "");
+        if (to_ident.len > 0 and !eq(tn_ident, to_ident)) {
+            try w.writeAll("{\"ok\":false,\"status\":\"need_full_catalog\"}\n");
+            return;
+        }
+        var cat_obj = std.json.ObjectMap.init(a);
+        for ([_]Text{ "mainMode", "proxyIpv6", "capabilities", "xrayLists", "presets", "rulesetRev", "nodes" }) |k| {
+            if (rsnap.object.get(k)) |v| try cat_obj.put(k, v);
+        }
+        var req_obj = std.json.ObjectMap.init(a);
+        try req_obj.put("op", .{ .string = "catalog-prepare" });
+        try req_obj.put("catalog", .{ .object = cat_obj });
+        if (!eq(cur_main, to_id)) {
+            var sw_obj = std.json.ObjectMap.init(a);
+            try sw_obj.put("fromId", .{ .string = cur_main });
+            try sw_obj.put("fromIdentity", .{ .string = cur_ident });
+            try sw_obj.put("toId", .{ .string = to_id });
+            try sw_obj.put("toIdentity", .{ .string = tn_ident });
+            try req_obj.put("switchMain", .{ .object = sw_obj });
+        }
+        eff_in = .{ .object = req_obj };
+    } else if (!usage and (try required(eff_in, "catalog")) != .object) {
+        return error.InvalidCatalog;
+    }
+    const live = try project(&audit, running, "applied", eff_in, query);
     const separate = !eq(h.saved.key, h.applied.key);
     var draft = live;
     if (separate) {
         const saved = try s.validate(h.saved);
-        var draft_in = in;
+        var draft_in = eff_in;
         if (!usage) {
             // A pending edit to the custom library is private to the draft.
             const before = (try required(running, "snapshot")).object.get("customPresets") orelse Value.null;
             const edits = (try required(saved, "snapshot")).object.get("customPresets") orelse Value.null;
             if (!try unchanged(a, before, edits)) {
-                draft_in = try pack(a, in);
+                draft_in = try pack(a, eff_in);
                 _ = draft_in.object.getPtr("catalog").?.object.orderedRemove("customPresets");
             }
         }
@@ -497,11 +544,29 @@ pub fn run(s: Store, in: Value, op: Text, w: *std.Io.Writer) !void {
         const status: Text = if (audit.blocked) "blocked" else if (changed) "changed" else "noop";
         return reply(w, .{ .ok = !audit.blocked, .status = status, .ticket = ticket, .report = report, .savedRev = h.saved.rev, .appliedRev = h.applied.rev });
     }
-    if (!eq(ticket, try read(in, "ticket", "")) or h.saved.rev > 9007199254740989) return error.RevisionConflict;
+    if (!preparing and (!eq(ticket, try read(in, "ticket", "")) or h.saved.rev > 9007199254740989)) return error.RevisionConflict;
+    if (h.saved.rev > 9007199254740989) return error.RevisionConflict;
     const nextLive = try generation(s, live, h.saved.rev + 1);
     const nextDraft = if (separate) try generation(s, draft, h.saved.rev + 2) else nextLive;
     const next = journal.Head{ .applied = nextLive, .saved = nextDraft, .previous = h.applied, .commitId = ticket };
     try s.write(pending, Job{ .prior = h, .next = next, .ticket = ticket });
+    if (preparing) {
+        const preview_val = try @import("shunt_preview.zig").compileValue(a, try required(running, "snapshot"), try required(live.input, "snapshot"), nextLive.rev);
+        var out_obj = std.json.ObjectMap.init(a);
+        try out_obj.put("ok", .{ .bool = true });
+        try out_obj.put("status", .{ .string = "staged" });
+        try out_obj.put("ticket", .{ .string = ticket });
+        try out_obj.put("key", .{ .string = nextLive.key });
+        try out_obj.put("oldKey", .{ .string = h.applied.key });
+        try out_obj.put("report", try pack(a, report));
+        try out_obj.put("savedRev", .{ .integer = h.saved.rev });
+        try out_obj.put("appliedRev", .{ .integer = h.applied.rev });
+        try out_obj.put("preview", preview_val);
+        try out_obj.put("oldOptions", try required(running, "options"));
+        try out_obj.put("nextOptions", try required(live.input, "options"));
+        try out_obj.put("candidate", live.input);
+        return reply(w, Value{ .object = out_obj });
+    }
     return reply(w, .{ .ok = true, .status = "staged", .ticket = ticket, .key = nextLive.key, .report = report });
 }
 

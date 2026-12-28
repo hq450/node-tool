@@ -264,7 +264,7 @@ pub fn run(a: Allocator, in: Value, dir: Text, w: *std.Io.Writer) !void {
     }
     const state = try s.read(Head, "state.json");
     const pending = try s.read(Txn, "txn.json");
-    if (managed and (eq(op, "init") or eq(op, "save") or eq(op, "begin") or eq(op, "commit") or eq(op, "ack"))) {
+    if (managed and (eq(op, "init") or eq(op, "begin") or eq(op, "commit") or eq(op, "ack") or eq(op, "finalize"))) {
         try archive.guard(s, state, op, in);
     }
     if (eq(op, "seed")) {
@@ -289,19 +289,17 @@ pub fn run(a: Allocator, in: Value, dir: Text, w: *std.Io.Writer) !void {
         const ref = if (eq(side, "applied")) h.applied else if (eq(side, "saved")) h.saved else if (eq(side, "last_good") and pending != null) pending.?.last_good else if (eq(side, "candidate") and pending != null) pending.?.candidate else return error.InvalidSide;
         return reply(w, try s.validate(ref));
     }
-    if (eq(op, "save")) {
-        if (pending != null) return conflict(w);
-        const base = profile.number(try required(in, "baseRev")) orelse return error.InvalidRevision;
-        if (base != h.saved.rev or base >= 9007199254740991) return conflict(w);
-        const rev = profile.number(try required(try required(try required(in, "snapshot"), "profiles"), "rev")) orelse return error.InvalidRevision;
-        if (rev != base + 1) return conflict(w);
-        const ref = try s.generation(in);
-        if (ref.rev != base + 1) return conflict(w);
-        h.saved = ref;
-        try s.write("state.json", h);
-        if (managed) try archive.reflect(s, h);
-        try gc(s, h);
-        return reply(w, h);
+    if (eq(op, "load-pair")) {
+        const applied_doc = try s.validate(h.applied);
+        const same_key = eq(h.applied.key, h.saved.key);
+        var out_obj = std.json.ObjectMap.init(a);
+        try out_obj.put("ok", .{ .bool = true });
+        try out_obj.put("sameKey", .{ .bool = same_key });
+        try out_obj.put("appliedKey", .{ .string = h.applied.key });
+        try out_obj.put("savedKey", .{ .string = h.saved.key });
+        try out_obj.put("applied", applied_doc);
+        try out_obj.put("saved", if (same_key) Value.null else try s.validate(h.saved));
+        return reply(w, Value{ .object = out_obj });
     }
     const id = try ctx.read(in, "requestId", "");
     const file = try s.path("receipt", id);
@@ -392,6 +390,23 @@ pub fn run(a: Allocator, in: Value, dir: Text, w: *std.Io.Writer) !void {
         return reply(w, r);
     }
     if (committed(h, t) or t.failure != null) return error.AlreadyCommitted;
+    if (eq(op, "finalize")) {
+        if (!eq(t.phase, "published") and !eq(t.phase, "verified")) return error.NotVerified;
+        try proof(in, t.candidate);
+        _ = try s.validate(t.candidate);
+        _ = try s.validate(t.last_good);
+        h.previous = t.last_good;
+        h.applied = t.candidate;
+        h.commitId = id;
+        try s.write("state.json", h);
+        if (managed) try archive.reflect(s, h);
+        const r = done(h, t, "applied", "运行核验通过，应用成功。");
+        try s.write(file, r);
+        try s.dir.deleteFile("txn.json");
+        try syncFd(s.dir.fd);
+        try gc(s, h);
+        return reply(w, r);
+    }
     if (eq(op, "commit")) {
         if (!eq(t.phase, "verified")) return error.NotVerified;
         try proof(in, t.candidate);

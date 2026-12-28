@@ -152,6 +152,17 @@ pub fn run(a: Allocator, input: Value, out: *std.Io.Writer, op: Operation) !bool
     };
 }
 
+/// Compile a preview JSON Value in-process (used by catalog-prepare to avoid a second node-tool spawn).
+pub fn compileValue(a: Allocator, running_snap: Value, candidate_snap: Value, base_rev: i64) !Value {
+    var req_obj = std.json.ObjectMap.init(a);
+    try req_obj.put("baseRev", .{ .integer = base_rev });
+    try req_obj.put("running", running_snap);
+    try req_obj.put("candidate", candidate_snap);
+    var out = std.Io.Writer.Allocating.init(a);
+    _ = try run(a, .{ .object = req_obj }, &out.writer, .preview);
+    return std.json.parseFromSliceLeaky(Value, a, out.written(), .{});
+}
+
 test {
     _ = token;
     _ = diff;
