@@ -7,8 +7,8 @@ const shunt_preview = @import("shunt_preview.zig");
 const ip_address = @import("ip_address.zig");
 const dns_joint_classify = @import("dns_joint_classify.zig");
 
-const app_version = "0.1.78";
-const webtest_cache_gen_rev = "20261224_anytls_pcs";
+const app_version = "0.1.79";
+const webtest_cache_gen_rev = "20261228_xray_flat_settings";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
 const skipd_header_prefix = 16;
@@ -3084,6 +3084,8 @@ fn wrapUserOutboundJsonAlloc(allocator: std.mem.Allocator, user_json: []const u8
     }
     if (outbound_ptr == null or outbound_ptr.?.* != .object) return null;
 
+    try normalizeRuntimeOutboundValue(arena, outbound_ptr.?, false);
+
     if (target_addr.len > 0) {
         const outbound_obj = &outbound_ptr.?.object;
         const protocol = if (outbound_obj.get("protocol")) |protocol_value|
@@ -3093,27 +3095,14 @@ fn wrapUserOutboundJsonAlloc(allocator: std.mem.Allocator, user_json: []const u8
             }
         else
             "";
-        if (std.mem.eql(u8, protocol, "vmess") or std.mem.eql(u8, protocol, "vless")) {
-            if (outbound_obj.getPtr("settings")) |settings_ptr| {
-                if (settings_ptr.* == .object) {
-                    if (settings_ptr.object.getPtr("vnext")) |vnext_ptr| {
-                        if (vnext_ptr.* == .array and vnext_ptr.array.items.len > 0 and vnext_ptr.array.items[0] == .object) {
-                            try jsonPutString(arena, &vnext_ptr.array.items[0].object, "address", target_addr);
-                        }
-                    }
-                }
-            }
-        } else if (std.mem.eql(u8, protocol, "socks") or std.mem.eql(u8, protocol, "shadowsocks") or std.mem.eql(u8, protocol, "trojan")) {
-            if (outbound_obj.getPtr("settings")) |settings_ptr| {
-                if (settings_ptr.* == .object) {
-                    if (settings_ptr.object.getPtr("servers")) |servers_ptr| {
-                        if (servers_ptr.* == .array and servers_ptr.array.items.len > 0 and servers_ptr.array.items[0] == .object) {
-                            try jsonPutString(arena, &servers_ptr.array.items[0].object, "address", target_addr);
-                        }
-                    }
-                }
-            }
-        } else if (std.mem.eql(u8, protocol, "hysteria")) {
+        if (std.mem.eql(u8, protocol, "vmess") or
+            std.mem.eql(u8, protocol, "vless") or
+            std.mem.eql(u8, protocol, "socks") or
+            std.mem.eql(u8, protocol, "shadowsocks") or
+            std.mem.eql(u8, protocol, "trojan") or
+            std.mem.eql(u8, protocol, "http") or
+            std.mem.eql(u8, protocol, "hysteria"))
+        {
             if (outbound_obj.getPtr("settings")) |settings_ptr| {
                 if (settings_ptr.* == .object) {
                     try jsonPutString(arena, &settings_ptr.object, "address", target_addr);
@@ -3122,9 +3111,18 @@ fn wrapUserOutboundJsonAlloc(allocator: std.mem.Allocator, user_json: []const u8
         }
     }
 
-    try normalizeRuntimeOutboundValue(arena, outbound_ptr.?, false);
     try jsonPutString(arena, &outbound_ptr.?.object, "tag", tag_name);
     return try renderCompactJsonAlloc(allocator, outbound_ptr.?.*);
+}
+
+fn jsonCopyObjectFieldsExcept(target: *std.json.ObjectMap, src: std.json.ObjectMap, skip_a: []const u8, skip_b: []const u8) !void {
+    var it = src.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (skip_a.len > 0 and std.mem.eql(u8, key, skip_a)) continue;
+        if (skip_b.len > 0 and std.mem.eql(u8, key, skip_b)) continue;
+        try target.put(key, entry.value_ptr.*);
+    }
 }
 
 fn normalizeRuntimeOutboundValue(arena: std.mem.Allocator, outbound_ptr: *std.json.Value, is_linux_26: bool) !void {
@@ -3146,20 +3144,76 @@ fn normalizeRuntimeOutboundValue(arena: std.mem.Allocator, outbound_ptr: *std.js
         .string => pv.string,
         else => "",
     } else "";
-    if (std.mem.eql(u8, protocol, "shadowsocks")) {
+    const removed_mux = obj.fetchOrderedRemove("mux");
+    if (std.mem.eql(u8, protocol, "vless") or std.mem.eql(u8, protocol, "vmess")) {
         if (obj.getPtr("settings")) |sp| {
             if (sp.* == .object) {
-                _ = sp.object.orderedRemove("uot");
-                _ = sp.object.orderedRemove("uotVersion");
-                if (sp.object.getPtr("servers")) |srv| {
-                    if (srv.* == .array) {
-                        for (srv.array.items) |*s| {
-                            if (s.* == .object) {
-                                _ = s.object.orderedRemove("uot");
-                                _ = s.object.orderedRemove("uotVersion");
+                if (sp.object.fetchOrderedRemove("vnext")) |removed_vnext| {
+                    if (removed_vnext.value == .array and removed_vnext.value.array.items.len > 0 and removed_vnext.value.array.items[0] == .object) {
+                        const v0 = removed_vnext.value.array.items[0].object;
+                        try jsonCopyObjectFieldsExcept(&sp.object, v0, "users", "");
+                        if (v0.get("users")) |users_val| {
+                            if (users_val == .array and users_val.array.items.len > 0 and users_val.array.items[0] == .object) {
+                                try jsonCopyObjectFieldsExcept(&sp.object, users_val.array.items[0].object, "alterId", "");
                             }
                         }
                     }
+                }
+                if (sp.object.get("multiplex") == null) {
+                    if (removed_mux) |rm| {
+                        if (rm.value == .object) {
+                            const enabled = if (rm.value.object.get("enabled")) |ev| (ev == .bool and ev.bool) else false;
+                            if (enabled) {
+                                var mplex = std.json.ObjectMap.init(arena);
+                                var has_conns = false;
+                                if (rm.value.object.get("concurrency")) |cv| {
+                                    if (cv == .integer and cv.integer > 0) {
+                                        try mplex.put("maxInnerConns", .{ .integer = cv.integer });
+                                        has_conns = true;
+                                    }
+                                }
+                                if (rm.value.object.get("xudpConcurrency")) |xv| {
+                                    if (xv == .integer and xv.integer > 0) {
+                                        try mplex.put("xudpMaxInnerConns", .{ .integer = xv.integer });
+                                        has_conns = true;
+                                    }
+                                }
+                                if (!has_conns) {
+                                    try mplex.put("maxInnerConns", .{ .integer = 8 });
+                                }
+                                if (rm.value.object.get("xudpProxyUDP443")) |uv| {
+                                    if (uv == .string and uv.string.len > 0) {
+                                        try mplex.put("xudpProxyUDP443", uv);
+                                    }
+                                }
+                                try sp.object.put("multiplex", .{ .object = mplex });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if (std.mem.eql(u8, protocol, "shadowsocks") or
+        std.mem.eql(u8, protocol, "trojan") or
+        std.mem.eql(u8, protocol, "socks") or
+        std.mem.eql(u8, protocol, "http"))
+    {
+        if (obj.getPtr("settings")) |sp| {
+            if (sp.* == .object) {
+                if (sp.object.fetchOrderedRemove("servers")) |removed_servers| {
+                    if (removed_servers.value == .array and removed_servers.value.array.items.len > 0 and removed_servers.value.array.items[0] == .object) {
+                        const s0 = removed_servers.value.array.items[0].object;
+                        try jsonCopyObjectFieldsExcept(&sp.object, s0, "users", "");
+                        if (s0.get("users")) |users_val| {
+                            if (users_val == .array and users_val.array.items.len > 0 and users_val.array.items[0] == .object) {
+                                try jsonCopyObjectFieldsExcept(&sp.object, users_val.array.items[0].object, "", "");
+                            }
+                        }
+                    }
+                }
+                if (std.mem.eql(u8, protocol, "shadowsocks")) {
+                    _ = sp.object.orderedRemove("uot");
+                    _ = sp.object.orderedRemove("uotVersion");
                 }
             }
         }
@@ -5177,12 +5231,10 @@ fn buildWebtestSsNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir
         "  \"tag\": \"proxy{s}\",\n" ++
         "  \"protocol\": \"shadowsocks\",\n" ++
         "  \"settings\": {{\n" ++
-        "    \"servers\": [{{\n" ++
-        "      \"address\": \"{s}\",\n" ++
-        "      \"port\": {s},\n" ++
-        "      \"password\": \"{s}\",\n" ++
-        "      \"method\": \"{s}\"\n" ++
-        "    }}]\n" ++
+        "    \"address\": \"{s}\",\n" ++
+        "    \"port\": {s},\n" ++
+        "    \"password\": \"{s}\",\n" ++
+        "    \"method\": \"{s}\"\n" ++
         "  }},\n" ++
         "  \"streamSettings\": {{\n" ++
         "    \"network\": \"{s}\"{s}" ++
@@ -5471,9 +5523,21 @@ fn buildWebtestVmessNative(allocator: std.mem.Allocator, node: NodeRecord, node_
     defer allocator.free(tcp_json);
 
     const user_security = if (security_user != null and security_user.?.len > 0) security_user.? else "auto";
-    const alterid_value = if (alterid != null and alterid.?.len > 0) alterid.? else "0";
     const mux_enabled = mux_enable != null and std.mem.eql(u8, mux_enable.?, "1");
-    const mux_value = if (mux_enabled and mux_concurrency != null and mux_concurrency.?.len > 0) mux_concurrency.? else if (mux_enabled) "8" else "-1";
+    const mux_conns: i64 = blk: {
+        if (!mux_enabled) break :blk 0;
+        if (mux_concurrency) |raw| {
+            if (std.fmt.parseInt(i64, std.mem.trim(u8, raw, " \t\r\n"), 10)) |n| {
+                if (n > 0) break :blk n;
+            } else |_| {}
+        }
+        break :blk 8;
+    };
+    const multiplex_json = if (mux_enabled)
+        try std.fmt.allocPrint(allocator, "{{\"maxInnerConns\": {d}}}", .{mux_conns})
+    else
+        try allocator.dupe(u8, "null");
+    defer allocator.free(multiplex_json);
 
     const out_net = if (std.mem.eql(u8, net, "tcp")) "raw" else net;
     const out_json = try std.fmt.allocPrint(
@@ -5481,17 +5545,16 @@ fn buildWebtestVmessNative(allocator: std.mem.Allocator, node: NodeRecord, node_
         "{{\n" ++
             "  \"tag\": \"proxy{s}\",\n" ++
             "  \"protocol\": \"vmess\",\n" ++
-            "  \"settings\": {{\"vnext\": [{{\"address\": \"{s}\", \"port\": {s}, \"users\": [{{\"id\": \"{s}\", \"alterId\": {s}, \"security\": \"{s}\"}}]}}]}},\n" ++
-            "  \"streamSettings\": {{\"network\": \"{s}\", \"security\": \"{s}\", \"tlsSettings\": {s}, \"rawSettings\": {s}, \"kcpSettings\": {s}, \"wsSettings\": {s}, \"httpSettings\": {s}, \"quicSettings\": {s}, \"grpcSettings\": {s}}},\n" ++
-            "  \"mux\": {{\"enabled\": {s}, \"concurrency\": {s}}}\n" ++
+            "  \"settings\": {{\"address\": \"{s}\", \"port\": {s}, \"id\": \"{s}\", \"security\": \"{s}\", \"multiplex\": {s}}},\n" ++
+            "  \"streamSettings\": {{\"network\": \"{s}\", \"security\": \"{s}\", \"tlsSettings\": {s}, \"rawSettings\": {s}, \"kcpSettings\": {s}, \"wsSettings\": {s}, \"httpSettings\": {s}, \"quicSettings\": {s}, \"grpcSettings\": {s}}}\n" ++
             "}}\n",
         .{
             node.id,
             node.server,
             node.port,
             uuid.?,
-            alterid_value,
             user_security,
+            multiplex_json,
             out_net,
             sec,
             tls_json,
@@ -5501,8 +5564,6 @@ fn buildWebtestVmessNative(allocator: std.mem.Allocator, node: NodeRecord, node_
             http_json,
             quic_json,
             grpc_json,
-            if (mux_enabled) "true" else "false",
-            mux_value,
         },
     );
     defer allocator.free(out_json);
@@ -5643,11 +5704,13 @@ fn buildWebtestXrayNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
     else
         try allocator.dupe(u8, "null");
     defer allocator.free(flow_json);
-    const user_json = if (std.mem.eql(u8, prot, "vless"))
+    const settings_json = if (std.mem.eql(u8, prot, "vless"))
         try std.fmt.allocPrint(
             allocator,
-            "{{\"id\":\"{s}\",\"encryption\":\"{s}\",\"flow\":{s}}}",
+            "{{\"address\":\"{s}\",\"port\":{s},\"id\":\"{s}\",\"encryption\":\"{s}\",\"flow\":{s}}}",
             .{
+                node.server,
+                node.port,
                 uuid.?,
                 encryption_value,
                 flow_json,
@@ -5656,13 +5719,15 @@ fn buildWebtestXrayNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
     else
         try std.fmt.allocPrint(
             allocator,
-            "{{\"id\":\"{s}\",\"security\":\"{s}\"}}",
+            "{{\"address\":\"{s}\",\"port\":{s},\"id\":\"{s}\",\"security\":\"{s}\"}}",
             .{
+                node.server,
+                node.port,
                 uuid.?,
                 if (encryption != null and encryption.?.len > 0 and !std.mem.eql(u8, encryption.?, "none")) encryption.? else "auto",
             },
         );
-    defer allocator.free(user_json);
+    defer allocator.free(settings_json);
 
     const alpn_json = try buildAlpnJsonAlloc(allocator, alpn_h3, alpn_h2, alpn_http);
     defer allocator.free(alpn_json);
@@ -5748,16 +5813,13 @@ fn buildWebtestXrayNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
         "{{\n" ++
             "  \"tag\": \"proxy{s}\",\n" ++
             "  \"protocol\": \"{s}\",\n" ++
-            "  \"settings\": {{\"vnext\": [{{\"address\": \"{s}\", \"port\": {s}, \"users\": [{s}]}}]}},\n" ++
-            "  \"streamSettings\": {{\"network\": \"{s}\", \"security\": \"{s}\", \"tlsSettings\": {s}, \"xtlsSettings\": null, \"realitySettings\": {s}, \"rawSettings\": {s}, \"kcpSettings\": null, \"wsSettings\": {s}, \"httpSettings\": null, \"quicSettings\": null, \"grpcSettings\": {s}, \"httpupgradeSettings\": {s}, \"xhttpSettings\": {s}}},\n" ++
-            "  \"mux\": {{\"enabled\": false}}\n" ++
+            "  \"settings\": {s},\n" ++
+            "  \"streamSettings\": {{\"network\": \"{s}\", \"security\": \"{s}\", \"tlsSettings\": {s}, \"xtlsSettings\": null, \"realitySettings\": {s}, \"rawSettings\": {s}, \"kcpSettings\": null, \"wsSettings\": {s}, \"httpSettings\": null, \"quicSettings\": null, \"grpcSettings\": {s}, \"httpupgradeSettings\": {s}, \"xhttpSettings\": {s}}}\n" ++
             "}}\n",
         .{
             node.id,
             prot,
-            node.server,
-            node.port,
-            user_json,
+            settings_json,
             out_net,
             sec,
             tls_json,
@@ -5848,7 +5910,9 @@ fn buildWebtestTrojanNative(allocator: std.mem.Allocator, node: NodeRecord, node
             "  \"tag\": \"proxy{s}\",\n" ++
             "  \"protocol\": \"trojan\",\n" ++
             "  \"settings\": {{\n" ++
-            "    \"servers\": [{{\"address\": \"{s}\", \"port\": {s}, \"password\": \"{s}\"}}]\n" ++
+            "    \"address\": \"{s}\",\n" ++
+            "    \"port\": {s},\n" ++
+            "    \"password\": \"{s}\"\n" ++
             "  }},\n" ++
             "  \"streamSettings\": {{\n" ++
             "    \"network\": \"{s}\",\n" ++
@@ -6115,7 +6179,7 @@ fn buildWebtestAnyTlsNative(allocator: std.mem.Allocator, node: NodeRecord, node
         "{{\n" ++
             "  \"tag\": \"proxy{s}\",\n" ++
             "  \"protocol\": \"socks\",\n" ++
-            "  \"settings\": {{\"servers\": [{{\"address\": \"127.0.0.1\", \"port\": {s}}}]}},\n" ++
+            "  \"settings\": {{\"address\": \"127.0.0.1\", \"port\": {s}}},\n" ++
             "  \"streamSettings\": {{\"network\": \"raw\"}}\n" ++
             "}}\n",
         .{ node.id, port_text },
@@ -6235,7 +6299,7 @@ fn buildWebtestSsrNative(allocator: std.mem.Allocator, node: NodeRecord, node_di
         "{{\n" ++
             "  \"tag\": \"proxy{s}\",\n" ++
             "  \"protocol\": \"socks\",\n" ++
-            "  \"settings\": {{\"servers\": [{{\"address\": \"127.0.0.1\", \"port\": {s}}}]}}\n" ++
+            "  \"settings\": {{\"address\": \"127.0.0.1\", \"port\": {s}}}\n" ++
             "}}\n",
         .{ node.id, port_text },
     );
@@ -6432,7 +6496,7 @@ fn buildWebtestTuicNative(allocator: std.mem.Allocator, node: NodeRecord, node_d
         "{{\n" ++
             "  \"tag\": \"proxy{s}\",\n" ++
             "  \"protocol\": \"socks\",\n" ++
-            "  \"settings\": {{\"servers\": [{{\"address\": \"127.0.0.1\", \"port\": {s}}}]}}\n" ++
+            "  \"settings\": {{\"address\": \"127.0.0.1\", \"port\": {s}}}\n" ++
             "}}\n",
         .{ node.id, port_text },
     );
@@ -7985,12 +8049,14 @@ fn xrayJsonEndpoint(arena: std.mem.Allocator, field: std.json.Value) ?NodeEndpoi
     const settings = settings_val.object;
 
     if (std.mem.eql(u8, protocol, "vmess") or std.mem.eql(u8, protocol, "vless")) {
-        var host: []const u8 = "";
-        var port: []const u8 = "";
-        if (settings.get("vnext")) |vnext| {
-            if (vnext == .array and vnext.array.items.len > 0 and vnext.array.items[0] == .object) {
-                host = jsonScalarToText(arena, vnext.array.items[0].object.get("address"));
-                port = jsonScalarToText(arena, vnext.array.items[0].object.get("port"));
+        var host = jsonScalarToText(arena, settings.get("address"));
+        var port = jsonScalarToText(arena, settings.get("port"));
+        if (host.len == 0 and port.len == 0) {
+            if (settings.get("vnext")) |vnext| {
+                if (vnext == .array and vnext.array.items.len > 0 and vnext.array.items[0] == .object) {
+                    host = jsonScalarToText(arena, vnext.array.items[0].object.get("address"));
+                    port = jsonScalarToText(arena, vnext.array.items[0].object.get("port"));
+                }
             }
         }
         if (isLoopbackHost(host)) {
@@ -8008,7 +8074,10 @@ fn xrayJsonEndpoint(arena: std.mem.Allocator, field: std.json.Value) ?NodeEndpoi
         if (host.len > 0 or port.len > 0) return .{ .server = host, .port = port };
         return null;
     }
-    if (std.mem.eql(u8, protocol, "socks") or std.mem.eql(u8, protocol, "shadowsocks") or std.mem.eql(u8, protocol, "trojan")) {
+    if (std.mem.eql(u8, protocol, "socks") or std.mem.eql(u8, protocol, "shadowsocks") or std.mem.eql(u8, protocol, "trojan") or std.mem.eql(u8, protocol, "http")) {
+        const flat_host = jsonScalarToText(arena, settings.get("address"));
+        const flat_port = jsonScalarToText(arena, settings.get("port"));
+        if (flat_host.len > 0 or flat_port.len > 0) return .{ .server = flat_host, .port = flat_port };
         if (settings.get("servers")) |servers| {
             if (servers == .array and servers.array.items.len > 0 and servers.array.items[0] == .object) {
                 const host = jsonScalarToText(arena, servers.array.items[0].object.get("address"));
@@ -8051,12 +8120,14 @@ fn collectXrayJsonDomains(arena: std.mem.Allocator, field: std.json.Value, out: 
         if (settings_val == .object) {
             const settings = settings_val.object;
             if (std.mem.eql(u8, protocol, "vmess") or std.mem.eql(u8, protocol, "vless")) {
+                try appendUniqueDomain(arena, out, jsonScalarToText(arena, settings.get("address")));
                 if (settings.get("vnext")) |vnext| {
                     if (vnext == .array and vnext.array.items.len > 0 and vnext.array.items[0] == .object) {
                         try appendUniqueDomain(arena, out, jsonScalarToText(arena, vnext.array.items[0].object.get("address")));
                     }
                 }
-            } else if (std.mem.eql(u8, protocol, "socks") or std.mem.eql(u8, protocol, "shadowsocks") or std.mem.eql(u8, protocol, "trojan")) {
+            } else if (std.mem.eql(u8, protocol, "socks") or std.mem.eql(u8, protocol, "shadowsocks") or std.mem.eql(u8, protocol, "trojan") or std.mem.eql(u8, protocol, "http")) {
+                try appendUniqueDomain(arena, out, jsonScalarToText(arena, settings.get("address")));
                 if (settings.get("servers")) |servers| {
                     if (servers == .array and servers.array.items.len > 0 and servers.array.items[0] == .object) {
                         try appendUniqueDomain(arena, out, jsonScalarToText(arena, servers.array.items[0].object.get("address")));
@@ -11890,6 +11961,62 @@ test "ensureDirExistsCompat creates nested dirs without statx and rejects regula
     const under_file = try std.fmt.allocPrint(a, "{s}/regular_file/child", .{base});
     defer a.free(under_file);
     try std.testing.expectError(error.NotDir, ensureDirExistsCompat(under_file));
+}
+
+test "wrapUserOutboundJsonAlloc flattens legacy vnext/servers/mux for Xray v26.12+" {
+    const a = std.testing.allocator;
+
+    // 1. Legacy VLESS vnext + top-level mux -> flat settings + settings.multiplex
+    const legacy_vless =
+        \\{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"old.example.com","port":443,"users":[{"id":"11111111-2222-3333-4444-555555555555","encryption":"enc-key"}]}]},"streamSettings":{"network":"xdrive","security":"tls"},"mux":{"enabled":true,"concurrency":12,"xudpConcurrency":16,"xudpProxyUDP443":"reject"}}]}
+    ;
+    const flat_vless = (try wrapUserOutboundJsonAlloc(a, legacy_vless, "1.2.3.4", "proxy9")).?;
+    defer a.free(flat_vless);
+    try std.testing.expect(std.mem.indexOf(u8, flat_vless, "\"vnext\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, flat_vless, "\"mux\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, flat_vless, "\"address\":\"1.2.3.4\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, flat_vless, "\"id\":\"11111111-2222-3333-4444-555555555555\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, flat_vless, "\"multiplex\":{") != null);
+    try std.testing.expect(std.mem.indexOf(u8, flat_vless, "\"maxInnerConns\":12") != null);
+    try std.testing.expect(std.mem.indexOf(u8, flat_vless, "\"xudpMaxInnerConns\":16") != null);
+
+    // 2. Legacy SOCKS servers + users -> flat address/port/user/pass
+    const legacy_socks =
+        \\{"outbounds":[{"protocol":"socks","settings":{"servers":[{"address":"s.example.com","port":1080,"users":[{"user":"alice","pass":"pw"}]}]},"mux":{"enabled":false}}]}
+    ;
+    const flat_socks = (try wrapUserOutboundJsonAlloc(a, legacy_socks, "", "proxy10")).?;
+    defer a.free(flat_socks);
+    try std.testing.expect(std.mem.indexOf(u8, flat_socks, "\"servers\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, flat_socks, "\"mux\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, flat_socks, "\"address\":\"s.example.com\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, flat_socks, "\"user\":\"alice\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, flat_socks, "\"pass\":\"pw\"") != null);
+
+    // 3. Legacy Shadowsocks servers + uot -> flat address/port/password/method with uot stripped
+    const legacy_ss =
+        \\{"outbounds":[{"protocol":"shadowsocks","settings":{"servers":[{"address":"ss.example.com","port":8388,"method":"aes-256-gcm","password":"secret","uot":true,"uotVersion":2}]}}]}
+    ;
+    const flat_ss = (try wrapUserOutboundJsonAlloc(a, legacy_ss, "", "proxy11")).?;
+    defer a.free(flat_ss);
+    try std.testing.expect(std.mem.indexOf(u8, flat_ss, "\"servers\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, flat_ss, "\"uot\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, flat_ss, "\"address\":\"ss.example.com\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, flat_ss, "\"method\":\"aes-256-gcm\"") != null);
+
+    // 4. Flat Xray JSON endpoint and domain extraction
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var flat_node = try parseNodeRecordFromRawJson(a,
+        \\{"_id":"105","type":"4","xray_use_json":"1","server":"","xray_json":"{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"address\":\"flat.example.org\",\"port\":443,\"id\":\"u\",\"encryption\":\"none\"}}]}"}
+    );
+    defer flat_node.deinit(a);
+    try std.testing.expectEqualStrings("flat.example.org", flat_node.server);
+    try std.testing.expectEqualStrings("443", flat_node.port);
+    var domains = std.ArrayList([]const u8){};
+    try collectNodeDirectDomains(arena, flat_node, &domains);
+    try std.testing.expectEqual(@as(usize, 1), domains.items.len);
+    try std.testing.expectEqualStrings("flat.example.org", domains.items[0]);
 }
 
 test {
