@@ -205,6 +205,20 @@ const Projection = struct {
                 g.fallbackTag,
                 if (eq(g.strategy, "least_load")) g.leastLoadMaxRttMs else 0,
                 if (eq(g.strategy, "least_load")) g.leastLoadTolerancePct else 0,
+                if (eq(g.strategy, "least_load") or eq(g.strategy, "least_ping")) g.competeEnabled else false,
+                if (eq(g.strategy, "least_load") or eq(g.strategy, "least_ping")) g.switchToleranceMs else 0,
+                if (eq(g.strategy, "least_load") or eq(g.strategy, "least_ping")) g.switchCooldownSec else 0,
+                if (eq(g.strategy, "failover")) g.failbackEnabled else false,
+                g.fastEnabled,
+                if (g.fastEnabled) g.fastIntervalLevel else 0,
+                if (g.fastEnabled) g.fastC1Enabled else false,
+                if (g.fastEnabled and g.fastC1Enabled) g.fastC1Count else 0,
+                if (g.fastEnabled) g.fastC2Enabled else false,
+                if (g.fastEnabled and g.fastC2Enabled) g.fastC2Window else 0,
+                if (g.fastEnabled and g.fastC2Enabled) g.fastC2Limit else 0,
+                if (g.fastEnabled) g.fastC3Enabled else false,
+                if (g.fastEnabled and g.fastC3Enabled) g.fastC3Window else 0,
+                if (g.fastEnabled and g.fastC3Enabled) g.fastC3RttMs else 0,
             }));
             if (eq(g.strategy, "manual")) {
                 try manual_list.append(a, try auth.hash(a, .{ g.balancerTag, g.selectedTag }));

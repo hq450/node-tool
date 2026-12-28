@@ -21,7 +21,14 @@ const device_keys = tree_keys ++ [_]Text{ "id", "enabled", "name", "icon", "mode
 const rule_keys = [_]Text{ "id", "enabled", "name", "match_type", "preset_id", "custom_domains", "custom_ips", "protocol", "network", "port", "target" };
 const group_keys = [_]Text{ "id", "name", "strategy", "members", "selected_member", "probe", "fallback_mode", "fallback_target" };
 const group_member_keys = [_]Text{ "node_id", "identity", "label_snapshot" };
-const group_probe_keys = [_]Text{ "url", "connectivity", "interval_sec", "timeout_ms", "sampling", "max_rtt_ms", "tolerance_pct" };
+const group_probe_keys = [_]Text{
+    "url",                 "connectivity",      "interval_sec",      "timeout_ms",
+    "sampling",            "max_rtt_ms",        "tolerance_pct",     "compete_enabled",
+    "switch_tolerance_ms", "switch_cooldown_sec", "failback_enabled", "fast_enabled",
+    "fast_interval_level", "fast_c1_enabled",   "fast_c1_count",     "fast_c2_enabled",
+    "fast_c2_window",      "fast_c2_limit",     "fast_c3_enabled",   "fast_c3_window",
+    "fast_c3_rtt_ms",
+};
 const protocols = [_]Text{ "bittorrent", "quic", "tls", "http" };
 
 pub const Status = enum { ok, not_initialized, empty, corrupted, future_schema, @"error" };
@@ -266,6 +273,44 @@ const Validator = struct {
                 if (pv.object.get("tolerance_pct")) |tolv| {
                     const n = number(tolv) orelse -1;
                     if (n < 0 or n > 100) return self.invalid(pbase, "tolerance_pct", "invalid_range", "最大失败容忍度须在 0–100% 之间");
+                }
+                if (pv.object.get("compete_enabled")) |v| if (v != .bool) return self.invalid(pbase, "compete_enabled", "type", "需要布尔值");
+                if (pv.object.get("switch_tolerance_ms")) |v| {
+                    const n = number(v) orelse -1;
+                    if (n < 0 or n > 500) return self.invalid(pbase, "switch_tolerance_ms", "invalid_range", "切换容差须在 0–500 毫秒之间");
+                }
+                if (pv.object.get("switch_cooldown_sec")) |v| {
+                    const n = number(v) orelse -1;
+                    if (n < 0 or n > 3600) return self.invalid(pbase, "switch_cooldown_sec", "invalid_range", "切换冷却须在 0–3600 秒之间");
+                }
+                if (pv.object.get("failback_enabled")) |v| if (v != .bool) return self.invalid(pbase, "failback_enabled", "type", "需要布尔值");
+                if (pv.object.get("fast_enabled")) |v| if (v != .bool) return self.invalid(pbase, "fast_enabled", "type", "需要布尔值");
+                if (pv.object.get("fast_interval_level")) |v| {
+                    const n = number(v) orelse -1;
+                    if (n < 1 or n > 5) return self.invalid(pbase, "fast_interval_level", "invalid_range", "主出口探活档位须为 1–5");
+                }
+                if (pv.object.get("fast_c1_enabled")) |v| if (v != .bool) return self.invalid(pbase, "fast_c1_enabled", "type", "需要布尔值");
+                if (pv.object.get("fast_c1_count")) |v| {
+                    const n = number(v) orelse -1;
+                    if (n < 2 or n > 5) return self.invalid(pbase, "fast_c1_count", "invalid_range", "连续故障次数须在 2–5 之间");
+                }
+                if (pv.object.get("fast_c2_enabled")) |v| if (v != .bool) return self.invalid(pbase, "fast_c2_enabled", "type", "需要布尔值");
+                if (pv.object.get("fast_c2_window")) |v| {
+                    const n = number(v) orelse -1;
+                    if (n < 5 or n > 20) return self.invalid(pbase, "fast_c2_window", "invalid_range", "故障率统计窗口须在 5–20 之间");
+                }
+                if (pv.object.get("fast_c2_limit")) |v| {
+                    const n = number(v) orelse -1;
+                    if (n < 1 or n > 19) return self.invalid(pbase, "fast_c2_limit", "invalid_range", "窗口故障阈值须在 1–19 之间");
+                }
+                if (pv.object.get("fast_c3_enabled")) |v| if (v != .bool) return self.invalid(pbase, "fast_c3_enabled", "type", "需要布尔值");
+                if (pv.object.get("fast_c3_window")) |v| {
+                    const n = number(v) orelse -1;
+                    if (n < 3 or n > 20) return self.invalid(pbase, "fast_c3_window", "invalid_range", "高延迟统计窗口须在 3–20 之间");
+                }
+                if (pv.object.get("fast_c3_rtt_ms")) |v| {
+                    const n = number(v) orelse -1;
+                    if (n < 100 or n > 5000) return self.invalid(pbase, "fast_c3_rtt_ms", "invalid_range", "平均延迟让位阈值须在 100–5000 毫秒之间");
                 }
             }
         }

@@ -17,8 +17,14 @@ pub const default_probe_connectivity: Text = "";
 pub const default_probe_interval_sec: u32 = 60;
 pub const default_probe_timeout_ms: u32 = 3000;
 pub const default_probe_sampling: u32 = 3;
-pub const default_least_load_max_rtt_ms: u32 = 3000;
-pub const default_least_load_tolerance_pct: u32 = 25;
+pub const default_least_load_max_rtt_ms: u32 = 1000;
+pub const default_least_load_tolerance_pct: u32 = 1;
+pub const default_fast_interval_level: u32 = 2;
+pub const default_fast_c1_count: u32 = 3;
+pub const default_fast_c2_window: u32 = 15;
+pub const default_fast_c2_limit: u32 = 4;
+pub const default_fast_c3_window: u32 = 10;
+pub const default_fast_c3_rtt_ms: u32 = 500;
 
 pub fn balancerTag(a: Allocator, group_id: Text) !Text {
     return std.mem.concat(a, u8, &.{ "bal_", group_id });
@@ -49,6 +55,20 @@ pub const ResolvedGroup = struct {
     probeSampling: u32,
     leastLoadMaxRttMs: u32 = default_least_load_max_rtt_ms,
     leastLoadTolerancePct: u32 = default_least_load_tolerance_pct,
+    competeEnabled: bool = true,
+    switchToleranceMs: u32 = 30,
+    switchCooldownSec: u32 = 180,
+    failbackEnabled: bool = true,
+    fastEnabled: bool = true,
+    fastIntervalLevel: u32 = default_fast_interval_level,
+    fastC1Enabled: bool = true,
+    fastC1Count: u32 = default_fast_c1_count,
+    fastC2Enabled: bool = false,
+    fastC2Window: u32 = default_fast_c2_window,
+    fastC2Limit: u32 = default_fast_c2_limit,
+    fastC3Enabled: bool = false,
+    fastC3Window: u32 = default_fast_c3_window,
+    fastC3RttMs: u32 = default_fast_c3_rtt_ms,
     unresolvedCount: usize = 0,
     status: Text, // ok | empty | partial
 };
@@ -196,6 +216,12 @@ fn readU32(obj: Value, key: Text, fallback: u32, min_v: u32, max_v: u32) u32 {
     return @intCast(n);
 }
 
+fn readBool(obj: Value, key: Text, fallback: bool) bool {
+    const v = obj.object.get(key) orelse return fallback;
+    if (v == .bool) return v.bool;
+    return fallback;
+}
+
 fn appendMemberRef(
     a: Allocator,
     dir: *const refs.Directory,
@@ -284,7 +310,10 @@ pub fn resolveAll(
             limits.maxGroupMembers;
         const hard_member_cap: usize = @max(@as(usize, 1), @as(usize, strat_cap));
 
-        // Probe & leastLoad settings
+        // Probe, competition & fast-track yield settings
+        const supports_fast = eq(strategy, "least_load") or eq(strategy, "least_ping") or eq(strategy, "failover");
+        const def_switch_tol: u32 = if (eq(strategy, "least_ping")) 20 else 30;
+        const def_switch_cool: u32 = if (eq(strategy, "least_ping")) 60 else 180;
         var p_url: Text = default_probe_url;
         var p_conn: Text = default_probe_connectivity;
         var p_interval: u32 = default_probe_interval_sec;
@@ -292,6 +321,20 @@ pub fn resolveAll(
         var p_sampling: u32 = default_probe_sampling;
         var p_max_rtt: u32 = default_least_load_max_rtt_ms;
         var p_tolerance_pct: u32 = default_least_load_tolerance_pct;
+        var p_compete_enabled: bool = true;
+        var p_switch_tol_ms: u32 = def_switch_tol;
+        var p_switch_cool_sec: u32 = def_switch_cool;
+        var p_failback_enabled: bool = true;
+        var p_fast_enabled: bool = supports_fast;
+        var p_fast_level: u32 = default_fast_interval_level;
+        var p_fast_c1_on: bool = true;
+        var p_fast_c1_count: u32 = default_fast_c1_count;
+        var p_fast_c2_on: bool = false;
+        var p_fast_c2_win: u32 = default_fast_c2_window;
+        var p_fast_c2_limit: u32 = default_fast_c2_limit;
+        var p_fast_c3_on: bool = false;
+        var p_fast_c3_win: u32 = default_fast_c3_window;
+        var p_fast_c3_rtt: u32 = default_fast_c3_rtt_ms;
         if (g.object.get("probe")) |pv| {
             if (pv == .object) {
                 const raw_url = try ctx.read(pv, "url", "");
@@ -307,6 +350,23 @@ pub fn resolveAll(
                     }
                 }
                 p_tolerance_pct = readU32(pv, "tolerance_pct", default_least_load_tolerance_pct, 0, 100);
+                p_compete_enabled = readBool(pv, "compete_enabled", true);
+                p_switch_tol_ms = readU32(pv, "switch_tolerance_ms", def_switch_tol, 0, 500);
+                p_switch_cool_sec = readU32(pv, "switch_cooldown_sec", def_switch_cool, 0, 3600);
+                p_failback_enabled = readBool(pv, "failback_enabled", true);
+                p_fast_enabled = if (supports_fast) readBool(pv, "fast_enabled", true) else false;
+                p_fast_level = readU32(pv, "fast_interval_level", default_fast_interval_level, 1, 5);
+                p_fast_c1_on = readBool(pv, "fast_c1_enabled", true);
+                p_fast_c1_count = readU32(pv, "fast_c1_count", default_fast_c1_count, 2, 5);
+                p_fast_c2_on = readBool(pv, "fast_c2_enabled", false);
+                p_fast_c2_win = readU32(pv, "fast_c2_window", default_fast_c2_window, 5, 20);
+                p_fast_c2_limit = readU32(pv, "fast_c2_limit", default_fast_c2_limit, 1, if (p_fast_c2_win > 1) p_fast_c2_win - 1 else 1);
+                p_fast_c3_on = readBool(pv, "fast_c3_enabled", false);
+                p_fast_c3_win = readU32(pv, "fast_c3_window", default_fast_c3_window, 3, 20);
+                p_fast_c3_rtt = readU32(pv, "fast_c3_rtt_ms", default_fast_c3_rtt_ms, 100, 5000);
+                if (p_fast_enabled and !p_fast_c1_on and !p_fast_c2_on and !p_fast_c3_on) {
+                    p_fast_c1_on = true;
+                }
             }
         }
 
@@ -450,6 +510,20 @@ pub fn resolveAll(
             .probeSampling = p_sampling,
             .leastLoadMaxRttMs = p_max_rtt,
             .leastLoadTolerancePct = p_tolerance_pct,
+            .competeEnabled = p_compete_enabled,
+            .switchToleranceMs = p_switch_tol_ms,
+            .switchCooldownSec = p_switch_cool_sec,
+            .failbackEnabled = p_failback_enabled,
+            .fastEnabled = p_fast_enabled,
+            .fastIntervalLevel = p_fast_level,
+            .fastC1Enabled = p_fast_c1_on,
+            .fastC1Count = p_fast_c1_count,
+            .fastC2Enabled = p_fast_c2_on,
+            .fastC2Window = p_fast_c2_win,
+            .fastC2Limit = p_fast_c2_limit,
+            .fastC3Enabled = p_fast_c3_on,
+            .fastC3Window = p_fast_c3_win,
+            .fastC3RttMs = p_fast_c3_rtt,
             .unresolvedCount = unresolved,
             .status = status,
         });

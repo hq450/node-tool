@@ -196,14 +196,14 @@ fn inbounds(a: Allocator, p: *const Plan) ![]const Value {
     for (p.listeners, rows[2..]) |l, *row| {
         if (!uses_xray) {
             if (!l.tcp or !eq(l.inboundTag, "redir-in") or l.port != 3333 or !eq(l.protocol, "current-core")) return error.InvalidRoute;
-        } else if (!l.tcp or !l.udp or !l.followRedirect or !l.routeOnly or !eq(l.protocol, "dokodemo-door")) return error.InvalidRoute;
+        } else if (!l.tcp or !l.udp or !l.followRedirect or !eq(l.protocol, "dokodemo-door")) return error.InvalidRoute;
         row.* = try valueOf(a, .{
             .tag = l.inboundTag,
             .port = l.port,
             .protocol = "dokodemo-door",
             .listen = if (l.ipv6) @as(Text, "::") else "0.0.0.0",
             .settings = .{ .network = if (l.udp) @as(Text, "tcp,udp") else "tcp", .followRedirect = true },
-            .sniffing = .{ .enabled = true, .routeOnly = true, .destOverride = .{ "http", "tls", "quic" } },
+            .sniffing = .{ .enabled = true, .routeOnly = l.routeOnly, .destOverride = .{ "http", "tls", "quic" } },
         });
     }
     return rows;
@@ -296,6 +296,19 @@ fn buildBalancerItem(a: Allocator, g: groups_mod.ResolvedGroup) !?Value {
                         .expected = @as(u32, 1),
                         .maxRTT = rtt_str,
                         .tolerance = tol,
+                        .competeEnabled = g.competeEnabled,
+                        .switchToleranceMs = g.switchToleranceMs,
+                        .switchCooldownSec = g.switchCooldownSec,
+                        .fastEnabled = g.fastEnabled,
+                        .fastIntervalLevel = g.fastIntervalLevel,
+                        .fastC1Enabled = g.fastC1Enabled,
+                        .fastC1Count = g.fastC1Count,
+                        .fastC2Enabled = g.fastC2Enabled,
+                        .fastC2Window = g.fastC2Window,
+                        .fastC2Limit = g.fastC2Limit,
+                        .fastC3Enabled = g.fastC3Enabled,
+                        .fastC3Window = g.fastC3Window,
+                        .fastC3RttMs = g.fastC3RttMs,
                     },
                 },
                 .fallbackTag = g.fallbackTag,
@@ -309,6 +322,81 @@ fn buildBalancerItem(a: Allocator, g: groups_mod.ResolvedGroup) !?Value {
                 .settings = .{
                     .expected = @as(u32, 1),
                     .tolerance = tol,
+                    .competeEnabled = g.competeEnabled,
+                    .switchToleranceMs = g.switchToleranceMs,
+                    .switchCooldownSec = g.switchCooldownSec,
+                    .fastEnabled = g.fastEnabled,
+                    .fastIntervalLevel = g.fastIntervalLevel,
+                    .fastC1Enabled = g.fastC1Enabled,
+                    .fastC1Count = g.fastC1Count,
+                    .fastC2Enabled = g.fastC2Enabled,
+                    .fastC2Window = g.fastC2Window,
+                    .fastC2Limit = g.fastC2Limit,
+                    .fastC3Enabled = g.fastC3Enabled,
+                    .fastC3Window = g.fastC3Window,
+                    .fastC3RttMs = g.fastC3RttMs,
+                },
+            },
+            .fallbackTag = g.fallbackTag,
+        });
+    }
+    if (!single and eq(g.strategy, "least_ping")) {
+        return try valueOf(a, .{
+            .tag = g.balancerTag,
+            .selector = g.selectors,
+            .strategy = .{
+                .type = st_type,
+                .settings = .{
+                    .competeEnabled = g.competeEnabled,
+                    .switchToleranceMs = g.switchToleranceMs,
+                    .switchCooldownSec = g.switchCooldownSec,
+                    .fastEnabled = g.fastEnabled,
+                    .fastIntervalLevel = g.fastIntervalLevel,
+                    .fastC1Enabled = g.fastC1Enabled,
+                    .fastC1Count = g.fastC1Count,
+                    .fastC2Enabled = g.fastC2Enabled,
+                    .fastC2Window = g.fastC2Window,
+                    .fastC2Limit = g.fastC2Limit,
+                    .fastC3Enabled = g.fastC3Enabled,
+                    .fastC3Window = g.fastC3Window,
+                    .fastC3RttMs = g.fastC3RttMs,
+                },
+            },
+            .fallbackTag = g.fallbackTag,
+        });
+    }
+    if (!single and eq(g.strategy, "failover")) {
+        return try valueOf(a, .{
+            .tag = g.balancerTag,
+            .selector = g.selectors,
+            .strategy = .{
+                .type = st_type,
+                .settings = .{
+                    .failbackEnabled = g.failbackEnabled,
+                    .fastEnabled = g.fastEnabled,
+                    .fastIntervalLevel = g.fastIntervalLevel,
+                    .fastC1Enabled = g.fastC1Enabled,
+                    .fastC1Count = g.fastC1Count,
+                    .fastC2Enabled = g.fastC2Enabled,
+                    .fastC2Window = g.fastC2Window,
+                    .fastC2Limit = g.fastC2Limit,
+                    .fastC3Enabled = g.fastC3Enabled,
+                    .fastC3Window = g.fastC3Window,
+                    .fastC3RttMs = g.fastC3RttMs,
+                },
+            },
+            .fallbackTag = g.fallbackTag,
+        });
+    }
+    if (!single and eq(g.strategy, "manual")) {
+        return try valueOf(a, .{
+            .tag = g.balancerTag,
+            .selector = g.selectors,
+            .strategy = .{
+                .type = st_type,
+                .settings = .{
+                    .failbackEnabled = false,
+                    .fastEnabled = false,
                 },
             },
             .fallbackTag = g.fallbackTag,
@@ -440,8 +528,13 @@ test "buildBalancerItem emits single-winner leastLoad and handles balancer vs di
     try std.testing.expectEqualStrings("leastLoad", strat.get("type").?.string);
     const settings = strat.get("settings").?.object;
     try std.testing.expectEqual(@as(i64, 1), settings.get("expected").?.integer);
-    try std.testing.expectEqualStrings("3s", settings.get("maxRTT").?.string);
-    try std.testing.expectApproxEqAbs(@as(f64, 0.25), settings.get("tolerance").?.float, 1e-6);
+    try std.testing.expectEqualStrings("1s", settings.get("maxRTT").?.string);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.01), settings.get("tolerance").?.float, 1e-6);
+    try std.testing.expect(settings.get("competeEnabled").?.bool);
+    try std.testing.expectEqual(@as(i64, 30), settings.get("switchToleranceMs").?.integer);
+    try std.testing.expectEqual(@as(i64, 180), settings.get("switchCooldownSec").?.integer);
+    try std.testing.expect(settings.get("fastEnabled").?.bool);
+    try std.testing.expectEqual(@as(i64, 2), settings.get("fastIntervalLevel").?.integer);
     try std.testing.expect(settings.get("baselines") == null);
 
     var custom_ll = base;
