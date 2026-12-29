@@ -163,7 +163,7 @@ fn listsDigest(a: Allocator, raw: ?Value) !Text {
 fn compilePlan(a: Allocator, input: Value, doc: Value) !Plan {
     const keys = [_]Text{
         "profiles",    "nodes",     "mainId",       "mainMode", "sourceNodes",   "presets", "customPresets", "rulesetRev",
-        "catalogRev",  "proxyIpv6", "routerProxy",  "capabilities", "limits",   "occupiedPorts", "slots",   "xrayLists",
+        "catalogRev",  "proxyIpv6", "capabilities", "limits",   "occupiedPorts", "slots",   "xrayLists",
     };
     for (input.object.keys()) |key| {
         for (keys) |valid| {
@@ -178,16 +178,8 @@ fn compilePlan(a: Allocator, input: Value, doc: Value) !Plan {
     const main: u8 = @intCast(mode);
     const ipv6 = try ctx.required(input, "proxyIpv6");
     if (ipv6 != .bool) return error.InvalidContext;
-    const caps_val = try ctx.required(input, "capabilities");
-    const caps = try ctx.Capabilities.parse(a, caps_val);
-    var router_proxy_req = caps.routerProxy;
-    if (input.object.get("routerProxy")) |rp| {
-        if (rp != .bool) return error.InvalidContext;
-        if (!caps_val.object.contains("routerProxy")) {
-            router_proxy_req = rp.bool;
-        }
-    }
-    const router_proxy = router_proxy_req and main != 6;
+    const caps = try ctx.Capabilities.parse(a, try ctx.required(input, "capabilities"));
+    const router_proxy = caps.routerProxy and main != 6;
     const limits = try ctx.Limits.parse(input.object.get("limits"), caps);
     const reason = caps.v6Reason(ipv6.bool);
     const six = reason.len == 0;
@@ -350,13 +342,13 @@ test "bypassMark avoids Broadcom BCM4916 SQ/Q/TC/PORT, Tailscale, VPN Director, 
     try std.testing.expectEqualStrings("0x0800/0x0800", s.bypassMarkExpr);
 }
 
-test "capabilities.routerProxy and legacy top-level routerProxy migration" {
+test "capabilities.routerProxy parsed inside capabilities and snapshot stays clean" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const auth = @import("shunt_confirmation.zig");
     const raw =
-        \\{"routerProxy":true,"mainMode":2,"capabilities":{"arch":"hnd_v8","isLite":false,"ipv6Ready":false,"ipv6Deferred":false,"xtMacV4":true,"xtMacV6":false,"ipsetV6":false,"dnsPlan":"chinadns-ng","dnsGroupsUsed":0,"dnsGroupsMax":8,"supportedSidecars":[],"unsupportedProtocols":[]}}
+        \\{"mainMode":2,"capabilities":{"arch":"hnd_v8","isLite":false,"ipv6Ready":false,"ipv6Deferred":false,"xtMacV4":true,"xtMacV6":false,"ipsetV6":false,"routerProxy":true,"dnsPlan":"chinadns-ng","dnsGroupsUsed":0,"dnsGroupsMax":8,"supportedSidecars":[],"unsupportedProtocols":[]}}
     ;
     const val = try std.json.parseFromSliceLeaky(Value, a, raw, .{});
     const norm = try auth.snapshot(a, val);

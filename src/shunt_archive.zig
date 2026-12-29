@@ -215,15 +215,12 @@ fn advance(s: Store, r: *Archive, h: ?j.Head, doc: Value, discard: bool, catalog
         if (!discard) if (catalog_overlay) |cat| {
             if (cat != .object) return error.InvalidCatalog;
             for (cat.object.keys(), cat.object.values()) |key, v| {
-                if (!ctx.includes(&.{ "nodes", "presets", "rulesetRev", "catalogRev", "mainId", "mainMode", "proxyIpv6", "routerProxy", "capabilities", "xrayLists" }, key)) return error.InvalidCatalog;
+                if (!ctx.includes(&.{ "nodes", "presets", "rulesetRev", "catalogRev", "mainId", "mainMode", "proxyIpv6", "capabilities", "xrayLists" }, key)) return error.InvalidCatalog;
                 if (eq(key, "nodes")) {
                     const clean = try @import("shunt_catalog.zig").businessNodes(s.a, v);
                     try snap.object.put(key, clean);
                     if (!cat.object.contains("catalogRev")) _ = snap.object.orderedRemove("catalogRev");
                 } else try snap.object.put(key, v);
-            }
-            if (cat.object.contains("capabilities") and !cat.object.contains("routerProxy")) {
-                _ = snap.object.orderedRemove("routerProxy");
             }
         };
         try snap.object.put("profiles", doc);
@@ -262,12 +259,10 @@ fn portableContext(s: Store, ref: j.Ref) !Value {
         if (eq(try ctx.read(n, "id", ""), main)) identity = try ctx.read(n, "identity", "");
     }
     if (identity.len == 0) return error.InvalidCandidate;
-    const rp_val: ?Value = blk: {
-        if (snap.object.get("capabilities")) |c| {
-            if (c == .object) if (c.object.get("routerProxy")) |v| break :blk v;
-        }
-        break :blk snap.object.get("routerProxy");
-    };
+    const rp_val: ?Value = if (snap.object.get("capabilities")) |c|
+        if (c == .object) c.object.get("routerProxy") else null
+    else
+        null;
     return value(s.a, .{
         .mainId = main,
         .identity = identity,

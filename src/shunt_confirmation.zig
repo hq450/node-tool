@@ -34,25 +34,7 @@ fn without(a: Allocator, obj: Value, omit: []const Text) !Value {
 
 pub fn snapshot(a: Allocator, raw: Value) !Value {
     // These are host UI/telemetry envelopes, never configuration fields.
-    // Also strip legacy top-level routerProxy and fold it into capabilities so
-    // persisted snapshots remain compatible with 3.7.0's strict top-level allowlist.
-    var out = try without(a, raw, &.{ "stats", "trafficStats", "telemetry", "ui", "pagePreferences", "skin", "statsRev", "routerProxy" });
-    if (raw == .object) {
-        if (raw.object.get("routerProxy")) |rp| {
-            if (rp != .bool) return error.InvalidContext;
-            if (out.object.getPtr("capabilities")) |caps_ptr| {
-                if (caps_ptr.* == .object and !caps_ptr.object.contains("routerProxy")) {
-                    var caps_copy = std.json.ObjectMap.init(a);
-                    for (caps_ptr.object.keys(), caps_ptr.object.values()) |ck, cv| {
-                        try caps_copy.put(ck, cv);
-                    }
-                    try caps_copy.put("routerProxy", rp);
-                    caps_ptr.* = .{ .object = caps_copy };
-                }
-            }
-        }
-    }
-    return out;
+    return without(a, raw, &.{ "stats", "trafficStats", "telemetry", "ui", "pagePreferences", "skin", "statsRev" });
 }
 
 pub const Stamp = struct {
