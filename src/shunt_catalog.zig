@@ -316,6 +316,9 @@ fn project(audit: *Audit, gen: Value, side: Text, in: Value, query: Value) !Proj
                 }
             } else try snap.object.put(key, v);
         }
+        if (catalog.object.contains("capabilities") and !catalog.object.contains("routerProxy")) {
+            _ = snap.object.orderedRemove("routerProxy");
+        }
     }
     var doc = try required(snap, "profiles");
     if ((try profile.validateValue(a, doc)).status != .ok) return error.InvalidCandidate;
@@ -494,8 +497,18 @@ pub fn run(s: Store, in: Value, op: Text, w: *std.Io.Writer) !void {
             return;
         }
         var cat_obj = std.json.ObjectMap.init(a);
-        for ([_]Text{ "mainMode", "proxyIpv6", "routerProxy", "capabilities", "xrayLists", "presets", "rulesetRev", "nodes" }) |k| {
+        for ([_]Text{ "mainMode", "proxyIpv6", "capabilities", "xrayLists", "presets", "rulesetRev", "nodes" }) |k| {
             if (rsnap.object.get(k)) |v| try cat_obj.put(k, v);
+        }
+        if (rsnap.object.get("routerProxy")) |rp| {
+            if (cat_obj.getPtr("capabilities")) |caps_ptr| {
+                if (caps_ptr.* == .object and !caps_ptr.object.contains("routerProxy")) {
+                    var caps_copy = std.json.ObjectMap.init(a);
+                    for (caps_ptr.object.keys(), caps_ptr.object.values()) |ck, cv| try caps_copy.put(ck, cv);
+                    try caps_copy.put("routerProxy", rp);
+                    caps_ptr.* = .{ .object = caps_copy };
+                }
+            }
         }
         var req_obj = std.json.ObjectMap.init(a);
         try req_obj.put("op", .{ .string = "catalog-prepare" });

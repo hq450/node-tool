@@ -93,6 +93,9 @@ pub const Capabilities = struct {
     tproxyV6: bool = true,
     tproxyV4: bool = true,
     policyRoutingV4: bool = true,
+    // Stored inside capabilities (which older binaries parse with ignore_unknown_fields)
+    // so snapshots remain downgrade-compatible with 3.7.0's strict top-level allowlist.
+    routerProxy: bool = false,
     dnsPlan: Text,
     dnsGroupsUsed: u32,
     dnsGroupsMax: u32,

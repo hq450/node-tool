@@ -222,6 +222,9 @@ fn advance(s: Store, r: *Archive, h: ?j.Head, doc: Value, discard: bool, catalog
                     if (!cat.object.contains("catalogRev")) _ = snap.object.orderedRemove("catalogRev");
                 } else try snap.object.put(key, v);
             }
+            if (cat.object.contains("capabilities") and !cat.object.contains("routerProxy")) {
+                _ = snap.object.orderedRemove("routerProxy");
+            }
         };
         try snap.object.put("profiles", doc);
         if (!discard) try snap.object.put("customPresets", r.customPresets);
@@ -259,12 +262,18 @@ fn portableContext(s: Store, ref: j.Ref) !Value {
         if (eq(try ctx.read(n, "id", ""), main)) identity = try ctx.read(n, "identity", "");
     }
     if (identity.len == 0) return error.InvalidCandidate;
+    const rp_val: ?Value = blk: {
+        if (snap.object.get("capabilities")) |c| {
+            if (c == .object) if (c.object.get("routerProxy")) |v| break :blk v;
+        }
+        break :blk snap.object.get("routerProxy");
+    };
     return value(s.a, .{
         .mainId = main,
         .identity = identity,
         .mainMode = try required(snap, "mainMode"),
         .proxyIpv6 = try required(snap, "proxyIpv6"),
-        .routerProxy = snap.object.get("routerProxy"),
+        .routerProxy = rp_val,
         .xrayLists = snap.object.get("xrayLists"),
         .options = try required(gen, "options"),
     });
@@ -285,7 +294,10 @@ fn restoreGeneration(s: Store, host: Value, context: Value, doc: Value, custom: 
     if (!found) return error.InvalidCandidate;
     for ([_]Text{ "mainMode", "mainId", "proxyIpv6" }) |key| try snap.object.put(key, try required(context, key));
     if (context.object.get("routerProxy")) |v| if (v != .null) {
-        try snap.object.put("routerProxy", v);
+        if (v != .bool) return error.InvalidCandidate;
+        if (snap.object.getPtr("capabilities")) |caps_ptr| {
+            if (caps_ptr.* == .object) try caps_ptr.object.put("routerProxy", v);
+        }
     };
     if (context.object.get("xrayLists")) |v| if (v != .null) {
         try snap.object.put("xrayLists", v);
