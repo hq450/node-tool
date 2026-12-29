@@ -27,6 +27,13 @@ fn starts(a: Text, prefix: Text) bool {
     return std.mem.startsWith(u8, a, prefix);
 }
 
+fn isManagedRuleTag(tag: Text) bool {
+    return starts(tag, "fss_m_") or
+        eq(tag, "fss_internal_204") or
+        eq(tag, "fss_internal_direct_site") or
+        eq(tag, "fss_internal_direct_cidr");
+}
+
 fn strField(obj: std.json.ObjectMap, key: Text) ?Text {
     const v = obj.get(key) orelse return null;
     return if (v == .string and v.string.len > 0) v.string else null;
@@ -369,11 +376,12 @@ fn renderRouteChecksAlloc(a: Allocator, doc: Value) !Text {
         }
     }
 
-    // 3. Unique (inbound, domain) probe pairs from fss_m_* rules (up to 32)
+    // 3. Unique (inbound, domain) probe pairs from fss_m_* and fss_internal_direct_site rules (up to 32)
     var pairs = std.ArrayList(ProbePair){};
     for (rules) |r| {
         if (r != .object) continue;
-        if (!starts(strFieldOrEmpty(r.object, "ruleTag"), "fss_m_")) continue;
+        const rtag = strFieldOrEmpty(r.object, "ruleTag");
+        if (!starts(rtag, "fss_m_") and !eq(rtag, "fss_internal_direct_site")) continue;
         const iv = r.object.get("inboundTag") orelse continue;
         if (iv != .array) continue;
         var first_ord: ?Text = null;
@@ -531,7 +539,7 @@ pub fn run(allocator: Allocator, opts: Options) !void {
         if (eq(rtag, "fss_socks_in") or eq(rtag, "fss_current_main")) {
             try putTagVal(a, &main_rules, rtag, r);
         }
-        if (starts(rtag, "fss_m_")) {
+        if (isManagedRuleTag(rtag)) {
             const iv = r.object.get("inboundTag") orelse return error.ColdRequired;
             if (iv != .array or iv.array.items.len == 0) return error.ColdRequired;
             for (iv.array.items) |item| {
@@ -544,10 +552,10 @@ pub fn run(allocator: Allocator, opts: Options) !void {
     }
     if (managed_rules.items.len == 0 and !has_valid_main) return error.ColdRequired;
 
-    // 3. Every candidate rule is fss_m_*, unchanged from old, or main_rule_match
+    // 3. Every candidate rule is managed (fss_internal_* / fss_m_*), unchanged from old, or main_rule_match
     for (cand_rules) |r| {
         const rtag = strFieldOrEmpty(r.object, "ruleTag");
-        if (starts(rtag, "fss_m_")) continue;
+        if (isManagedRuleTag(rtag)) continue;
         var matched_old = false;
         for (old_rules) |o| {
             if (jsonEqual(o, r)) {
@@ -674,7 +682,7 @@ pub fn run(allocator: Allocator, opts: Options) !void {
         var last_idx: usize = 0;
         var mcount: usize = 0;
         for (old_rules, 0..) |r, idx| {
-            if (r == .object and starts(strFieldOrEmpty(r.object, "ruleTag"), "fss_m_")) {
+            if (r == .object and isManagedRuleTag(strFieldOrEmpty(r.object, "ruleTag"))) {
                 if (first_idx == null) first_idx = idx;
                 last_idx = idx;
                 mcount += 1;
@@ -1112,4 +1120,70 @@ test "shunt_hot supports node to vnode observatory hot-update and skips blocking
 
     const final_json = try readFileAlloc(a, try std.fs.path.join(a, &.{ out_p, "final.json" }), 8192);
     try std.testing.expect(std.mem.indexOf(u8, final_json, "\"=proxy2\"") != null);
+}
+
+test "shunt_hot supports adding, updating, and removing fss_internal_direct_site and fss_internal_direct_cidr (#34017)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realpathAlloc(a, ".");
+
+    const no_wl_json =
+        \\{"inbounds":[{"tag":"socks-in","protocol":"socks","port":23456}],
+        \\ "outbounds":[
+        \\   {"tag":"direct","protocol":"freedom"},
+        \\   {"tag":"proxy1","protocol":"vless","settings":{"address":"1.1.1.1"}}
+        \\ ],
+        \\ "routing":{"rules":[
+        \\   {"type":"field","ruleTag":"fss_socks_in","inboundTag":["socks-in"],"outboundTag":"proxy1"},
+        \\   {"type":"field","ruleTag":"fss_api_in","inboundTag":["api-in"],"outboundTag":"api"},
+        \\   {"type":"field","ruleTag":"fss_internal_204","inboundTag":["in_m7"],"domain":["full:www.google.com"],"outboundTag":"direct"},
+        \\   {"type":"field","ruleTag":"fss_m_default","inboundTag":["in_m7"],"outboundTag":"proxy1"}
+        \\ ]}}
+    ;
+    const with_wl_json =
+        \\{"inbounds":[{"tag":"socks-in","protocol":"socks","port":23456}],
+        \\ "outbounds":[
+        \\   {"tag":"direct","protocol":"freedom"},
+        \\   {"tag":"proxy1","protocol":"vless","settings":{"address":"1.1.1.1"}}
+        \\ ],
+        \\ "routing":{"rules":[
+        \\   {"type":"field","ruleTag":"fss_socks_in","inboundTag":["socks-in"],"outboundTag":"proxy1"},
+        \\   {"type":"field","ruleTag":"fss_api_in","inboundTag":["api-in"],"outboundTag":"api"},
+        \\   {"type":"field","ruleTag":"fss_internal_204","inboundTag":["in_m7"],"domain":["full:www.google.com"],"outboundTag":"direct"},
+        \\   {"type":"field","ruleTag":"fss_internal_direct_site","inboundTag":["in_m7"],"domain":["domain:csrcqsf.com"],"outboundTag":"direct"},
+        \\   {"type":"field","ruleTag":"fss_internal_direct_cidr","inboundTag":["in_m7"],"ip":["1.2.3.4/32"],"outboundTag":"direct"},
+        \\   {"type":"field","ruleTag":"fss_m_default","inboundTag":["in_m7"],"outboundTag":"proxy1"}
+        \\ ]}}
+    ;
+    try writeFile(tmp.dir, "no_wl.json", no_wl_json);
+    try writeFile(tmp.dir, "with_wl.json", with_wl_json);
+    try writeFile(tmp.dir, "live.tags", "direct\nproxy1\napi\n");
+    try tmp.dir.makeDir("out_add");
+    try tmp.dir.makeDir("out_rm");
+
+    const no_wl_p = try std.fs.path.join(a, &.{ dir_path, "no_wl.json" });
+    const with_wl_p = try std.fs.path.join(a, &.{ dir_path, "with_wl.json" });
+    const live_p = try std.fs.path.join(a, &.{ dir_path, "live.tags" });
+
+    // Adding first whitelist domain + CIDR must succeed in-place (not ColdRequired).
+    const out_add = try std.fs.path.join(a, &.{ dir_path, "out_add" });
+    try run(a, .{ .old_path = no_wl_p, .candidate_path = with_wl_p, .live_tags_path = live_p, .managed_core = "100:200", .out_dir = out_add });
+    const added_final = try readFileAlloc(a, try std.fs.path.join(a, &.{ out_add, "final.json" }), 8192);
+    try std.testing.expect(std.mem.indexOf(u8, added_final, "\"fss_internal_direct_site\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, added_final, "\"domain:csrcqsf.com\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, added_final, "\"fss_internal_direct_cidr\"") != null);
+    const added_post = try readFileAlloc(a, try std.fs.path.join(a, &.{ out_add, "post" }), 4096);
+    try std.testing.expect(std.mem.indexOf(u8, added_post, "in_m7|tcp|443|csrcqsf.com|||direct\n") != null);
+
+    // Clearing all whitelist domains + CIDRs must remove both rules cleanly (no stale copy).
+    const out_rm = try std.fs.path.join(a, &.{ dir_path, "out_rm" });
+    try run(a, .{ .old_path = with_wl_p, .candidate_path = no_wl_p, .live_tags_path = live_p, .managed_core = "100:200", .out_dir = out_rm });
+    const removed_final = try readFileAlloc(a, try std.fs.path.join(a, &.{ out_rm, "final.json" }), 8192);
+    try std.testing.expect(std.mem.indexOf(u8, removed_final, "\"fss_internal_direct_site\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, removed_final, "\"fss_internal_direct_cidr\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, removed_final, "\"fss_internal_204\"") != null);
 }

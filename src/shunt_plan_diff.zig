@@ -414,7 +414,8 @@ pub fn compare(a: Allocator, running: *const compiled.Compiled, candidate: *cons
         .dns = !sameMap(l.dynamic, r.dynamic) or !sameMap(l.ordinary, r.ordinary) or !sameMap(l.regular, r.regular) or
             !eq(left.capabilities.dnsPlan, right.capabilities.dnsPlan) or left.dnsFilterAAAA != right.dnsFilterAAAA or
             left.routing.dns.filterOnDemandAAAA != right.routing.dns.filterOnDemandAAAA or
-            left.routerProxy != right.routerProxy,
+            left.routerProxy != right.routerProxy or
+            !eq(left.xrayListsDigest, right.xrayListsDigest),
     };
     var it = l.endpoints.iterator();
     while (it.next()) |entry| {
