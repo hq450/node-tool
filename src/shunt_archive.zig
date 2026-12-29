@@ -298,8 +298,10 @@ fn restoreGeneration(s: Store, host: Value, context: Value, doc: Value, custom: 
         try snap.object.put("xrayLists", v);
     };
     if (local) |slots| try snap.object.put("slots", try required(slots, "slots"));
-    try snap.object.put("profiles", doc);
+    const doc_copy = try value(s.a, doc);
+    try snap.object.put("profiles", doc_copy);
     try snap.object.put("customPresets", custom);
+    try @import("shunt_confirmation.zig").carryGlobalAcks(s.a, null, &snap);
     const options = try required(context, "options");
     if (options != .object) return error.InvalidOptions;
     for (options.object.keys(), options.object.values()) |k, v| {
@@ -349,11 +351,18 @@ fn restoreArchive(s: Store, in: Value, w: *Writer) !void {
         if (applied == .null) return error.IncompleteArchive;
         const running = try restoreGeneration(s, host, live, applied, custom, null);
         const gen = try s.validate(running);
+        r.appliedProfiles = try required(try required(gen, "snapshot"), "profiles");
         r.slots = try slotsFor(a, try required(gen, "slots"), null);
         const draft = if (try revision(r.profiles) == running.rev) blk: {
             if (!try same(a, live, saved)) return error.RevisionConflict;
+            r.profiles = r.appliedProfiles.?;
             break :blk running;
-        } else try restoreGeneration(s, host, saved, r.profiles, r.customPresets, r.slots);
+        } else blk: {
+            const dref = try restoreGeneration(s, host, saved, r.profiles, r.customPresets, r.slots);
+            const dgen = try s.validate(dref);
+            r.profiles = try required(try required(dgen, "snapshot"), "profiles");
+            break :blk dref;
+        };
         r.savedKey = draft.key;
         r.appliedKey = running.key;
         try s.write("state.json", j.Head{ .applied = running, .saved = draft });

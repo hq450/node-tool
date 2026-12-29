@@ -406,6 +406,7 @@ fn project(audit: *Audit, gen: Value, side: Text, in: Value, query: Value) !Proj
         }
     }
     try snap.object.put("nodes", nodes);
+    try @import("shunt_confirmation.zig").carryGlobalAcks(a, old, &snap);
     const changed = !try unchanged(a, snap, old);
     return .{ .input = try pack(a, .{ .snapshot = snap, .options = try required(gen, "options") }), .changed = changed };
 }

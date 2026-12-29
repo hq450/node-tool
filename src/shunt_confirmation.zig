@@ -53,7 +53,10 @@ pub fn stamp(a: Allocator, input: Value, compiled: *const plan.Compiled) !Stamp 
     var catalog = std.json.ObjectMap.init(a);
     for (input.object.get("nodes").?.array.items) |row| {
         const id = get(row, "id");
-        const config = try migration.nodeConfiguration(a, row);
+        // Strip derived materialization/bookkeeping fields so shunt-preview,
+        // shunt-bundle (which writes configDigest onto nodes), and businessNodes
+        // (which strips _rev) always compute identical context & global-risk digests.
+        const config = try without(a, try migration.nodeConfiguration(a, row), &.{ "configDigest", "_rev" });
         const digest = try canonical(a, config);
         try catalog.put(id, .{ .string = digest });
         try nodes.put(a, id, try canonical(a, try without(a, config, &.{ "name", "typeName", "icon" })));
@@ -218,6 +221,99 @@ pub fn risks(a: Allocator, compiled: *const plan.Compiled, input: Value, current
     return output.items;
 }
 
+pub fn hasGlobalAck(doc: Value) bool {
+    if (doc != .object) return false;
+    if (doc.object.get("remaining_xray")) |rem| {
+        if (rem == .object) if (rem.object.get("global_ack")) |v| if (v == .bool and v.bool) return true;
+    }
+    if (doc.object.get("devices")) |devs| {
+        if (devs == .array) {
+            for (devs.array.items) |d| {
+                if (d == .object) if (d.object.get("global_ack")) |v| if (v == .bool and v.bool) return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn isSha256Digest(s: Text) bool {
+    if (s.len != 7 + 64 or !std.mem.startsWith(u8, s, "sha256:")) return false;
+    for (s[7..]) |c| {
+        if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return false;
+    }
+    return true;
+}
+
+fn findRiskCard(doc: *Value, id: Text) ?*Value {
+    if (doc.* != .object) return null;
+    if (eq(id, "remaining_xray")) return doc.object.getPtr("remaining_xray");
+    const devs = doc.object.getPtr("devices") orelse return null;
+    if (devs.* != .array) return null;
+    for (devs.array.items) |*d| {
+        if (d.* == .object and eq(get(d.*, "id"), id)) return d;
+    }
+    return null;
+}
+
+/// Carry forward valid user global-ingress acknowledgements across host/catalog
+/// rebases (`old_snap != null`) or verified backup restores (`old_snap == null`).
+/// Never upgrades unacknowledged, newly-exposed, or chnlist-degraded cards.
+pub fn carryGlobalAcks(a: Allocator, old_snap: ?Value, new_snap: *Value) !void {
+    if (new_snap.* != .object) return;
+    const doc_ptr = new_snap.object.getPtr("profiles") orelse return;
+    if (!hasGlobalAck(doc_ptr.*)) return;
+    const new_built = try plan.build(a, new_snap.*);
+    const new_compiled = switch (new_built) {
+        .compiled => |c| c,
+        .failure => return,
+    };
+    if (!new_compiled.plan.ok or !new_compiled.plan.routingCompiled) return;
+    const new_stamp = try stamp(a, new_snap.*, &new_compiled);
+    var new_log = ctx.Log{ .arena = a };
+    const new_risks = try risks(a, &new_compiled, new_snap.*, new_stamp, &new_log);
+    if (new_risks.len == 0) return;
+
+    if (old_snap) |prior| {
+        const old_built = try plan.build(a, prior);
+        const old_compiled = switch (old_built) {
+            .compiled => |c| c,
+            .failure => return,
+        };
+        if (!old_compiled.plan.ok or !old_compiled.plan.routingCompiled) return;
+        const old_stamp = try stamp(a, prior, &old_compiled);
+        var old_log = ctx.Log{ .arena = a };
+        const old_risks = try risks(a, &old_compiled, prior, old_stamp, &old_log);
+        for (new_risks) |nr| {
+            if (nr.protected or nr.acknowledged) continue;
+            var matched: ?Risk = null;
+            for (old_risks) |or_| {
+                if (eq(or_.deviceId, nr.deviceId)) {
+                    matched = or_;
+                    break;
+                }
+            }
+            const prev = matched orelse continue;
+            if (!prev.acknowledged) continue;
+            if (prev.cnAvailable and !nr.cnAvailable) continue;
+            if (findRiskCard(doc_ptr, nr.deviceId)) |card| {
+                if (card.* == .object) try card.object.put("global_ack_digest", .{ .string = nr.digest });
+            }
+        }
+    } else {
+        for (new_risks) |nr| {
+            if (nr.protected or nr.acknowledged or !nr.cnAvailable) continue;
+            if (findRiskCard(doc_ptr, nr.deviceId)) |card| {
+                if (card.* == .object) {
+                    const ack = card.object.get("global_ack") orelse continue;
+                    if (ack == .bool and ack.bool and isSha256Digest(get(card.*, "global_ack_digest"))) {
+                        try card.object.put("global_ack_digest", .{ .string = nr.digest });
+                    }
+                }
+            }
+        }
+    }
+}
+
 test "confirmation covers explicit revisions and both snapshot digests" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -239,4 +335,85 @@ test "confirmation covers explicit revisions and both snapshot digests" {
     try value.object.put("runningDigest", .{ .string = "b" });
     try value.object.put("baseRev", .{ .string = "9" });
     try std.testing.expect(!receipt.matches(value));
+}
+
+test "global-risk digest ignores derived configDigest and _rev and carries valid acks across catalog updates" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base_json =
+        \\{
+        \\  "mainId": "1",
+        \\  "mainMode": 7,
+        \\  "proxyIpv6": false,
+        \\  "rulesetRev": "2026-12-29",
+        \\  "presets": [
+        \\    {"id":"chnlist","site":["geosite:cn"],"ip":["geoip:cn","geoip:private"]}
+        \\  ],
+        \\  "nodes": [
+        \\    {"id":"1","name":"HK1","type":0,"server":"1.2.3.4","port":"443","method":"aes-128-gcm","password":"secret","identity":"ident_hk1"},
+        \\    {"id":"2","name":"JP2","type":0,"server":"5.6.7.8","port":"443","method":"aes-128-gcm","password":"secret2","identity":"ident_jp2"}
+        \\  ],
+        \\  "capabilities": {"arch":"aarch64","isLite":false,"ipv6Ready":false,"ipv6Deferred":false,"xtMacV4":true,"xtMacV6":false,"policyRoutingV6":false,"ip6tables":false,"redirectV6":false,"ipsetV6":false,"tproxyV6":false,"dnsPlan":"chinadns-ng","dnsGroupsUsed":0,"dnsGroupsMax":64,"supportedSidecars":["anytls","ssr","tuic"],"unsupportedProtocols":[]},
+        \\  "profiles": {
+        \\    "version": 2,
+        \\    "rev": 1,
+        \\    "updated_at": 1,
+        \\    "default_acl_mode": "follow",
+        \\    "default_gate": {"ingress_mode":"all","ports":"all","custom_ports":"","udp":false,"quic_block":true},
+        \\    "devices": [],
+        \\    "remaining_xray": {"rules":[],"default_target":{"kind":"main"},"outbound_order":["main"],"global_ack":true,"global_ack_digest":""}
+        \\  }
+        \\}
+    ;
+
+    var snap1 = try std.json.parseFromSliceLeaky(Value, a, base_json, .{});
+    const c1 = (try plan.build(a, snap1)).compiled;
+    const s1 = try stamp(a, snap1, &c1);
+    var log1 = ctx.Log{ .arena = a };
+    const r1 = try risks(a, &c1, snap1, s1, &log1);
+    try std.testing.expectEqual(@as(usize, 1), r1.len);
+    try std.testing.expect(!r1[0].acknowledged);
+    const d1 = r1[0].digest;
+    try std.testing.expect(isSha256Digest(d1));
+
+    // Adopting d1 must pass both cleanly AND after shunt-bundle mutates configDigest/_rev onto nodes.
+    try snap1.object.getPtr("profiles").?.object.getPtr("remaining_xray").?.object.put("global_ack_digest", .{ .string = d1 });
+    var snap_bundle = try std.json.parseFromSliceLeaky(Value, a, try std.json.Stringify.valueAlloc(a, snap1, .{}), .{});
+    try snap_bundle.object.getPtr("nodes").?.array.items[0].object.put("configDigest", .{ .string = "sha256:deadbeef" });
+    try snap_bundle.object.getPtr("nodes").?.array.items[0].object.put("_rev", .{ .integer = 42 });
+    const c_bundle = (try plan.build(a, snap_bundle)).compiled;
+    const s_bundle = try stamp(a, snap_bundle, &c_bundle);
+    try std.testing.expectEqualStrings(s1.context, s_bundle.context);
+    var log_bundle = ctx.Log{ .arena = a };
+    const r_bundle = try risks(a, &c_bundle, snap_bundle, s_bundle, &log_bundle);
+    try std.testing.expectEqual(@as(usize, 0), log_bundle.errors.items.len);
+    try std.testing.expect(r_bundle[0].acknowledged);
+    try std.testing.expectEqualStrings(d1, r_bundle[0].digest);
+
+    // When catalog-prepare changes rulesetRev + mainId, carryGlobalAcks re-stamps valid prior ack.
+    var snap_next = try std.json.parseFromSliceLeaky(Value, a, try std.json.Stringify.valueAlloc(a, snap1, .{}), .{});
+    try snap_next.object.put("rulesetRev", .{ .string = "2026-12-30" });
+    try snap_next.object.put("mainId", .{ .string = "2" });
+    try carryGlobalAcks(a, snap1, &snap_next);
+    const c_next = (try plan.build(a, snap_next)).compiled;
+    const s_next = try stamp(a, snap_next, &c_next);
+    var log_next = ctx.Log{ .arena = a };
+    const r_next = try risks(a, &c_next, snap_next, s_next, &log_next);
+    try std.testing.expectEqual(@as(usize, 0), log_next.errors.items.len);
+    try std.testing.expect(r_next[0].acknowledged);
+    try std.testing.expect(!eq(d1, r_next[0].digest));
+
+    // Unacknowledged / forged digest in old must NEVER be auto-approved by carryGlobalAcks.
+    var snap_forged_old = try std.json.parseFromSliceLeaky(Value, a, base_json, .{});
+    try snap_forged_old.object.getPtr("profiles").?.object.getPtr("remaining_xray").?.object.put("global_ack_digest", .{ .string = "sha256:0000000000000000000000000000000000000000000000000000000000000000" });
+    var snap_forged_next = try std.json.parseFromSliceLeaky(Value, a, try std.json.Stringify.valueAlloc(a, snap_forged_old, .{}), .{});
+    try snap_forged_next.object.put("rulesetRev", .{ .string = "2026-12-30" });
+    try carryGlobalAcks(a, snap_forged_old, &snap_forged_next);
+    const c_forged = (try plan.build(a, snap_forged_next)).compiled;
+    const s_forged = try stamp(a, snap_forged_next, &c_forged);
+    var log_forged = ctx.Log{ .arena = a };
+    _ = try risks(a, &c_forged, snap_forged_next, s_forged, &log_forged);
+    try std.testing.expectEqual(@as(usize, 1), log_forged.errors.items.len);
+    try std.testing.expectEqualStrings("global_risk", log_forged.errors.items[0].code);
 }
