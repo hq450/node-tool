@@ -285,16 +285,18 @@ fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, id: Text, s
         // Allow locally REDIRECTed TCP connections arriving on loopback into the proxy port.
         try protect.rule(guard, "-i lo -p tcp -m conntrack --ctstate DNAT -j ACCEPT", false);
     }
-    if (!six) {
-        // Resolver listens on 0.0.0.0:1053 (guarded below by SHADOWSOCKS_DNS_IN).
-        const dns_chain = "SHADOWSOCKS_DNS";
-        const dns_redir = "SHADOWSOCKS_DNS_R";
-        const dns_in = "SHADOWSOCKS_DNS_IN";
+    {
+        // Resolver listens on 0.0.0.0:1053 (IPv4-only) or [::]:1053 (dual-stack when IPv6 is enabled),
+        // guarded below by SHADOWSOCKS_DNS_IN / SHADOWSOCKS6_DNS_IN.
+        const dns_chain: Text = if (six) "SHADOWSOCKS6_DNS" else "SHADOWSOCKS_DNS";
+        const dns_redir: Text = if (six) "SHADOWSOCKS6_DNS_R" else "SHADOWSOCKS_DNS_R";
+        const dns_in: Text = if (six) "SHADOWSOCKS6_DNS_IN" else "SHADOWSOCKS_DNS_IN";
+        const magic_dns_return: Text = if (six) "-d fd7a:115c:a1e0::53/128 -j RETURN" else "-d 100.100.100.100/32 -j RETURN";
         try n.chain(dns_chain);
         try n.chain(dns_redir);
         try n.rule(dns_redir, "-p udp -j REDIRECT --to-ports 1053", false);
         try n.rule(dns_redir, "-p tcp -j REDIRECT --to-ports 1053", false);
-        try n.rule(dns_chain, "-d 100.100.100.100/32 -j RETURN", false);
+        try n.rule(dns_chain, magic_dns_return, false);
         for (trusted_ifaces) |dev| {
             try n.rule(dns_chain, try fmt(a, "-i {s} -g {s}", .{ dev, dns_redir }), false);
         }
@@ -429,4 +431,37 @@ test "router ipset participates ONLY in nat OUTPUT with anti-loop mark and loopb
             try std.testing.expect(std.mem.indexOf(u8, item.bytes, "fss_router") == null);
         }
     }
+}
+
+test "IPv6 projects SHADOWSOCKS6_DNS hijack and INPUT port 1053 guard with Tailscale MagicDNS exemption" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const fam6 = kernel.Family{
+        .enabled = true,
+        .entries = &.{},
+        .requiresUdpRoute = false,
+        .needsQuicFilter = false,
+        .bypassSet = "ignlist6",
+        .setSuffix = "6",
+        .routerProxy = false,
+        .routerPort = 0,
+    };
+    var arts: Artifacts = .empty;
+    _ = try project(a, &arts, fam6, "0123456789aa", true, &.{3333});
+
+    var nat_add: Text = "";
+    var guard_add: Text = "";
+    for (arts.items) |item| {
+        if (eq(item.name, "v6.nat.add")) nat_add = item.bytes;
+        if (eq(item.name, "v6.guard.add")) guard_add = item.bytes;
+    }
+    try std.testing.expect(std.mem.indexOf(u8, nat_add, "-N SHADOWSOCKS6_DNS\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nat_add, "-A SHADOWSOCKS6_DNS -d fd7a:115c:a1e0::53/128 -j RETURN\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nat_add, "-A SHADOWSOCKS6_DNS_R -p udp -j REDIRECT --to-ports 1053\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nat_add, "-A SHADOWSOCKS6_DNS_R -p tcp -j REDIRECT --to-ports 1053\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nat_add, "-I PREROUTING 1 -p udp --dport 53 -j SHADOWSOCKS6_DNS\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, guard_add, "-N SHADOWSOCKS6_DNS_IN\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, guard_add, "-I INPUT 1 -p udp --dport 1053 -j SHADOWSOCKS6_DNS_IN\n") != null);
 }

@@ -176,6 +176,19 @@ const Builder = struct {
     }
 };
 
+// Non-standard TLS / push / IoT / voice endpoints that break if sniffed SNI
+// overrides the original destination IP under routeOnly=false.
+// Xray checks non-regexp entries against strings.ToLower(domain).
+const sniff_domains_excluded = [_]Text{
+    "courier.push.apple.com",
+    "mijia cloud",
+    "dlg.io.mi.com",
+    "regexp:(?i)(^|.*\\.)oray\\.com$",
+    "regexp:(?i)(^|.*\\.)sunlogin\\.net$",
+    "regexp:(?i)(^|.*\\.)vivox\\.com$",
+    "regexp:(?i)(^|.*\\.)c2c\\.wechat\\.com$",
+};
+
 fn inbounds(a: Allocator, p: *const Plan) ![]const Value {
     const rows = try a.alloc(Value, p.listeners.len + 2);
     rows[0] = try valueOf(a, .{
@@ -197,13 +210,17 @@ fn inbounds(a: Allocator, p: *const Plan) ![]const Value {
         if (!uses_xray) {
             if (!l.tcp or !eq(l.inboundTag, "redir-in") or l.port != 3333 or !eq(l.protocol, "current-core")) return error.InvalidRoute;
         } else if (!l.tcp or !l.udp or !l.followRedirect or !eq(l.protocol, "dokodemo-door")) return error.InvalidRoute;
+        const sniff_val = if (l.routeOnly)
+            try valueOf(a, .{ .enabled = true, .routeOnly = true, .destOverride = .{ "http", "tls", "quic" } })
+        else
+            try valueOf(a, .{ .enabled = true, .routeOnly = false, .destOverride = .{ "http", "tls", "quic" }, .domainsExcluded = &sniff_domains_excluded });
         row.* = try valueOf(a, .{
             .tag = l.inboundTag,
             .port = l.port,
             .protocol = "dokodemo-door",
             .listen = if (l.ipv6) @as(Text, "::") else "0.0.0.0",
             .settings = .{ .network = if (l.udp) @as(Text, "tcp,udp") else "tcp", .followRedirect = true },
-            .sniffing = .{ .enabled = true, .routeOnly = l.routeOnly, .destOverride = .{ "http", "tls", "quic" } },
+            .sniffing = sniff_val,
         });
     }
     return rows;

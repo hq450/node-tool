@@ -208,6 +208,7 @@ const Builder = struct {
     groups: std.StringArrayHashMapUnmanaged(Group) = .empty,
     v4: std.ArrayList(Entry) = .empty,
     v6: std.ArrayList(Entry) = .empty,
+    udp6_downgraded: bool = false,
 
     fn add(self: *Builder, card: Value, id: Text, mode: u8, gate: Value, v4: bool, v6: bool, fallback: bool, caps: Capabilities) !void {
         const fwd = mode != 0;
@@ -263,10 +264,16 @@ const Builder = struct {
             if (entry.sources.len > 0) try self.v4.append(self.a, entry);
         }
         if (v6) {
+            var entry6 = entry;
+            if (entry6.udp == .tproxy_all and (!caps.tproxyV6 or !caps.policyRoutingV6)) {
+                entry6.udp = .bypass;
+                if (entry6.udp443 == .use_udp) entry6.udp443 = .bypass;
+                self.udp6_downgraded = true;
+            }
             if (fallback) {
                 const one = try self.a.alloc(Source, 1);
                 one[0] = .{ .kind = "default" };
-                entry.sources = one;
+                entry6.sources = one;
             } else {
                 var list: std.ArrayList(Source) = .empty;
                 for (card.object.get("members").?.array.items) |m| {
@@ -274,9 +281,9 @@ const Builder = struct {
                     if (!eq(get(m, "ipv6_mode"), "mac")) continue;
                     try list.append(self.a, .{ .kind = "mac", .mac = get(m, "mac") });
                 }
-                entry.sources = list.items;
+                entry6.sources = list.items;
             }
-            if (entry.sources.len > 0) try self.v6.append(self.a, entry);
+            if (entry6.sources.len > 0) try self.v6.append(self.a, entry6);
         }
     }
 };
@@ -381,6 +388,10 @@ pub fn project(a: Allocator, input: Value, doc: Value, main: u8, caps: Capabilit
         .code = "udp_route_unavailable",
         .message = "IPv4 UDP 需要 TPROXY 和策略路由，当前能力不足。",
     });
+    if (b.udp6_downgraded) try log.warn(.{
+        .code = "udp6_route_unavailable",
+        .message = "当前固件缺少 IPv6 TPROXY 或策略路由，IPv6 仅启用 TCP 透明代理（已跳过 IPv6 UDP）。",
+    });
     var has_main_group = false;
     if (doc.object.get("main_target")) |mt| {
         if (mt == .object) {
@@ -427,4 +438,58 @@ test "policy ordering protects direct, white lists and HOM before the catch-all"
     for (policy(1, empty)) |step| {
         try std.testing.expect(!eq(step.set, "router"));
     }
+}
+
+test "IPv6 TCP stays enabled without policyRoutingV6/tproxyV6 while IPv6 UDP downgrades with warning" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const caps = Capabilities{
+        .arch = "ipq32",
+        .isLite = false,
+        .ipv6Ready = true,
+        .ipv6Deferred = false,
+        .xtMacV4 = true,
+        .xtMacV6 = true,
+        .ipsetV6 = true,
+        .ip6tables = true,
+        .redirectV6 = true,
+        .policyRoutingV6 = false,
+        .tproxyV6 = false,
+        .tproxyV4 = true,
+        .policyRoutingV4 = true,
+        .dnsPlan = "chinadns-ng",
+        .dnsGroupsUsed = 0,
+        .dnsGroupsMax = 20,
+        .supportedSidecars = &.{},
+        .unsupportedProtocols = &.{},
+    };
+    try std.testing.expectEqualStrings("", caps.v6Reason(true));
+
+    var caps_no_redir = caps;
+    caps_no_redir.redirectV6 = false;
+    try std.testing.expectEqualStrings("redirect6_unavailable", caps_no_redir.v6Reason(true));
+
+    const parsed_doc = try std.json.parseFromSlice(Value, a,
+        \\{"devices":[],"default_acl_mode":"main","default_gate":{"udp":true,"quic_block":false,"ingress_mode":"chnroute"}}
+    , .{});
+    const parsed_input = try std.json.parseFromSlice(Value, a, "{}", .{});
+    var log = Log{ .arena = a };
+    const proj = try project(a, parsed_input.value, parsed_doc.value, 2, caps, caps.v6Reason(true), false, &log);
+
+    try std.testing.expectEqual(@as(usize, 0), log.errors.items.len);
+    try std.testing.expect(proj.ipv4.enabled);
+    try std.testing.expect(proj.ipv4.requiresUdpRoute);
+    try std.testing.expect(proj.ipv6.enabled);
+    try std.testing.expectEqualStrings("", proj.ipv6.reason);
+    try std.testing.expect(!proj.ipv6.requiresUdpRoute);
+    try std.testing.expectEqual(@as(usize, 1), proj.ipv6.entries.len);
+    try std.testing.expectEqual(@as(@TypeOf(proj.ipv6.entries[0].tcp), .redirect_selected), proj.ipv6.entries[0].tcp);
+    try std.testing.expectEqual(@as(@TypeOf(proj.ipv6.entries[0].udp), .bypass), proj.ipv6.entries[0].udp);
+    var saw_udp6_warn = false;
+    for (log.warnings.items) |w| {
+        if (eq(w.code, "udp6_route_unavailable")) saw_udp6_warn = true;
+    }
+    try std.testing.expect(saw_udp6_warn);
 }

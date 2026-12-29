@@ -124,9 +124,7 @@ pub const Capabilities = struct {
         if (!self.ipv6Ready) return "wan_not_ready";
         if (!self.ip6tables) return "ip6tables_unavailable";
         if (!self.ipsetV6) return "ipset6_unavailable";
-        if (!self.policyRoutingV6) return "policy_routing6_unavailable";
         if (!self.redirectV6) return "redirect6_unavailable";
-        if (!self.tproxyV6) return "tproxy6_unavailable";
         return "";
     }
 };
