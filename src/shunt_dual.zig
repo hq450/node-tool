@@ -170,7 +170,7 @@ pub fn managedLayout(a: Allocator, plan: kernel.Family, six: bool) ![]const Text
             } else try names.put(a, step.set, {});
         }
     }
-    for ([_]Text{ "gfwlist", "white_list", "black_list" }) |logical| try names.put(a, logical, {});
+    for ([_]Text{ "gfwlist", "chnroute", "white_list", "black_list" }) |logical| try names.put(a, logical, {});
     if (plan.routerProxy) try names.put(a, "router", {});
     return names.keys();
 }

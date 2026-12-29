@@ -130,17 +130,49 @@ const Builder = struct {
         const trees = p.routing.trees;
         if (trees.len != p.listeners.len) return error.InvalidRoute;
         if (trees.len == 0) return;
+        try self.renderTrees(trees, p.system.directTag, p.system.blockTag, p.system.guardDomains, white, white_ip, black, black_ip);
+    }
+
+    fn renderTrees(
+        self: *Builder,
+        trees: []const routes.Tree,
+        direct_tag: Text,
+        block_tag: Text,
+        guard_domains: Texts,
+        white: Texts,
+        white_ip: Texts,
+        black: Texts,
+        black_ip: Texts,
+    ) !void {
         const tags = try self.a.alloc(Text, trees.len);
         for (trees, tags) |t, *tag| tag.* = t.inboundTag;
-        try self.add(.{ .ruleTag = "fss_internal_204", .inboundTag = tags, .outboundTag = p.system.directTag, .domain = p.system.guardDomains }, "__system__", "system_204", "domain");
-        if (white.len != 0) try self.add(.{ .ruleTag = "fss_internal_direct_site", .inboundTag = tags, .outboundTag = p.system.directTag, .domain = white }, "__system__", "whitelist", "domain");
-        if (white_ip.len != 0) try self.add(.{ .ruleTag = "fss_internal_direct_cidr", .inboundTag = tags, .outboundTag = p.system.directTag, .ip = white_ip }, "__system__", "whitelist", "ip");
+        try self.add(.{ .ruleTag = "fss_internal_204", .inboundTag = tags, .outboundTag = direct_tag, .domain = guard_domains }, "__system__", "system_204", "domain");
+        if (white.len != 0) try self.add(.{ .ruleTag = "fss_internal_direct_site", .inboundTag = tags, .outboundTag = direct_tag, .domain = white }, "__system__", "whitelist", "domain");
+        if (white_ip.len != 0) try self.add(.{ .ruleTag = "fss_internal_direct_cidr", .inboundTag = tags, .outboundTag = direct_tag, .ip = white_ip }, "__system__", "whitelist", "ip");
 
         for (trees) |t| {
             const scope = try self.a.alloc(Text, 1);
             scope[0] = t.inboundTag;
+            var tree_default: Text = "";
+            for (t.entries) |e| {
+                if (e.kind == .default and !eq(e.outboundTag, direct_tag) and !eq(e.outboundTag, block_tag)) {
+                    tree_default = e.outboundTag;
+                    break;
+                }
+            }
             for (t.entries) |e| {
                 if (!eq(e.inboundTag, t.inboundTag) or !eq(e.cardId, t.cardId)) return error.InvalidRoute;
+                if (tree_default.len != 0 and e.kind == .domain and eq(e.outboundTag, direct_tag) and hasGeositeCn(e.domain)) {
+                    var guard_rule = Rule{
+                        .ruleTag = try std.mem.concat(self.a, u8, &.{ e.ruleTag, "_cn_guard" }),
+                        .inboundTag = scope,
+                        .network = e.network,
+                        .port = if (e.port.len == 0) null else e.port,
+                        .domain = &gfw_cn_guard_domains,
+                    };
+                    assignTarget(&guard_rule, tree_default);
+                    try self.add(guard_rule, e.cardId, e.ruleId, "cn_guard");
+                }
                 var rule = Rule{
                     .ruleTag = e.ruleTag,
                     .inboundTag = scope,
@@ -175,6 +207,29 @@ const Builder = struct {
         }
     }
 };
+
+// Domains resolved to overseas IPs by fancyss trust-dns (via gfw.txt / rotlist.txt)
+// that overlap with geosite:cn (e.g. domain:cn or domestic Google entries). Without
+// a guard ahead of `geosite:cn -> direct` (such as Global Ingress auto-added chnlist),
+// Xray would route them to freedom direct and dial the GFW-blocked overseas IP.
+const gfw_cn_guard_domains = [_]Text{
+    "domain:googleapis.cn",
+    "domain:ggpht.cn",
+    "full:connectivitycheck.gstatic.com",
+    "full:www.gstatic.com",
+    "domain:bloomberg.cn",
+    "domain:cnex.org.cn",
+    "domain:hotels.cn",
+    "domain:softonic.cn",
+    "domain:zmw.cn",
+};
+
+fn hasGeositeCn(domains: Texts) bool {
+    for (domains) |d| {
+        if (std.ascii.eqlIgnoreCase(d, "geosite:cn")) return true;
+    }
+    return false;
+}
 
 // Non-standard TLS / push / IoT / voice endpoints that break if sniffed SNI
 // overrides the original destination IP under routeOnly=false.
@@ -658,4 +713,43 @@ test "attachBypassMark injects anti-loop mark on freedom and normal proxies whil
     var custom_mark = try std.json.parseFromSliceLeaky(Value, a, "{\"tag\":\"proxy4\",\"protocol\":\"trojan\",\"streamSettings\":{\"sockopt\":{\"mark\":123}}}", .{});
     try attachBypassMark(a, &custom_mark, 0x0800);
     try std.testing.expectEqual(@as(i64, 123), custom_mark.object.get("streamSettings").?.object.get("sockopt").?.object.get("mark").?.integer);
+}
+
+test "Builder inserts GFW .cn guard before geosite:cn direct rule on proxy-default trees" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const cn_doms = [_]Text{"geosite:cn"};
+    const entries_proxy = [_]routes.Entry{
+        .{ .cardId = "remaining_xray", .inboundTag = "tproxy-in", .ruleId = "r_cn", .ruleTag = "fss_m_14_remaining_xray_r_cn_domain", .kind = .domain, .domain = &cn_doms, .outboundTag = "direct" },
+        .{ .cardId = "remaining_xray", .inboundTag = "tproxy-in", .ruleId = "__default__", .ruleTag = "fss_m_14_remaining_xray___default___default", .kind = .default, .outboundTag = "bal_grp1" },
+    };
+    const entries_direct = [_]routes.Entry{
+        .{ .cardId = "dev1", .inboundTag = "in_dev1", .ruleId = "r_cn2", .ruleTag = "fss_m_4_dev1_r_cn2_domain", .kind = .domain, .domain = &cn_doms, .outboundTag = "direct" },
+        .{ .cardId = "dev1", .inboundTag = "in_dev1", .ruleId = "__ondemand_direct__", .ruleTag = "fss_m_4_dev1___ondemand_direct___implicit_direct", .kind = .implicit_direct, .outboundTag = "direct" },
+    };
+    const trees = [_]routes.Tree{
+        .{ .cardId = "remaining_xray", .inboundTag = "tproxy-in", .owners = &.{"remaining_xray"}, .ipv4 = true, .ipv6 = false, .ondemand = false, .exposesGate = true, .entries = &entries_proxy },
+        .{ .cardId = "dev1", .inboundTag = "in_dev1", .owners = &.{"dev1"}, .ipv4 = true, .ipv6 = false, .ondemand = true, .exposesGate = true, .entries = &entries_direct },
+    };
+
+    var b = Builder{ .a = a, .main = "bal_grp1" };
+    try b.renderTrees(&trees, "direct", "reject", &ctx.direct_204, &.{}, &.{}, &.{}, &.{});
+
+    var guard_idx: ?usize = null;
+    var cn_idx: ?usize = null;
+    var dev1_guard = false;
+    for (b.rules.items, 0..) |r, i| {
+        if (eq(r.ruleTag, "fss_m_14_remaining_xray_r_cn_domain_cn_guard")) {
+            guard_idx = i;
+            try std.testing.expectEqualStrings("bal_grp1", r.balancerTag.?);
+            try std.testing.expect(r.outboundTag == null);
+            try std.testing.expect(r.domain != null and r.domain.?.len == gfw_cn_guard_domains.len);
+        }
+        if (eq(r.ruleTag, "fss_m_14_remaining_xray_r_cn_domain")) cn_idx = i;
+        if (eq(r.ruleTag, "fss_m_4_dev1_r_cn2_domain_cn_guard")) dev1_guard = true;
+    }
+    try std.testing.expect(guard_idx != null and cn_idx != null and guard_idx.? + 1 == cn_idx.?);
+    try std.testing.expect(!dev1_guard);
 }
