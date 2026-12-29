@@ -70,6 +70,7 @@ pub fn stamp(a: Allocator, input: Value, compiled: *const plan.Compiled) !Stamp 
         .main = p.mainId,
         .mode = p.mainMode,
         .ipv6 = p.proxyIpv6,
+        .routerProxy = p.routerProxy,
         .capabilities = p.capabilities,
         .limits = p.resources.limits,
         .catalogRev = catalog_rev,

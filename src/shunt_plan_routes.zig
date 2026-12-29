@@ -441,10 +441,10 @@ const Builder = struct {
 /// Inputs borrow the same request arena. Only the B03 main tag is ordered:
 /// it is registered first, even if no rule references the main node.
 pub fn compile(a: Allocator, profiles: Value, resolved: resolver.Report, main_mode: u8, ipv6: bool, v6mac: bool, v4mac: bool) !Result {
-    return compileWithGroups(a, profiles, resolved, null, main_mode, ipv6, v6mac, v4mac);
+    return compileWithGroups(a, profiles, resolved, null, main_mode, ipv6, v6mac, v4mac, false);
 }
 
-pub fn compileWithGroups(a: Allocator, profiles: Value, resolved: resolver.Report, grp: ?groups_mod.Result, main_mode: u8, ipv6: bool, v6mac: bool, v4mac: bool) !Result {
+pub fn compileWithGroups(a: Allocator, profiles: Value, resolved: resolver.Report, grp: ?groups_mod.Result, main_mode: u8, ipv6: bool, v6mac: bool, v4mac: bool, router_proxy: bool) !Result {
     const cards = profiles.object.get("devices").?.array.items;
     var has_xray = false;
     for (cards) |c| {
@@ -549,6 +549,11 @@ pub fn compileWithGroups(a: Allocator, profiles: Value, resolved: resolver.Repor
             .ondemand = onDemand(default_gate),
             .exposesGate = follows,
         }, profiles.object.get("remaining_xray").?);
+        if (router_proxy) {
+            try pinned.append(a, "__router__");
+            pin4 = true;
+            pin6 = pin6 or ipv6;
+        }
         if (pinned.items.len > 0) try b.addTree(.{
             .cardId = "__main__",
             .inboundTag = "direct-main-in",
@@ -560,6 +565,11 @@ pub fn compileWithGroups(a: Allocator, profiles: Value, resolved: resolver.Repor
         }, null);
     } else {
         if (follows) try redir.append(a, remaining);
+        if (router_proxy and main_mode != 6) {
+            try redir.append(a, "__router__");
+            redir4 = true;
+            redir6 = redir6 or ipv6;
+        }
         if (redir.items.len > 0) try b.addTree(.{
             .cardId = "__main__",
             .inboundTag = "redir-in",

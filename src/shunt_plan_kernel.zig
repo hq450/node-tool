@@ -26,7 +26,7 @@ fn policy(mode: u8, gate: Value) []const Decision {
     if (eq(target, "all")) return &.{ white, proxy };
     return switch (mode) {
         0 => &.{direct},
-        1 => &.{ white, black, gfw, .{ .set = "router", .forward = true }, direct },
+        1 => &.{ white, black, gfw, direct },
         2, 3, 7 => &.{ white, black, .{ .set = "chnroute", .forward = false }, proxy },
         5 => &.{ white, proxy },
         6 => &.{ white, .{ .set = "gfwlist", .forward = false }, black, proxy },
@@ -57,6 +57,8 @@ pub const Family = struct {
     needsQuicFilter: bool,
     bypassSet: Text,
     setSuffix: Text,
+    routerProxy: bool = false,
+    routerPort: u16 = 0,
     portMiss: Text = "return",
     policyMiss: Text = "return",
 };
@@ -279,25 +281,28 @@ const Builder = struct {
     }
 };
 
-fn family(rows: []const Entry, six: bool, reason: Text) Family {
+fn family(rows: []const Entry, six: bool, reason: Text, router_proxy: bool, router_port: u16) Family {
     var udp = false;
     var quic = false;
     for (rows) |entry| {
         udp = udp or entry.udp != .bypass;
         quic = quic or entry.udp443 == .return_then_filter;
     }
+    const enabled = reason.len == 0;
     return .{
-        .enabled = reason.len == 0,
+        .enabled = enabled,
         .reason = reason,
         .entries = rows,
         .requiresUdpRoute = udp,
         .needsQuicFilter = quic,
         .bypassSet = if (six) "ignlist6" else "ignlist",
         .setSuffix = if (six) "6" else "",
+        .routerProxy = enabled and router_proxy,
+        .routerPort = if (enabled and router_proxy) router_port else 0,
     };
 }
 
-pub fn project(a: Allocator, input: Value, doc: Value, main: u8, caps: Capabilities, reason6: Text, log: *Log) !Projection {
+pub fn project(a: Allocator, input: Value, doc: Value, main: u8, caps: Capabilities, reason6: Text, router_proxy: bool, log: *Log) !Projection {
     const six = reason6.len == 0;
     const cards = doc.object.get("devices").?.array.items;
     const devices = try a.alloc(Device, cards.len);
@@ -359,8 +364,19 @@ pub fn project(a: Allocator, input: Value, doc: Value, main: u8, caps: Capabilit
     }
     const def = doc.object.get("default_acl_mode").?;
     try b.add(doc, remaining, if (def == .string) main else 0, doc.object.get("default_gate").?, true, six, true, caps);
-    const v4 = family(b.v4.items, false, "");
-    const v6 = family(b.v6.items, true, reason6);
+    const router_active = router_proxy and main != 6;
+    const router_port: u16 = if (!router_active) 0 else if (main == 7) 3335 else 3333;
+    if (router_active) {
+        const router_tag: Text = if (main == 7) "direct-main-in" else "redir-in";
+        const item = try b.groups.getOrPut(a, router_tag);
+        if (!item.found_existing) item.value_ptr.* = .{ .tag = router_tag, .port = router_port };
+        const group = item.value_ptr;
+        try group.owners.append(a, "__router__");
+        group.ipv4 = true;
+        group.ipv6 = group.ipv6 or six;
+    }
+    const v4 = family(b.v4.items, false, "", router_active, router_port);
+    const v6 = family(b.v6.items, true, reason6, router_active, router_port);
     if (v4.requiresUdpRoute and (!caps.tproxyV4 or !caps.policyRoutingV4)) try log.fail(.{
         .code = "udp_route_unavailable",
         .message = "IPv4 UDP 需要 TPROXY 和策略路由，当前能力不足。",
@@ -407,4 +423,8 @@ test "policy ordering protects direct, white lists and HOM before the catch-all"
     }
     try std.testing.expectEqualStrings("gfwlist", policy(6, empty)[1].set);
     try std.testing.expect(!policy(6, empty)[1].forward);
+    // Mode 1 PREROUTING must NEVER include router ipset (router is OUTPUT-only).
+    for (policy(1, empty)) |step| {
+        try std.testing.expect(!eq(step.set, "router"));
+    }
 }

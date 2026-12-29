@@ -262,7 +262,7 @@ const Projection = struct {
             // Record the compiled routing signature on the tree's originating card row.
             if (result.rows.getPtr(tree.cardId)) |origin| origin.routing = key;
             for (tree.owners) |owner| {
-                const row = result.rows.getPtr(owner).?;
+                const row = result.rows.getPtr(owner) orelse continue;
                 row.routing = key;
                 row.endpoints = endpoint_key;
                 row.scope.defaultTag = tree.entries[tree.entries.len - 1].outboundTag;
@@ -410,9 +410,11 @@ pub fn compare(a: Allocator, running: *const compiled.Compiled, candidate: *cons
         .demandPool = !sameMap(l.dynamic, r.dynamic) or !sameMap(l.fixed, r.fixed),
         .routing = !sameMap(l.trees, r.trees) or !eq(l.balancersSig, r.balancersSig) or !eq(l.manualOverridesSig, r.manualOverridesSig) or !eq(l.observatorySig, r.observatorySig) or !eq(left.mainOutboundTag, right.mainOutboundTag),
         .staticSets = !sameMap(l.fixed, r.fixed),
+        .firewall = left.routerProxy != right.routerProxy,
         .dns = !sameMap(l.dynamic, r.dynamic) or !sameMap(l.ordinary, r.ordinary) or !sameMap(l.regular, r.regular) or
             !eq(left.capabilities.dnsPlan, right.capabilities.dnsPlan) or left.dnsFilterAAAA != right.dnsFilterAAAA or
-            left.routing.dns.filterOnDemandAAAA != right.routing.dns.filterOnDemandAAAA,
+            left.routing.dns.filterOnDemandAAAA != right.routing.dns.filterOnDemandAAAA or
+            left.routerProxy != right.routerProxy,
     };
     var it = l.endpoints.iterator();
     while (it.next()) |entry| {

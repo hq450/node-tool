@@ -87,6 +87,8 @@ const Family = struct {
     target: Text,
     sources: []const Text,
     udpRoute: bool,
+    routerProxy: bool,
+    routerPort: u16,
     rows: []const Row,
     sets: Value,
 };
@@ -169,6 +171,7 @@ pub fn managedLayout(a: Allocator, plan: kernel.Family, six: bool) ![]const Text
         }
     }
     for ([_]Text{ "gfwlist", "white_list", "black_list" }) |logical| try names.put(a, logical, {});
+    if (plan.routerProxy) try names.put(a, "router", {});
     return names.keys();
 }
 
@@ -268,6 +271,20 @@ fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, id: Text, s
         try protect.rule(guard, try fmt(a, "-i {s} -p tcp -m conntrack --ctstate DNAT -j ACCEPT", .{dev}), false);
         if (plan.requiresUdpRoute) try protect.rule(guard, try fmt(a, "-i {s} -p udp -m mark --mark 0x07 -j ACCEPT", .{dev}), false);
     }
+    if (plan.routerProxy) {
+        if (plan.routerPort == 0) return error.InvalidGate;
+        // Router-local transparent TCP proxy (OUTPUT only, never PREROUTING).
+        // Order: Xray anti-loop SO_MARK bypass -> ignlist -> white_list -> router -> REDIRECT.
+        const out_chain = try fmt(a, "{s}_OUT", .{ss_root});
+        try n.chain(out_chain);
+        try n.rule(out_chain, "-m mark --mark 0xff/0x0fff -j RETURN", false);
+        try policy.verdict(&n, out_chain, plan.bypassSet, "RETURN");
+        try policy.verdict(&n, out_chain, "white_list", "RETURN");
+        try policy.verdict(&n, out_chain, "router", try fmt(a, "REDIRECT --to-ports {d}", .{plan.routerPort}));
+        try n.rule("OUTPUT", try fmt(a, "-p tcp ! --dport 53 -j {s}", .{out_chain}), true);
+        // Allow locally REDIRECTed TCP connections arriving on loopback into the proxy port.
+        try protect.rule(guard, "-i lo -p tcp -m conntrack --ctstate DNAT -j ACCEPT", false);
+    }
     if (!six) {
         // Resolver listens on 0.0.0.0:1053 (guarded below by SHADOWSOCKS_DNS_IN).
         const dns_chain = "SHADOWSOCKS_DNS";
@@ -309,7 +326,16 @@ fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, id: Text, s
     }
     var sets = std.json.ObjectMap.init(a);
     for (policy.sets.keys(), policy.sets.values()) |key, value| try sets.put(key, .{ .string = value });
-    return .{ .prefix = ss_root, .target = "", .sources = &.{}, .udpRoute = plan.requiresUdpRoute, .rows = rows, .sets = .{ .object = sets } };
+    return .{
+        .prefix = ss_root,
+        .target = "",
+        .sources = &.{},
+        .udpRoute = plan.requiresUdpRoute,
+        .routerProxy = plan.routerProxy,
+        .routerPort = plan.routerPort,
+        .rows = rows,
+        .sets = .{ .object = sets },
+    };
 }
 
 pub fn validBridge(name: Text) bool {
@@ -342,4 +368,65 @@ pub fn appendIngress(a: Allocator, checked: xray.Verified, entry: Value, artifac
         .v6 = six,
     }, .{});
     try artifacts.append(a, .{ .name = "dual.json", .bytes = data });
+}
+
+test "router ipset participates ONLY in nat OUTPUT with anti-loop mark and loopback DNAT guard" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const fam_on = kernel.Family{
+        .enabled = true,
+        .entries = &.{},
+        .requiresUdpRoute = false,
+        .needsQuicFilter = false,
+        .bypassSet = "ignlist",
+        .setSuffix = "",
+        .routerProxy = true,
+        .routerPort = 3335,
+    };
+    var arts: Artifacts = .empty;
+    const res = try project(a, &arts, fam_on, "0123456789aa", false, &.{ 3333, 3335 });
+    try std.testing.expect(res.routerProxy);
+    try std.testing.expectEqual(@as(u16, 3335), res.routerPort);
+    try std.testing.expectEqualStrings("fss_router_a", res.sets.object.get("router").?.string);
+
+    var nat_add: Text = "";
+    var guard_add: Text = "";
+    var mangle_add: Text = "";
+    for (arts.items) |item| {
+        if (eq(item.name, "v4.nat.add")) nat_add = item.bytes;
+        if (eq(item.name, "v4.guard.add")) guard_add = item.bytes;
+        if (eq(item.name, "v4.mangle.add")) mangle_add = item.bytes;
+    }
+    try std.testing.expect(std.mem.indexOf(u8, nat_add, "-N SHADOWSOCKS_OUT\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nat_add, "-A SHADOWSOCKS_OUT -m mark --mark 0xff/0x0fff -j RETURN\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nat_add, "-A SHADOWSOCKS_OUT -p tcp -m set --match-set fss_ignlist_a dst -j RETURN\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nat_add, "-A SHADOWSOCKS_OUT -p tcp -m set --match-set fss_white_list_a dst -j RETURN\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nat_add, "-A SHADOWSOCKS_OUT -p tcp -m set --match-set fss_router_a dst -j REDIRECT --to-ports 3335\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nat_add, "-I OUTPUT 1 -p tcp ! --dport 53 -j SHADOWSOCKS_OUT\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mangle_add, "fss_router_a") == null);
+    try std.testing.expect(std.mem.indexOf(u8, guard_add, "-A SHADOWSOCKS_IN -i lo -p tcp -m conntrack --ctstate DNAT -j ACCEPT\n") != null);
+
+    // When disabled, no SHADOWSOCKS_OUT and no fss_router set at all.
+    const fam_off = kernel.Family{
+        .enabled = true,
+        .entries = &.{},
+        .requiresUdpRoute = false,
+        .needsQuicFilter = false,
+        .bypassSet = "ignlist",
+        .setSuffix = "",
+        .routerProxy = false,
+        .routerPort = 0,
+    };
+    var arts_off: Artifacts = .empty;
+    const res_off = try project(a, &arts_off, fam_off, "0123456789aa", false, &.{3333});
+    try std.testing.expect(!res_off.routerProxy);
+    try std.testing.expect(res_off.sets.object.get("router") == null);
+    for (arts_off.items) |item| {
+        if (eq(item.name, "v4.nat.add")) {
+            try std.testing.expect(std.mem.indexOf(u8, item.bytes, "SHADOWSOCKS_OUT") == null);
+            try std.testing.expect(std.mem.indexOf(u8, item.bytes, "fss_router") == null);
+        }
+    }
 }

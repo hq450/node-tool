@@ -29,6 +29,8 @@ const System = struct {
     udp: Text = "mangle/PREROUTING/TPROXY",
     quic: Text = "mangle/RETURN,filter/FORWARD/REJECT",
     mark: Text = "0x07",
+    bypassMark: u32 = 255,
+    bypassMarkExpr: Text = "0xff/0x0fff",
     routeTable: u16 = 310,
     apiPort: u16 = 10085,
     socksPort: u16 = 23456,
@@ -94,6 +96,7 @@ pub const Plan = struct {
     mainGroupId: Text = "",
     mainOutboundTag: Text = "",
     proxyIpv6: bool,
+    routerProxy: bool = false,
     xrayListsDigest: Text = "",
     defaultAclMode: Value,
     system: System = .{},
@@ -155,8 +158,8 @@ fn listsDigest(a: Allocator, raw: ?Value) !Text {
 
 fn compilePlan(a: Allocator, input: Value, doc: Value) !Plan {
     const keys = [_]Text{
-        "profiles",   "nodes",     "mainId",       "mainMode", "sourceNodes",   "presets", "customPresets", "rulesetRev",
-        "catalogRev", "proxyIpv6", "capabilities", "limits",   "occupiedPorts", "slots",   "xrayLists",
+        "profiles",    "nodes",     "mainId",       "mainMode", "sourceNodes",   "presets", "customPresets", "rulesetRev",
+        "catalogRev",  "proxyIpv6", "routerProxy",  "capabilities", "limits",   "occupiedPorts", "slots",   "xrayLists",
     };
     for (input.object.keys()) |key| {
         for (keys) |valid| {
@@ -171,6 +174,12 @@ fn compilePlan(a: Allocator, input: Value, doc: Value) !Plan {
     const main: u8 = @intCast(mode);
     const ipv6 = try ctx.required(input, "proxyIpv6");
     if (ipv6 != .bool) return error.InvalidContext;
+    var router_proxy_req = false;
+    if (input.object.get("routerProxy")) |rp| {
+        if (rp != .bool) return error.InvalidContext;
+        router_proxy_req = rp.bool;
+    }
+    const router_proxy = router_proxy_req and main != 6;
     const caps = try ctx.Capabilities.parse(a, try ctx.required(input, "capabilities"));
     const limits = try ctx.Limits.parse(input.object.get("limits"), caps);
     const reason = caps.v6Reason(ipv6.bool);
@@ -186,7 +195,7 @@ fn compilePlan(a: Allocator, input: Value, doc: Value) !Plan {
             break;
         }
     }
-    const k = try kernel.project(a, input, doc, main, caps, reason, &log);
+    const k = try kernel.project(a, input, doc, main, caps, reason, router_proxy, &log);
     const directory = try resolver.Directory.init(a, input);
     const refs = try resolver.scanIndexed(a, input, k.effective, directory);
     try checkRefs(refs, &log);
@@ -198,7 +207,7 @@ fn compilePlan(a: Allocator, input: Value, doc: Value) !Plan {
         .deviceId = c.deviceId,
         .message = "上方设备与本行的匹配范围可能重叠，详见逐族覆盖证据。",
     });
-    const routing = if (refs.ok) try routes.compileWithGroups(a, k.effective, refs, grp, main, six, six and caps.xtMacV6, caps.xtMacV4) else routes.Result{};
+    const routing = if (refs.ok) try routes.compileWithGroups(a, k.effective, refs, grp, main, six, six and caps.xtMacV6, caps.xtMacV4, router_proxy) else routes.Result{};
     if (!refs.ok) try log.fail(.{ .code = "routing_unresolved", .message = "活动引用无效，未生成可误用的部分路由或 DNS 候选。" });
     const dns = routing.dns;
     if (dns.contributors.len > 1) try log.warn(.{
@@ -255,6 +264,7 @@ fn compilePlan(a: Allocator, input: Value, doc: Value) !Plan {
         .mainGroupId = grp.mainGroupId,
         .mainOutboundTag = grp.mainOutboundTag,
         .proxyIpv6 = ipv6.bool,
+        .routerProxy = router_proxy,
         .xrayListsDigest = try listsDigest(a, input.object.get("xrayLists")),
         .defaultAclMode = doc.object.get("default_acl_mode").?,
         .capabilities = caps,
@@ -327,4 +337,5 @@ test {
     _ = outbound;
     _ = groups_mod;
     _ = ctx;
+    _ = @import("shunt_dual.zig");
 }

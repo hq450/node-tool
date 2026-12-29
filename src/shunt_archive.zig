@@ -215,7 +215,7 @@ fn advance(s: Store, r: *Archive, h: ?j.Head, doc: Value, discard: bool, catalog
         if (!discard) if (catalog_overlay) |cat| {
             if (cat != .object) return error.InvalidCatalog;
             for (cat.object.keys(), cat.object.values()) |key, v| {
-                if (!ctx.includes(&.{ "nodes", "presets", "rulesetRev", "catalogRev", "mainId", "mainMode", "proxyIpv6", "capabilities", "xrayLists" }, key)) return error.InvalidCatalog;
+                if (!ctx.includes(&.{ "nodes", "presets", "rulesetRev", "catalogRev", "mainId", "mainMode", "proxyIpv6", "routerProxy", "capabilities", "xrayLists" }, key)) return error.InvalidCatalog;
                 if (eq(key, "nodes")) {
                     const clean = try @import("shunt_catalog.zig").businessNodes(s.a, v);
                     try snap.object.put(key, clean);
@@ -264,6 +264,7 @@ fn portableContext(s: Store, ref: j.Ref) !Value {
         .identity = identity,
         .mainMode = try required(snap, "mainMode"),
         .proxyIpv6 = try required(snap, "proxyIpv6"),
+        .routerProxy = snap.object.get("routerProxy"),
         .xrayLists = snap.object.get("xrayLists"),
         .options = try required(gen, "options"),
     });
@@ -283,6 +284,9 @@ fn restoreGeneration(s: Store, host: Value, context: Value, doc: Value, custom: 
     }
     if (!found) return error.InvalidCandidate;
     for ([_]Text{ "mainMode", "mainId", "proxyIpv6" }) |key| try snap.object.put(key, try required(context, key));
+    if (context.object.get("routerProxy")) |v| if (v != .null) {
+        try snap.object.put("routerProxy", v);
+    };
     if (context.object.get("xrayLists")) |v| if (v != .null) {
         try snap.object.put("xrayLists", v);
     };

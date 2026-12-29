@@ -209,6 +209,33 @@ fn inbounds(a: Allocator, p: *const Plan) ![]const Value {
     return rows;
 }
 
+// Inject anti-loop SO_MARK into an Xray outbound so router-local OUTPUT
+// transparent proxy rules (SHADOWSOCKS_OUT) never recapture Xray's own sockets
+// (both built-in direct/freedom and proxy outbounds). Skip chain landing
+// outbounds that dial via dialerProxy and non-stream protocols like wireguard.
+fn attachBypassMark(a: Allocator, outbound: *Value, mark: u32) !void {
+    if (mark == 0 or outbound.* != .object) return;
+    const proto = try ctx.read(outbound.*, "protocol", "");
+    if (ctx.includes(&.{ "blackhole", "block", "dns", "loopback", "wireguard" }, proto)) return;
+    if (!outbound.object.contains("streamSettings")) {
+        try outbound.object.put("streamSettings", .{ .object = std.json.ObjectMap.init(a) });
+    }
+    const stream = outbound.object.getPtr("streamSettings").?;
+    if (stream.* != .object) return;
+    if (!stream.object.contains("sockopt")) {
+        try stream.object.put("sockopt", .{ .object = std.json.ObjectMap.init(a) });
+    }
+    const sockopt = stream.object.getPtr("sockopt").?;
+    if (sockopt.* != .object) return;
+    if (sockopt.object.get("dialerProxy")) |dp| {
+        if (dp == .string and dp.string.len > 0) return;
+    }
+    if (sockopt.object.get("mark")) |existing| {
+        if (existing == .integer and existing.integer != 0) return;
+    }
+    try sockopt.object.put("mark", .{ .integer = @intCast(mark) });
+}
+
 // B12 supplies exactly one ready fragment per planned tag. Bind content,
 // not just the tag. Never skip a missing fragment or invent a direct proxy.
 fn outbounds(a: Allocator, p: *const Plan, raw: Value) ![]const Value {
@@ -227,9 +254,16 @@ fn outbounds(a: Allocator, p: *const Plan, raw: Value) ![]const Value {
     for (p.outbounds, rows[0..p.outbounds.len]) |target, *row| {
         const fragment = by_tag.get(target.tag) orelse return error.InvalidOutbound;
         if (!eq(target.configDigest, try migration.canonicalDigest(a, fragment))) return error.OutboundMismatch;
-        row.* = try migration.sortedCopy(a, fragment);
+        var copy = try migration.sortedCopy(a, fragment);
+        try attachBypassMark(a, &copy, p.system.bypassMark);
+        row.* = try migration.sortedCopy(a, copy);
     }
-    rows[p.outbounds.len] = try valueOf(a, .{ .tag = p.system.directTag, .protocol = "freedom", .settings = struct {}{} });
+    rows[p.outbounds.len] = try valueOf(a, .{
+        .tag = p.system.directTag,
+        .protocol = "freedom",
+        .settings = struct {}{},
+        .streamSettings = .{ .sockopt = .{ .mark = p.system.bypassMark } },
+    });
     rows[p.outbounds.len + 1] = try valueOf(a, .{ .tag = p.system.blockTag, .protocol = "blackhole", .settings = struct {}{} });
     // Xray registers the API handler itself under its reserved tag.
     return rows;
@@ -572,4 +606,26 @@ test "buildBalancerItem emits single-winner leastLoad and handles balancer vs di
     manual_direct.strategy = "manual";
     manual_direct.usesBalancer = false;
     try std.testing.expect((try buildBalancerItem(a, manual_direct)) == null);
+}
+
+test "attachBypassMark injects anti-loop mark on freedom and normal proxies while skipping dialerProxy and wireguard" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var vless = try std.json.parseFromSliceLeaky(Value, a, "{\"tag\":\"proxy1\",\"protocol\":\"vless\",\"settings\":{}}", .{});
+    try attachBypassMark(a, &vless, 255);
+    try std.testing.expectEqual(@as(i64, 255), vless.object.get("streamSettings").?.object.get("sockopt").?.object.get("mark").?.integer);
+
+    var chain_ob = try std.json.parseFromSliceLeaky(Value, a, "{\"tag\":\"proxy2\",\"protocol\":\"vless\",\"streamSettings\":{\"sockopt\":{\"dialerProxy\":\"proxy1\"}}}", .{});
+    try attachBypassMark(a, &chain_ob, 255);
+    try std.testing.expect(chain_ob.object.get("streamSettings").?.object.get("sockopt").?.object.get("mark") == null);
+
+    var wg_ob = try std.json.parseFromSliceLeaky(Value, a, "{\"tag\":\"proxy3\",\"protocol\":\"wireguard\",\"settings\":{}}", .{});
+    try attachBypassMark(a, &wg_ob, 255);
+    try std.testing.expect(wg_ob.object.get("streamSettings") == null);
+
+    var custom_mark = try std.json.parseFromSliceLeaky(Value, a, "{\"tag\":\"proxy4\",\"protocol\":\"trojan\",\"streamSettings\":{\"sockopt\":{\"mark\":123}}}", .{});
+    try attachBypassMark(a, &custom_mark, 255);
+    try std.testing.expectEqual(@as(i64, 123), custom_mark.object.get("streamSettings").?.object.get("sockopt").?.object.get("mark").?.integer);
 }

@@ -306,7 +306,7 @@ fn project(audit: *Audit, gen: Value, side: Text, in: Value, query: Value) !Proj
         const catalog = try required(in, "catalog");
         if (catalog != .object) return error.InvalidCatalog;
         for (catalog.object.keys(), catalog.object.values()) |key, v| {
-            if (!ctx.includes(&.{ "nodes", "presets", "customPresets", "rulesetRev", "catalogRev", "mainMode", "proxyIpv6", "capabilities", "xrayLists" }, key)) return error.InvalidCatalog;
+            if (!ctx.includes(&.{ "nodes", "presets", "customPresets", "rulesetRev", "catalogRev", "mainMode", "proxyIpv6", "routerProxy", "capabilities", "xrayLists" }, key)) return error.InvalidCatalog;
             if (eq(key, "nodes")) {
                 const nodes = try businessNodes(a, v);
                 const original = try businessNodes(a, try required(old, "nodes"));
@@ -494,7 +494,7 @@ pub fn run(s: Store, in: Value, op: Text, w: *std.Io.Writer) !void {
             return;
         }
         var cat_obj = std.json.ObjectMap.init(a);
-        for ([_]Text{ "mainMode", "proxyIpv6", "capabilities", "xrayLists", "presets", "rulesetRev", "nodes" }) |k| {
+        for ([_]Text{ "mainMode", "proxyIpv6", "routerProxy", "capabilities", "xrayLists", "presets", "rulesetRev", "nodes" }) |k| {
             if (rsnap.object.get(k)) |v| try cat_obj.put(k, v);
         }
         var req_obj = std.json.ObjectMap.init(a);
