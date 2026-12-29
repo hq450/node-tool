@@ -29,8 +29,12 @@ const System = struct {
     udp: Text = "mangle/PREROUTING/TPROXY",
     quic: Text = "mangle/RETURN,filter/FORWARD/REJECT",
     mark: Text = "0x07",
-    bypassMark: u32 = 255,
-    bypassMarkExpr: Text = "0xff/0x0fff",
+    // Isolated bit 11 (0x0800 = 2048): avoids Broadcom BCM4916 lethal bit 4
+    // (SKBMARK_SQ_MARK = 0x10), SKBMARK_Q [4:0], SKBMARK_TC_ID / LIMITER_MASK [10:5],
+    // fancyss TPROXY (0x07), VPN Director [15:12], Tailscale [23:16],
+    // SKBMARK_PORT [26:20], and Multi-WAN/LB [31:24].
+    bypassMark: u32 = 0x0800,
+    bypassMarkExpr: Text = "0x0800/0x0800",
     routeTable: u16 = 310,
     apiPort: u16 = 10085,
     socksPort: u16 = 23456,
@@ -328,6 +332,19 @@ pub fn run(a: Allocator, input: Value, output: *std.Io.Writer) !bool {
     try std.json.Stringify.value(plan, .{}, output);
     try output.writeByte('\n');
     return plan.ok;
+}
+
+test "bypassMark avoids Broadcom BCM4916 SQ/Q/TC/PORT, Tailscale, VPN Director, Multi-WAN, and TPROXY bits" {
+    const s = System{};
+    const m = s.bypassMark;
+    try std.testing.expect(m != 0);
+    try std.testing.expectEqual(@as(u32, 0), m & 0x00000010);
+    try std.testing.expectEqual(@as(u32, 0), m & 0x0000001F);
+    try std.testing.expectEqual(@as(u32, 0), m & 0x000007E0);
+    try std.testing.expectEqual(@as(u32, 0), m & 0x0000F000);
+    try std.testing.expectEqual(@as(u32, 0), m & 0x00FF0000);
+    try std.testing.expectEqual(@as(u32, 0), m & 0xFFF80000);
+    try std.testing.expectEqualStrings("0x0800/0x0800", s.bypassMarkExpr);
 }
 
 test {

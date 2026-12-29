@@ -267,20 +267,29 @@ fn outbounds(a: Allocator, p: *const Plan, raw: Value) ![]const Value {
         if (slot.found_existing) return error.InvalidOutbound;
         slot.value_ptr.* = item;
     }
+    const bypass_mark: u32 = if (p.routerProxy) p.system.bypassMark else 0;
     const rows = try a.alloc(Value, p.outbounds.len + 2);
     for (p.outbounds, rows[0..p.outbounds.len]) |target, *row| {
         const fragment = by_tag.get(target.tag) orelse return error.InvalidOutbound;
         if (!eq(target.configDigest, try migration.canonicalDigest(a, fragment))) return error.OutboundMismatch;
         var copy = try migration.sortedCopy(a, fragment);
-        try attachBypassMark(a, &copy, p.system.bypassMark);
+        try attachBypassMark(a, &copy, bypass_mark);
         row.* = try migration.sortedCopy(a, copy);
     }
-    rows[p.outbounds.len] = try valueOf(a, .{
-        .tag = p.system.directTag,
-        .protocol = "freedom",
-        .settings = struct {}{},
-        .streamSettings = .{ .sockopt = .{ .mark = p.system.bypassMark } },
-    });
+    if (bypass_mark != 0) {
+        rows[p.outbounds.len] = try valueOf(a, .{
+            .tag = p.system.directTag,
+            .protocol = "freedom",
+            .settings = struct {}{},
+            .streamSettings = .{ .sockopt = .{ .mark = bypass_mark } },
+        });
+    } else {
+        rows[p.outbounds.len] = try valueOf(a, .{
+            .tag = p.system.directTag,
+            .protocol = "freedom",
+            .settings = struct {}{},
+        });
+    }
     rows[p.outbounds.len + 1] = try valueOf(a, .{ .tag = p.system.blockTag, .protocol = "blackhole", .settings = struct {}{} });
     // Xray registers the API handler itself under its reserved tag.
     return rows;
@@ -631,18 +640,22 @@ test "attachBypassMark injects anti-loop mark on freedom and normal proxies whil
     const a = arena.allocator();
 
     var vless = try std.json.parseFromSliceLeaky(Value, a, "{\"tag\":\"proxy1\",\"protocol\":\"vless\",\"settings\":{}}", .{});
-    try attachBypassMark(a, &vless, 255);
-    try std.testing.expectEqual(@as(i64, 255), vless.object.get("streamSettings").?.object.get("sockopt").?.object.get("mark").?.integer);
+    try attachBypassMark(a, &vless, 0x0800);
+    try std.testing.expectEqual(@as(i64, 0x0800), vless.object.get("streamSettings").?.object.get("sockopt").?.object.get("mark").?.integer);
+
+    var vless_off = try std.json.parseFromSliceLeaky(Value, a, "{\"tag\":\"proxy0\",\"protocol\":\"vless\",\"settings\":{}}", .{});
+    try attachBypassMark(a, &vless_off, 0);
+    try std.testing.expect(vless_off.object.get("streamSettings") == null);
 
     var chain_ob = try std.json.parseFromSliceLeaky(Value, a, "{\"tag\":\"proxy2\",\"protocol\":\"vless\",\"streamSettings\":{\"sockopt\":{\"dialerProxy\":\"proxy1\"}}}", .{});
-    try attachBypassMark(a, &chain_ob, 255);
+    try attachBypassMark(a, &chain_ob, 0x0800);
     try std.testing.expect(chain_ob.object.get("streamSettings").?.object.get("sockopt").?.object.get("mark") == null);
 
     var wg_ob = try std.json.parseFromSliceLeaky(Value, a, "{\"tag\":\"proxy3\",\"protocol\":\"wireguard\",\"settings\":{}}", .{});
-    try attachBypassMark(a, &wg_ob, 255);
+    try attachBypassMark(a, &wg_ob, 0x0800);
     try std.testing.expect(wg_ob.object.get("streamSettings") == null);
 
     var custom_mark = try std.json.parseFromSliceLeaky(Value, a, "{\"tag\":\"proxy4\",\"protocol\":\"trojan\",\"streamSettings\":{\"sockopt\":{\"mark\":123}}}", .{});
-    try attachBypassMark(a, &custom_mark, 255);
+    try attachBypassMark(a, &custom_mark, 0x0800);
     try std.testing.expectEqual(@as(i64, 123), custom_mark.object.get("streamSettings").?.object.get("sockopt").?.object.get("mark").?.integer);
 }

@@ -274,14 +274,23 @@ fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, id: Text, s
     if (plan.routerProxy) {
         if (plan.routerPort == 0) return error.InvalidGate;
         // Router-local transparent TCP proxy (OUTPUT only, never PREROUTING).
+        // Anti-loop mark uses isolated bit 11 (0x0800 = 2048) to stay clear of
+        // BCM4916 SKBMARK_SQ_MARK (0x10), SKBMARK_Q/TC_ID/PORT, TPROXY (0x07),
+        // VPN Director [15:12], Tailscale [23:16], and Multi-WAN [31:24].
         // Order: Xray anti-loop SO_MARK bypass -> ignlist -> white_list -> router -> REDIRECT.
         const out_chain = try fmt(a, "{s}_OUT", .{ss_root});
         try n.chain(out_chain);
-        try n.rule(out_chain, "-m mark --mark 0xff/0x0fff -j RETURN", false);
+        try n.rule(out_chain, "-m mark --mark 0x0800/0x0800 -j RETURN", false);
         try policy.verdict(&n, out_chain, plan.bypassSet, "RETURN");
         try policy.verdict(&n, out_chain, "white_list", "RETURN");
         try policy.verdict(&n, out_chain, "router", try fmt(a, "REDIRECT --to-ports {d}", .{plan.routerPort}));
         try n.rule("OUTPUT", try fmt(a, "-p tcp ! --dport 53 -j {s}", .{out_chain}), true);
+        // Scrub bit 11 in mangle POSTROUTING before packets reach driver / HW-offload
+        // data planes (enet / flow cache / runner / GDX).
+        const post_chain = try fmt(a, "{s}_POST", .{ss_root});
+        try m.chain(post_chain);
+        try m.rule(post_chain, "-m mark --mark 0x0800/0x0800 -j MARK --set-xmark 0x0/0x0800", false);
+        try m.rule("POSTROUTING", try fmt(a, "-j {s}", .{post_chain}), false);
         // Allow locally REDIRECTed TCP connections arriving on loopback into the proxy port.
         try protect.rule(guard, "-i lo -p tcp -m conntrack --ctstate DNAT -j ACCEPT", false);
     }
@@ -402,15 +411,18 @@ test "router ipset participates ONLY in nat OUTPUT with anti-loop mark and loopb
         if (eq(item.name, "v4.mangle.add")) mangle_add = item.bytes;
     }
     try std.testing.expect(std.mem.indexOf(u8, nat_add, "-N SHADOWSOCKS_OUT\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, nat_add, "-A SHADOWSOCKS_OUT -m mark --mark 0xff/0x0fff -j RETURN\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nat_add, "-A SHADOWSOCKS_OUT -m mark --mark 0x0800/0x0800 -j RETURN\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, nat_add, "-A SHADOWSOCKS_OUT -p tcp -m set --match-set fss_ignlist_a dst -j RETURN\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, nat_add, "-A SHADOWSOCKS_OUT -p tcp -m set --match-set fss_white_list_a dst -j RETURN\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, nat_add, "-A SHADOWSOCKS_OUT -p tcp -m set --match-set fss_router_a dst -j REDIRECT --to-ports 3335\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, nat_add, "-I OUTPUT 1 -p tcp ! --dport 53 -j SHADOWSOCKS_OUT\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, mangle_add, "fss_router_a") == null);
+    try std.testing.expect(std.mem.indexOf(u8, mangle_add, "-N SHADOWSOCKS_POST\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mangle_add, "-A SHADOWSOCKS_POST -m mark --mark 0x0800/0x0800 -j MARK --set-xmark 0x0/0x0800\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mangle_add, "-A POSTROUTING -j SHADOWSOCKS_POST\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, guard_add, "-A SHADOWSOCKS_IN -i lo -p tcp -m conntrack --ctstate DNAT -j ACCEPT\n") != null);
 
-    // When disabled, no SHADOWSOCKS_OUT and no fss_router set at all.
+    // When disabled, no SHADOWSOCKS_OUT, no SHADOWSOCKS_POST, and no fss_router set at all.
     const fam_off = kernel.Family{
         .enabled = true,
         .entries = &.{},
@@ -429,6 +441,9 @@ test "router ipset participates ONLY in nat OUTPUT with anti-loop mark and loopb
         if (eq(item.name, "v4.nat.add")) {
             try std.testing.expect(std.mem.indexOf(u8, item.bytes, "SHADOWSOCKS_OUT") == null);
             try std.testing.expect(std.mem.indexOf(u8, item.bytes, "fss_router") == null);
+        }
+        if (eq(item.name, "v4.mangle.add")) {
+            try std.testing.expect(std.mem.indexOf(u8, item.bytes, "SHADOWSOCKS_POST") == null);
         }
     }
 }
