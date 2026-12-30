@@ -342,7 +342,7 @@ fn sameLayout(a: Allocator, before: kernel.Family, after: kernel.Family, six: bo
 fn xrayNativeMain(p: *const compiled.Plan) bool {
     for (p.outbounds) |o| {
         if (eq(o.nodeId, p.mainId)) {
-            return ctx.includes(&.{ "ss", "v2ray", "xray", "trojan", "hysteria2", "chain" }, o.protocol);
+            return ctx.includes(&.{ "ss", "v2ray", "xray", "trojan", "hysteria2", "mieru", "chain" }, o.protocol);
         }
     }
     return false;

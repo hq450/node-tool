@@ -114,7 +114,7 @@ const Node = struct {
         // Host-dependent checks (retired nodes, sidecars, chain endpoints,
         // obfs and static errors) belong to the snapshot producer.
         const supported = switch (typ) {
-            0, 1, 3, 4, 5, 7, 8, 9, 10 => flag.bool and cfg.len == 0,
+            0, 1, 3, 4, 5, 7, 8, 9, 10, 11 => flag.bool and cfg.len == 0,
             else => false,
         };
         return .{

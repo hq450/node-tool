@@ -110,6 +110,7 @@ fn protocolName(row: Value) Text {
         8 => "hysteria2",
         9 => "anytls",
         10 => "chain",
+        11 => "mieru",
         else => "unknown",
     };
 }

@@ -51,6 +51,7 @@ fn protocol(row: Value) Text {
         8 => "hysteria2",
         9 => "anytls",
         10 => "chain",
+        11 => "mieru",
         else => "unknown",
     };
 }
@@ -140,7 +141,7 @@ const Dependencies = struct {
         const rid = ctx.get(r, "id");
         const lid = ctx.get(l, "id");
         if (eq(rid, lid) or eq(ctx.get(r, "identity"), ctx.get(l, "identity")) or eq(protocol(r), "chain") or
-            !ctx.includes(&.{ "ss", "v2ray", "xray", "trojan", "hysteria2" }, protocol(l)))
+            !ctx.includes(&.{ "ss", "v2ray", "xray", "trojan", "hysteria2", "mieru" }, protocol(l)))
         {
             try self.log.fail(.{ .code = "invalid_chain", .nodeId = id, .message = "中继和落地不能相同或嵌套，落地须使用原生协议。" });
             return;

@@ -8,7 +8,7 @@ const shunt_hot = @import("shunt_hot.zig");
 const ip_address = @import("ip_address.zig");
 const dns_joint_classify = @import("dns_joint_classify.zig");
 
-const app_version = "0.1.91";
+const app_version = "0.1.92";
 const webtest_cache_gen_rev = "20261228_xray_flat_settings";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -341,6 +341,8 @@ const NodeJson = struct {
     hy2_port: ?[]const u8 = null,
     anytls_server: ?[]const u8 = null,
     anytls_port: ?[]const u8 = null,
+    mieru_server: ?[]const u8 = null,
+    mieru_port: ?[]const u8 = null,
     server_ip: ?[]const u8 = null,
     latency: ?[]const u8 = null,
     ping: ?[]const u8 = null,
@@ -556,6 +558,14 @@ const tracked_plan_fields = [_][]const u8{
     "chain_relay_identity",
     "chain_landing_id",
     "chain_landing_identity",
+    "mieru_server",
+    "mieru_port",
+    "mieru_transport",
+    "mieru_user",
+    "mieru_mux",
+    "mieru_handshake",
+    "mieru_mtu",
+    "mieru_tp",
 };
 
 const PlanFieldChange = struct {
@@ -2266,6 +2276,10 @@ fn normalizeNodeDefaultFields(allocator: std.mem.Allocator, obj: *std.json.Objec
         try normalizeLegacyDefaultField(allocator, obj, "hy2_obfs", "0");
     } else if (std.mem.eql(u8, node_type, "9")) {
         try normalizeLegacyDefaultField(allocator, obj, "anytls_ai", "0");
+    } else if (std.mem.eql(u8, node_type, "11")) {
+        try normalizeLegacyDefaultField(allocator, obj, "mieru_transport", "TCP");
+        try normalizeLegacyDefaultField(allocator, obj, "mieru_mux", "MULTIPLEXING_LOW");
+        try normalizeLegacyDefaultField(allocator, obj, "mieru_handshake", "HANDSHAKE_STANDARD");
     }
 }
 
@@ -2321,6 +2335,9 @@ fn keepLegacyTypeField(node_type: []const u8, key: []const u8) bool {
     }
     if (std.mem.eql(u8, node_type, "10")) {
         return stringIn(key, &.{ "chain_relay_id", "chain_relay_identity", "chain_landing_id", "chain_landing_identity" });
+    }
+    if (std.mem.eql(u8, node_type, "11")) {
+        return stringIn(key, &.{ "mieru_server", "mieru_port", "mieru_transport", "mieru_user", "mieru_pass", "mieru_mux", "mieru_handshake", "mieru_mtu", "mieru_tp" });
     }
     return false;
 }
@@ -3114,7 +3131,8 @@ fn wrapUserOutboundJsonAlloc(allocator: std.mem.Allocator, user_json: []const u8
             std.mem.eql(u8, protocol, "shadowsocks") or
             std.mem.eql(u8, protocol, "trojan") or
             std.mem.eql(u8, protocol, "http") or
-            std.mem.eql(u8, protocol, "hysteria"))
+            std.mem.eql(u8, protocol, "hysteria") or
+            std.mem.eql(u8, protocol, "mieru"))
         {
             if (outbound_obj.getPtr("settings")) |settings_ptr| {
                 if (settings_ptr.* == .object) {
@@ -5025,6 +5043,9 @@ fn buildWebtestLeafNodeArtifactNative(allocator: std.mem.Allocator, node: NodeRe
     if (std.mem.eql(u8, node.type_id, "9")) {
         return try buildWebtestAnyTlsNative(allocator, node, node_dir, meta_dir, runtime_cfg, obfs_start_ports.get(node.id));
     }
+    if (std.mem.eql(u8, node.type_id, "11")) {
+        return try buildWebtestMieruNative(allocator, node, node_dir, meta_dir, runtime_cfg);
+    }
     return false;
 }
 
@@ -5083,8 +5104,8 @@ pub fn shuntLeaf(a: std.mem.Allocator, raw: std.json.Value, port: ?u16) !ShuntMa
     const kind = shunt_profile.number(raw.object.get("type").?).?;
     // The compact plan catalog can also carry the canonical endpoint.
     // Prefer protocol-specific fields already present in a Schema 2 record.
-    if (kind == 8 or kind == 9) {
-        const prefix: []const u8 = if (kind == 8) "hy2_" else "anytls_";
+    if (kind == 8 or kind == 9 or kind == 11) {
+        const prefix: []const u8 = if (kind == 8) "hy2_" else if (kind == 9) "anytls_" else "mieru_";
         for ([_][]const u8{ "server", "port" }) |field| {
             const name = try std.mem.concat(a, u8, &.{ prefix, field });
             if (!row.contains(name)) try row.put(name, row.get(field) orelse return error.InvalidMaterial);
@@ -6016,6 +6037,109 @@ fn buildWebtestHy2Native(allocator: std.mem.Allocator, node: NodeRecord, node_di
     return true;
 }
 
+fn buildWebtestMieruNative(allocator: std.mem.Allocator, node: NodeRecord, node_dir: []const u8, meta_dir: []const u8, runtime_cfg: WebtestRuntimeConfig) !bool {
+    const user = try extractStringFieldAlloc(allocator, node.raw_json, "mieru_user");
+    defer if (user) |value| allocator.free(value);
+    const pass = try extractStringFieldAlloc(allocator, node.raw_json, "mieru_pass");
+    defer if (pass) |value| allocator.free(value);
+    if (user == null or user.?.len == 0 or pass == null or pass.?.len == 0) return false;
+    if (node.server.len == 0) return false;
+
+    const raw_port_field = try extractStringFieldAlloc(allocator, node.raw_json, "mieru_port");
+    defer if (raw_port_field) |value| allocator.free(value);
+    const raw_port = std.mem.trim(u8, if (raw_port_field != null and raw_port_field.?.len > 0) raw_port_field.? else node.port, " \t\r\n");
+    if (raw_port.len == 0) return false;
+
+    const transport_raw = try extractStringFieldAlloc(allocator, node.raw_json, "mieru_transport");
+    defer if (transport_raw) |value| allocator.free(value);
+    const transport_trimmed = std.mem.trim(u8, transport_raw orelse "TCP", " \t\r\n");
+    const transport: []const u8 = if (transport_trimmed.len == 0 or std.ascii.eqlIgnoreCase(transport_trimmed, "TCP"))
+        "TCP"
+    else if (std.ascii.eqlIgnoreCase(transport_trimmed, "UDP"))
+        "UDP"
+    else
+        return false;
+
+    const mux_raw = try extractStringFieldAlloc(allocator, node.raw_json, "mieru_mux");
+    defer if (mux_raw) |value| allocator.free(value);
+    const hs_raw = try extractStringFieldAlloc(allocator, node.raw_json, "mieru_handshake");
+    defer if (hs_raw) |value| allocator.free(value);
+    const mtu_raw = try extractStringFieldAlloc(allocator, node.raw_json, "mieru_mtu");
+    defer if (mtu_raw) |value| allocator.free(value);
+    const tp_raw = try extractStringFieldAlloc(allocator, node.raw_json, "mieru_tp");
+    defer if (tp_raw) |value| allocator.free(value);
+
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var settings = std.json.ObjectMap.init(arena);
+    try settings.put("address", .{ .string = node.server });
+    if (std.mem.indexOfScalar(u8, raw_port, '-')) |dash| {
+        const a_str = std.mem.trim(u8, raw_port[0..dash], " \t");
+        const b_str = std.mem.trim(u8, raw_port[dash + 1 ..], " \t");
+        const a_num = std.fmt.parseInt(u16, a_str, 10) catch return false;
+        const b_num = std.fmt.parseInt(u16, b_str, 10) catch return false;
+        if (a_num == 0 or b_num == 0 or a_num > b_num) return false;
+        if (a_num == b_num) {
+            try settings.put("port", .{ .integer = @intCast(a_num) });
+        } else {
+            const norm_range = try std.fmt.allocPrint(arena, "{d}-{d}", .{ a_num, b_num });
+            try settings.put("portRange", .{ .string = norm_range });
+        }
+    } else {
+        const port_num = std.fmt.parseInt(u16, raw_port, 10) catch return false;
+        if (port_num == 0) return false;
+        try settings.put("port", .{ .integer = @intCast(port_num) });
+    }
+    try settings.put("transport", .{ .string = transport });
+    try settings.put("username", .{ .string = user.? });
+    try settings.put("password", .{ .string = pass.? });
+    if (mux_raw) |mv| {
+        const mt = std.mem.trim(u8, mv, " \t\r\n");
+        if (mt.len > 0) try settings.put("multiplexing", .{ .string = mt });
+    }
+    if (hs_raw) |hv| {
+        const ht = std.mem.trim(u8, hv, " \t\r\n");
+        if (ht.len > 0) try settings.put("handshakeMode", .{ .string = ht });
+    }
+    if (mtu_raw) |mv| {
+        const mt = std.mem.trim(u8, mv, " \t\r\n");
+        if (mt.len > 0) {
+            const mtu_num = std.fmt.parseInt(u16, mt, 10) catch return false;
+            if (mtu_num < 1280 or mtu_num > 1500) return false;
+            try settings.put("mtu", .{ .integer = @intCast(mtu_num) });
+        }
+    }
+    if (tp_raw) |tv| {
+        const tt = std.mem.trim(u8, tv, " \t\r\n");
+        if (tt.len > 0) try settings.put("trafficPattern", .{ .string = tt });
+    }
+
+    var doc = std.json.ObjectMap.init(arena);
+    try doc.put("tag", .{ .string = try std.fmt.allocPrint(arena, "proxy{s}", .{node.id}) });
+    try doc.put("protocol", .{ .string = "mieru" });
+    try doc.put("settings", .{ .object = settings });
+
+    const out_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = doc }, .{ .whitespace = .indent_2 });
+    const out_path = try std.fmt.allocPrint(allocator, "{s}/{s}_outbounds.json", .{ node_dir, node.id });
+    defer allocator.free(out_path);
+    const meta_path = try std.fmt.allocPrint(allocator, "{s}/{s}.meta", .{ meta_dir, node.id });
+    defer allocator.free(meta_path);
+
+    try runtime_cfg.emit(allocator, out_path, out_json);
+    if (runtime_cfg.capture != null) return true;
+
+    const meta = try std.fmt.allocPrint(
+        allocator,
+        "node_type=11\nnode_rev={d}\nlinux_ver={s}\nserver_resolv_mode={s}\nserver_resolver={s}\nbuilder=native\nbuilder_reason=native\nhas_start=0\nhas_stop=0\nstart_port=\nbuilt_at={d}\n",
+        .{ node.rev, runtime_cfg.linux_ver, runtime_cfg.resolv_mode, runtime_cfg.resolver, std.time.timestamp() },
+    );
+    defer allocator.free(meta);
+    try writeFileAtomic(meta_path, meta);
+    return true;
+}
+
 fn anytlsExtraArgs(a: std.mem.Allocator, raw: []const u8) ![]u8 {
     var args: std.ArrayList(u8) = .empty;
     errdefer args.deinit(a);
@@ -6490,7 +6614,8 @@ fn isChainRelayTypeAllowed(node: NodeRecord, require_bins: bool) bool {
         std.mem.eql(u8, node.type_id, "3") or
         std.mem.eql(u8, node.type_id, "4") or
         std.mem.eql(u8, node.type_id, "5") or
-        std.mem.eql(u8, node.type_id, "8"))
+        std.mem.eql(u8, node.type_id, "8") or
+        std.mem.eql(u8, node.type_id, "11"))
     {
         return true;
     }
@@ -6508,7 +6633,8 @@ fn isChainLandingTypeAllowed(node: NodeRecord) bool {
     return std.mem.eql(u8, node.type_id, "3") or
         std.mem.eql(u8, node.type_id, "4") or
         std.mem.eql(u8, node.type_id, "5") or
-        std.mem.eql(u8, node.type_id, "8");
+        std.mem.eql(u8, node.type_id, "8") or
+        std.mem.eql(u8, node.type_id, "11");
 }
 
 fn formatAddressIpAlloc(allocator: std.mem.Allocator, addr: std.net.Address) ![]u8 {
@@ -6749,7 +6875,8 @@ fn isWebtestXrayLike(node: NodeRecord) bool {
         std.mem.eql(u8, node.type_id, "4") or
         std.mem.eql(u8, node.type_id, "5") or
         std.mem.eql(u8, node.type_id, "8") or
-        std.mem.eql(u8, node.type_id, "10");
+        std.mem.eql(u8, node.type_id, "10") or
+        std.mem.eql(u8, node.type_id, "11");
 }
 
 fn isShuntRuntimeSupported(node: NodeRecord) bool {
@@ -6762,6 +6889,7 @@ fn isShuntRuntimeSupported(node: NodeRecord) bool {
         std.mem.eql(u8, node.type_id, "5") or
         std.mem.eql(u8, node.type_id, "8") or
         std.mem.eql(u8, node.type_id, "10") or
+        std.mem.eql(u8, node.type_id, "11") or
         (std.mem.eql(u8, node.type_id, "9") and fileExists("/koolshare/bin/anytls-zig")) or
         (std.mem.eql(u8, node.type_id, "1") and fileExists("/koolshare/bin/rss-local")) or
         (std.mem.eql(u8, node.type_id, "7") and fileExists("/koolshare/bin/tuic-client"));
@@ -7814,6 +7942,7 @@ fn protocolInfo(type_id: []const u8, xray_prot: []const u8) struct { short: []co
     if (std.mem.eql(u8, type_id, "8")) return .{ .short = "hysteria2", .label = "Hysteria2" };
     if (std.mem.eql(u8, type_id, "9")) return .{ .short = "anytls", .label = "AnyTLS" };
     if (std.mem.eql(u8, type_id, "10")) return .{ .short = "chain", .label = "Chain" };
+    if (std.mem.eql(u8, type_id, "11")) return .{ .short = "mieru", .label = "Mieru" };
     return .{ .short = "unknown", .label = "Unknown" };
 }
 
@@ -8007,9 +8136,10 @@ fn xrayJsonEndpoint(arena: std.mem.Allocator, field: std.json.Value) ?NodeEndpoi
         }
         return null;
     }
-    if (std.mem.eql(u8, protocol, "hysteria")) {
+    if (std.mem.eql(u8, protocol, "hysteria") or std.mem.eql(u8, protocol, "mieru")) {
         const host = jsonScalarToText(arena, settings.get("address"));
-        const port = jsonScalarToText(arena, settings.get("port"));
+        var port = jsonScalarToText(arena, settings.get("port"));
+        if (port.len == 0) port = jsonScalarToText(arena, settings.get("portRange"));
         if (host.len > 0 or port.len > 0) return .{ .server = host, .port = port };
         return null;
     }
@@ -8053,7 +8183,7 @@ fn collectXrayJsonDomains(arena: std.mem.Allocator, field: std.json.Value, out: 
                         try appendUniqueDomain(arena, out, jsonScalarToText(arena, servers.array.items[0].object.get("address")));
                     }
                 }
-            } else if (std.mem.eql(u8, protocol, "hysteria")) {
+            } else if (std.mem.eql(u8, protocol, "hysteria") or std.mem.eql(u8, protocol, "mieru")) {
                 try appendUniqueDomain(arena, out, jsonScalarToText(arena, settings.get("address")));
             } else if (std.mem.eql(u8, protocol, "wireguard")) {
                 if (settings.get("peers")) |peers| {
@@ -8149,6 +8279,9 @@ fn effectiveEndpoint(arena: std.mem.Allocator, value: NodeJson) NodeEndpoint {
         if (std.mem.eql(u8, type_id, "9")) {
             return .{ .server = value.anytls_server orelse "", .port = value.anytls_port orelse "" };
         }
+        if (std.mem.eql(u8, type_id, "11")) {
+            return .{ .server = value.mieru_server orelse "", .port = value.mieru_port orelse "" };
+        }
     }
     return .{ .server = value.server orelse "", .port = value.port orelse "" };
 }
@@ -8198,6 +8331,11 @@ pub fn effectiveEndpointValue(arena: std.mem.Allocator, row: std.json.Value) Nod
         if (k == 9) {
             const s = jsonScalarToText(arena, obj.get("anytls_server"));
             const p = jsonScalarToText(arena, obj.get("anytls_port"));
+            return .{ .server = if (s.len > 0) s else fallback_server, .port = if (p.len > 0) p else fallback_port };
+        }
+        if (k == 11) {
+            const s = jsonScalarToText(arena, obj.get("mieru_server"));
+            const p = jsonScalarToText(arena, obj.get("mieru_port"));
             return .{ .server = if (s.len > 0) s else fallback_server, .port = if (p.len > 0) p else fallback_port };
         }
     }
@@ -11705,6 +11843,48 @@ test "wrapUserOutboundJsonAlloc flattens legacy vnext/servers/mux for Xray v26.1
     try collectNodeDirectDomains(arena, flat_node, &domains);
     try std.testing.expectEqual(@as(usize, 1), domains.items.len);
     try std.testing.expectEqualStrings("flat.example.org", domains.items[0]);
+}
+
+test "mieru native outbound generation, endpoint extraction, and chain eligibility" {
+    const a = std.testing.allocator;
+    var node = try parseNodeRecordFromRawJson(a,
+        \\{"_id":"42","type":"11","name":"LA-Mieru","mieru_server":"23.106.155.137","mieru_port":"20200-20210","mieru_transport":"UDP","mieru_user":"alice","mieru_pass":"p\"w","mieru_mux":"MULTIPLEXING_HIGH","mieru_handshake":"HANDSHAKE_NO_WAIT","mieru_mtu":"1400"}
+    );
+    defer node.deinit(a);
+    try std.testing.expectEqualStrings("mieru", node.protocol);
+    try std.testing.expectEqualStrings("Mieru", node.protocol_label);
+    try std.testing.expectEqualStrings("23.106.155.137", node.server);
+    try std.testing.expectEqualStrings("20200-20210", node.port);
+    try std.testing.expect(isWebtestXrayLike(node));
+    try std.testing.expect(isShuntRuntimeSupported(node));
+    try std.testing.expect(isChainRelayTypeAllowed(node, true));
+    try std.testing.expect(isChainLandingTypeAllowed(node));
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var captured = ShuntMaterial{};
+    const cfg = WebtestRuntimeConfig{
+        .linux_ver = @constCast("515"),
+        .resolv_mode = @constCast("0"),
+        .resolver = @constCast(""),
+        .capture = &captured,
+    };
+    const ok = try buildWebtestMieruNative(arena, node, "/tmp/n", "/tmp/m", cfg);
+    try std.testing.expect(ok);
+    const obj = captured.outbound.?.object;
+    try std.testing.expectEqualStrings("proxy42", obj.get("tag").?.string);
+    try std.testing.expectEqualStrings("mieru", obj.get("protocol").?.string);
+    const settings = obj.get("settings").?.object;
+    try std.testing.expectEqualStrings("23.106.155.137", settings.get("address").?.string);
+    try std.testing.expectEqualStrings("20200-20210", settings.get("portRange").?.string);
+    try std.testing.expect(settings.get("port") == null);
+    try std.testing.expectEqualStrings("UDP", settings.get("transport").?.string);
+    try std.testing.expectEqualStrings("alice", settings.get("username").?.string);
+    try std.testing.expectEqualStrings("p\"w", settings.get("password").?.string);
+    try std.testing.expectEqualStrings("MULTIPLEXING_HIGH", settings.get("multiplexing").?.string);
+    try std.testing.expectEqualStrings("HANDSHAKE_NO_WAIT", settings.get("handshakeMode").?.string);
+    try std.testing.expectEqual(@as(i64, 1400), settings.get("mtu").?.integer);
 }
 
 test {
