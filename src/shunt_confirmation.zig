@@ -74,6 +74,7 @@ pub fn stamp(a: Allocator, input: Value, compiled: *const plan.Compiled) !Stamp 
         .mode = p.mainMode,
         .ipv6 = p.proxyIpv6,
         .routerProxy = p.routerProxy,
+        .dnsHijack = p.dnsHijack,
         .capabilities = p.capabilities,
         .limits = p.resources.limits,
         .catalogRev = catalog_rev,

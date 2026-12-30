@@ -89,6 +89,7 @@ const Family = struct {
     udpRoute: bool,
     routerProxy: bool,
     routerPort: u16,
+    dnsHijackPort: u16,
     rows: []const Row,
     sets: Value,
 };
@@ -297,17 +298,22 @@ fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, id: Text, s
     {
         // Resolver listens on 0.0.0.0:1053 (IPv4-only) or [::]:1053 (dual-stack when IPv6 is enabled),
         // guarded below by SHADOWSOCKS_DNS_IN / SHADOWSOCKS6_DNS_IN.
-        const dns_chain: Text = if (six) "SHADOWSOCKS6_DNS" else "SHADOWSOCKS_DNS";
-        const dns_redir: Text = if (six) "SHADOWSOCKS6_DNS_R" else "SHADOWSOCKS_DNS_R";
         const dns_in: Text = if (six) "SHADOWSOCKS6_DNS_IN" else "SHADOWSOCKS_DNS_IN";
-        const magic_dns_return: Text = if (six) "-d fd7a:115c:a1e0::53/128 -j RETURN" else "-d 100.100.100.100/32 -j RETURN";
-        try n.chain(dns_chain);
-        try n.chain(dns_redir);
-        try n.rule(dns_redir, "-p udp -j REDIRECT --to-ports 1053", false);
-        try n.rule(dns_redir, "-p tcp -j REDIRECT --to-ports 1053", false);
-        try n.rule(dns_chain, magic_dns_return, false);
-        for (trusted_ifaces) |dev| {
-            try n.rule(dns_chain, try fmt(a, "-i {s} -g {s}", .{ dev, dns_redir }), false);
+        if (plan.dnsHijackPort > 0) {
+            const dns_chain: Text = if (six) "SHADOWSOCKS6_DNS" else "SHADOWSOCKS_DNS";
+            const dns_redir: Text = if (six) "SHADOWSOCKS6_DNS_R" else "SHADOWSOCKS_DNS_R";
+            const magic_dns_return: Text = if (six) "-d fd7a:115c:a1e0::53/128 -j RETURN" else "-d 100.100.100.100/32 -j RETURN";
+            try n.chain(dns_chain);
+            try n.chain(dns_redir);
+            try n.rule(dns_redir, try fmt(a, "-p udp -j REDIRECT --to-ports {d}", .{plan.dnsHijackPort}), false);
+            try n.rule(dns_redir, try fmt(a, "-p tcp -j REDIRECT --to-ports {d}", .{plan.dnsHijackPort}), false);
+            try n.rule(dns_chain, magic_dns_return, false);
+            for (trusted_ifaces) |dev| {
+                try n.rule(dns_chain, try fmt(a, "-i {s} -g {s}", .{ dev, dns_redir }), false);
+            }
+            for ([_]Text{ "tcp", "udp" }) |proto| {
+                try n.rule("PREROUTING", try fmt(a, "-p {s} --dport 53 -j {s}", .{ proto, dns_chain }), true);
+            }
         }
         try protect.chain(dns_in);
         try protect.rule(dns_in, "-i lo -j ACCEPT", false);
@@ -316,7 +322,6 @@ fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, id: Text, s
         }
         try protect.rule(dns_in, "-j DROP", false);
         for ([_]Text{ "tcp", "udp" }) |proto| {
-            try n.rule("PREROUTING", try fmt(a, "-p {s} --dport 53 -j {s}", .{ proto, dns_chain }), true);
             try protect.rule("INPUT", try fmt(a, "-p {s} --dport 1053 -j {s}", .{ proto, dns_in }), true);
         }
     }
@@ -344,6 +349,7 @@ fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, id: Text, s
         .udpRoute = plan.requiresUdpRoute,
         .routerProxy = plan.routerProxy,
         .routerPort = plan.routerPort,
+        .dnsHijackPort = plan.dnsHijackPort,
         .rows = rows,
         .sets = .{ .object = sets },
     };
@@ -479,4 +485,75 @@ test "IPv6 projects SHADOWSOCKS6_DNS hijack and INPUT port 1053 guard with Tails
     try std.testing.expect(std.mem.indexOf(u8, nat_add, "-I PREROUTING 1 -p udp --dport 53 -j SHADOWSOCKS6_DNS\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, guard_add, "-N SHADOWSOCKS6_DNS_IN\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, guard_add, "-I INPUT 1 -p udp --dport 1053 -j SHADOWSOCKS6_DNS_IN\n") != null);
+}
+
+test "dnsHijackPort supports local 53 redirect and disabled mode while preserving port 1053 INPUT guard" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Mode 2: redirect LAN/VPN :53 to local :53 (dnsmasq / AdGuard Home) for both IPv4 and IPv6.
+    for ([_]bool{ false, true }) |six| {
+        const fam = kernel.Family{
+            .enabled = true,
+            .entries = &.{},
+            .requiresUdpRoute = false,
+            .needsQuicFilter = false,
+            .bypassSet = if (six) "ignlist6" else "ignlist",
+            .setSuffix = if (six) "6" else "",
+            .routerProxy = false,
+            .routerPort = 0,
+            .dnsHijackPort = 53,
+        };
+        var arts: Artifacts = .empty;
+        const res = try project(a, &arts, fam, "0123456789aa", six, &.{3333});
+        try std.testing.expectEqual(@as(u16, 53), res.dnsHijackPort);
+        const nat_name = if (six) "v6.nat.add" else "v4.nat.add";
+        const guard_name = if (six) "v6.guard.add" else "v4.guard.add";
+        var nat_add: Text = "";
+        var guard_add: Text = "";
+        for (arts.items) |item| {
+            if (eq(item.name, nat_name)) nat_add = item.bytes;
+            if (eq(item.name, guard_name)) guard_add = item.bytes;
+        }
+        const dns_redir = if (six) "SHADOWSOCKS6_DNS_R" else "SHADOWSOCKS_DNS_R";
+        const dns_in = if (six) "SHADOWSOCKS6_DNS_IN" else "SHADOWSOCKS_DNS_IN";
+        try std.testing.expect(std.mem.indexOf(u8, nat_add, try fmt(a, "-A {s} -p udp -j REDIRECT --to-ports 53\n", .{dns_redir})) != null);
+        try std.testing.expect(std.mem.indexOf(u8, nat_add, try fmt(a, "-A {s} -p tcp -j REDIRECT --to-ports 53\n", .{dns_redir})) != null);
+        try std.testing.expect(std.mem.indexOf(u8, nat_add, "--to-ports 1053") == null);
+        try std.testing.expect(std.mem.indexOf(u8, guard_add, try fmt(a, "-N {s}\n", .{dns_in})) != null);
+    }
+
+    // Mode 0: disabled DNS hijack omits SHADOWSOCKS(6)_DNS chains but keeps INPUT :1053 guard.
+    for ([_]bool{ false, true }) |six| {
+        const fam = kernel.Family{
+            .enabled = true,
+            .entries = &.{},
+            .requiresUdpRoute = false,
+            .needsQuicFilter = false,
+            .bypassSet = if (six) "ignlist6" else "ignlist",
+            .setSuffix = if (six) "6" else "",
+            .routerProxy = false,
+            .routerPort = 0,
+            .dnsHijackPort = 0,
+        };
+        var arts: Artifacts = .empty;
+        const res = try project(a, &arts, fam, "0123456789aa", six, &.{3333});
+        try std.testing.expectEqual(@as(u16, 0), res.dnsHijackPort);
+        const nat_name = if (six) "v6.nat.add" else "v4.nat.add";
+        const guard_name = if (six) "v6.guard.add" else "v4.guard.add";
+        var nat_add: Text = "";
+        var guard_add: Text = "";
+        for (arts.items) |item| {
+            if (eq(item.name, nat_name)) nat_add = item.bytes;
+            if (eq(item.name, guard_name)) guard_add = item.bytes;
+        }
+        const dns_chain = if (six) "SHADOWSOCKS6_DNS" else "SHADOWSOCKS_DNS";
+        const dns_in = if (six) "SHADOWSOCKS6_DNS_IN" else "SHADOWSOCKS_DNS_IN";
+        try std.testing.expect(std.mem.indexOf(u8, nat_add, dns_chain) == null);
+        try std.testing.expect(std.mem.indexOf(u8, nat_add, "-p udp --dport 53 ") == null);
+        try std.testing.expect(std.mem.indexOf(u8, nat_add, "-p tcp --dport 53 ") == null);
+        try std.testing.expect(std.mem.indexOf(u8, guard_add, try fmt(a, "-N {s}\n", .{dns_in})) != null);
+        try std.testing.expect(std.mem.indexOf(u8, guard_add, try fmt(a, "-I INPUT 1 -p udp --dport 1053 -j {s}\n", .{dns_in})) != null);
+    }
 }

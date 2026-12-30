@@ -96,6 +96,8 @@ pub const Capabilities = struct {
     // Stored inside capabilities (which older binaries parse with ignore_unknown_fields)
     // so snapshots remain downgrade-compatible with 3.7.0's strict top-level allowlist.
     routerProxy: bool = false,
+    // 0=off, 1=redirect LAN/VPN :53 to :1053 (default), 2=redirect LAN/VPN :53 to local :53 (dnsmasq/AGH)
+    dnsHijack: u8 = 1,
     dnsPlan: Text,
     dnsGroupsUsed: u32,
     dnsGroupsMax: u32,
@@ -111,6 +113,7 @@ pub const Capabilities = struct {
         _ = try read(v, "arch", "unknown");
         _ = try read(v, "dnsPlan", "");
         const caps = std.json.parseFromValueLeaky(Capabilities, a, v, .{ .ignore_unknown_fields = true }) catch return error.InvalidContext;
+        if (caps.dnsHijack > 2) return error.InvalidContext;
         if (!eq(caps.dnsPlan, "chinadns-ng") and !eq(caps.dnsPlan, "smartdns")) return error.InvalidContext;
         if (!profile.singleLine(caps.arch) or caps.arch.len == 0) return error.InvalidContext;
         for ([_]Text{ "supportedSidecars", "unsupportedProtocols" }) |field| {
@@ -119,6 +122,14 @@ pub const Capabilities = struct {
             for (list.array.items) |s| if (s != .string or !profile.singleLine(s.string) or s.string.len == 0) return error.InvalidContext;
         }
         return caps;
+    }
+
+    pub fn dnsHijackPort(self: Capabilities) u16 {
+        return switch (self.dnsHijack) {
+            0 => 0,
+            2 => 53,
+            else => 1053,
+        };
     }
 
     pub fn v6Reason(self: Capabilities, requested: bool) Text {

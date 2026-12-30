@@ -410,7 +410,7 @@ pub fn compare(a: Allocator, running: *const compiled.Compiled, candidate: *cons
         .demandPool = !sameMap(l.dynamic, r.dynamic) or !sameMap(l.fixed, r.fixed),
         .routing = !sameMap(l.trees, r.trees) or !eq(l.balancersSig, r.balancersSig) or !eq(l.manualOverridesSig, r.manualOverridesSig) or !eq(l.observatorySig, r.observatorySig) or !eq(left.mainOutboundTag, right.mainOutboundTag),
         .staticSets = !sameMap(l.fixed, r.fixed),
-        .firewall = left.routerProxy != right.routerProxy,
+        .firewall = left.routerProxy != right.routerProxy or left.dnsHijack != right.dnsHijack,
         .dns = !sameMap(l.dynamic, r.dynamic) or !sameMap(l.ordinary, r.ordinary) or !sameMap(l.regular, r.regular) or
             !eq(left.capabilities.dnsPlan, right.capabilities.dnsPlan) or left.dnsFilterAAAA != right.dnsFilterAAAA or
             left.routing.dns.filterOnDemandAAAA != right.routing.dns.filterOnDemandAAAA or
@@ -581,4 +581,47 @@ test "node to vnode and vnode to node switches are Tier 2 hot-reload" {
     const d3 = try compare(a, &c_va, &c_node, st_va, st_node);
     try std.testing.expectEqual(@as(u8, 2), d3.tier);
     try std.testing.expect(d3.actions.routing and d3.actions.observatory and d3.actions.balancers);
+}
+
+test "changing capabilities.dnsHijack is Tier 2 firewall-only hot-reload" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tpl =
+        \\{{
+        \\  "mainMode": 7, "mainId": "1", "rulesetRev": "r1", "proxyIpv6": false,
+        \\  "capabilities": {{"arch":"aarch64","isLite":false,"ipv6Ready":false,"ipv6Deferred":false,"xtMacV4":true,"xtMacV6":false,"ipsetV6":false,"dnsHijack":{d},"dnsPlan":"chinadns-ng","dnsGroupsUsed":2,"dnsGroupsMax":20,"supportedSidecars":["tuic","anytls","ssr"],"unsupportedProtocols":[]}},
+        \\  "presets": [],
+        \\  "nodes": [{{"id":"1","type":4,"name":"HK 01","group":"airportA","identity":"id_1"}}],
+        \\  "profiles": {{
+        \\    "version": 2, "rev": 1, "updated_at": 1,
+        \\    "default_acl_mode": "follow",
+        \\    "default_gate": {{"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":true,"quic_block":true}},
+        \\    "devices": [],
+        \\    "remaining_xray": {{
+        \\      "rules": [], "default_target": {{"kind":"main"}}, "outbound_order": ["main"], "global_ack": false, "global_ack_digest": ""
+        \\    }}
+        \\  }}
+        \\}}
+    ;
+    const raw_1 = try std.fmt.allocPrint(a, tpl, .{@as(u8, 1)});
+    const raw_2 = try std.fmt.allocPrint(a, tpl, .{@as(u8, 2)});
+    const raw_0 = try std.fmt.allocPrint(a, tpl, .{@as(u8, 0)});
+    const s1 = try std.json.parseFromSliceLeaky(Value, a, raw_1, .{});
+    const s2 = try std.json.parseFromSliceLeaky(Value, a, raw_2, .{});
+    const s0 = try std.json.parseFromSliceLeaky(Value, a, raw_0, .{});
+    const c1 = switch (try compiled.build(a, s1)) { .compiled => |c| c, .failure => return error.TestUnexpectedResult };
+    const c2 = switch (try compiled.build(a, s2)) { .compiled => |c| c, .failure => return error.TestUnexpectedResult };
+    const c0 = switch (try compiled.build(a, s0)) { .compiled => |c| c, .failure => return error.TestUnexpectedResult };
+    const st1 = try auth.stamp(a, s1, &c1);
+    const st2 = try auth.stamp(a, s2, &c2);
+    const st0 = try auth.stamp(a, s0, &c0);
+
+    for ([_]Change{ try compare(a, &c1, &c2, st1, st2), try compare(a, &c2, &c0, st2, st0) }) |d| {
+        try std.testing.expectEqual(@as(u8, 2), d.tier);
+        try std.testing.expect(d.actions.firewall);
+        try std.testing.expect(!d.actions.dns);
+        try std.testing.expect(!d.actions.routing);
+        try std.testing.expect(!d.actions.setLayout);
+    }
 }

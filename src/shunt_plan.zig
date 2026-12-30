@@ -101,6 +101,7 @@ pub const Plan = struct {
     mainOutboundTag: Text = "",
     proxyIpv6: bool,
     routerProxy: bool = false,
+    dnsHijack: u8 = 1,
     xrayListsDigest: Text = "",
     defaultAclMode: Value,
     system: System = .{},
@@ -264,6 +265,7 @@ fn compilePlan(a: Allocator, input: Value, doc: Value) !Plan {
         .mainOutboundTag = grp.mainOutboundTag,
         .proxyIpv6 = ipv6.bool,
         .routerProxy = router_proxy,
+        .dnsHijack = caps.dnsHijack,
         .xrayListsDigest = try listsDigest(a, input.object.get("xrayLists")),
         .defaultAclMode = doc.object.get("default_acl_mode").?,
         .capabilities = caps,
@@ -355,6 +357,27 @@ test "capabilities.routerProxy parsed inside capabilities and snapshot stays cle
     try std.testing.expect(!norm.object.contains("routerProxy"));
     const caps = try ctx.Capabilities.parse(a, norm.object.get("capabilities").?);
     try std.testing.expect(caps.routerProxy);
+    try std.testing.expectEqual(@as(u8, 1), caps.dnsHijack);
+    try std.testing.expectEqual(@as(u16, 1053), caps.dnsHijackPort());
+}
+
+test "capabilities.dnsHijack parses 0/1/2 cleanly and rejects out-of-range values" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tpl =
+        \\{{"arch":"hnd_v8","isLite":false,"ipv6Ready":false,"ipv6Deferred":false,"xtMacV4":true,"xtMacV6":false,"ipsetV6":false,"dnsHijack":{d},"dnsPlan":"chinadns-ng","dnsGroupsUsed":0,"dnsGroupsMax":8,"supportedSidecars":[],"unsupportedProtocols":[]}}
+    ;
+    for ([_]struct { m: u8, port: u16 }{ .{ .m = 0, .port = 0 }, .{ .m = 1, .port = 1053 }, .{ .m = 2, .port = 53 } }) |tc| {
+        const raw = try std.fmt.allocPrint(a, tpl, .{tc.m});
+        const val = try std.json.parseFromSliceLeaky(Value, a, raw, .{});
+        const caps = try ctx.Capabilities.parse(a, val);
+        try std.testing.expectEqual(tc.m, caps.dnsHijack);
+        try std.testing.expectEqual(tc.port, caps.dnsHijackPort());
+    }
+    const bad = try std.fmt.allocPrint(a, tpl, .{@as(u8, 3)});
+    const bad_val = try std.json.parseFromSliceLeaky(Value, a, bad, .{});
+    try std.testing.expectError(error.InvalidContext, ctx.Capabilities.parse(a, bad_val));
 }
 
 test {

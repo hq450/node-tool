@@ -59,6 +59,7 @@ pub const Family = struct {
     setSuffix: Text,
     routerProxy: bool = false,
     routerPort: u16 = 0,
+    dnsHijackPort: u16 = 1053,
     portMiss: Text = "return",
     policyMiss: Text = "return",
 };
@@ -288,7 +289,7 @@ const Builder = struct {
     }
 };
 
-fn family(rows: []const Entry, six: bool, reason: Text, router_proxy: bool, router_port: u16) Family {
+fn family(rows: []const Entry, six: bool, reason: Text, router_proxy: bool, router_port: u16, dns_hijack_port: u16) Family {
     var udp = false;
     var quic = false;
     for (rows) |entry| {
@@ -306,6 +307,7 @@ fn family(rows: []const Entry, six: bool, reason: Text, router_proxy: bool, rout
         .setSuffix = if (six) "6" else "",
         .routerProxy = enabled and router_proxy,
         .routerPort = if (enabled and router_proxy) router_port else 0,
+        .dnsHijackPort = if (enabled) dns_hijack_port else 0,
     };
 }
 
@@ -382,8 +384,9 @@ pub fn project(a: Allocator, input: Value, doc: Value, main: u8, caps: Capabilit
         group.ipv4 = true;
         group.ipv6 = group.ipv6 or six;
     }
-    const v4 = family(b.v4.items, false, "", router_active, router_port);
-    const v6 = family(b.v6.items, true, reason6, router_active, router_port);
+    const dns_hijack_port = caps.dnsHijackPort();
+    const v4 = family(b.v4.items, false, "", router_active, router_port, dns_hijack_port);
+    const v6 = family(b.v6.items, true, reason6, router_active, router_port, dns_hijack_port);
     if (v4.requiresUdpRoute and (!caps.tproxyV4 or !caps.policyRoutingV4)) try log.fail(.{
         .code = "udp_route_unavailable",
         .message = "IPv4 UDP 需要 TPROXY 和策略路由，当前能力不足。",
