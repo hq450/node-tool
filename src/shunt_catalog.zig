@@ -298,7 +298,7 @@ fn rotate(a: Allocator, doc: *Value, snap: *Value, old: Value, dir: refs.Directo
         }
     }
 }
-fn project(audit: *Audit, gen: Value, side: Text, in: Value, query: Value) !Projection {
+fn project(audit: *Audit, gen: Value, side: Text, in: Value, query: Value, fallback_main_id: ?Text) !Projection {
     const a = audit.a;
     const old = try required(gen, "snapshot");
     var snap = try pack(a, old);
@@ -321,26 +321,53 @@ fn project(audit: *Audit, gen: Value, side: Text, in: Value, query: Value) !Proj
     if ((try profile.validateValue(a, doc)).status != .ok) return error.InvalidCandidate;
     var dir = try refs.Directory.init(a, snap);
     const main = get(old, "mainId");
-    var ident = try read(find(try required(old, "nodes"), main) orelse return error.InvalidCatalog, "identity", "");
+    const orig_ident = try read(find(try required(old, "nodes"), main) orelse return error.InvalidCatalog, "identity", "");
+    var ident = orig_ident;
     if (ident.len == 0) return error.InvalidCatalog;
     if (query == .null) try rotate(a, &doc, &snap, old, dir, main, &ident);
     var primary = refs.Reference{ .kind = "node", .cardId = "__main__", .ruleId = "", .active = true };
     dir.resolve(&primary, main, ident);
     if (query != .null and try matches(main, ident, query)) try audit.note(side, primary, "main", "exact");
     if (query == .null) {
-        if (!primary.status.valid()) {
-            try audit.note(side, primary, "main", @tagName(primary.status));
+        if (in.object.get("switchMain")) |sw| {
+            if (sw != .object) return error.RevisionConflict;
+            const from_id = try read(sw, "fromId", "");
+            const from_ident = try read(sw, "fromIdentity", "");
+            const to = try read(sw, "toId", "");
+            const to_ident = try read(sw, "toIdentity", "");
+            // On applied, verify fromId/fromIdentity against the prior main (accepting either
+            // pre-rotation or post-rotation identity so subscription rotation + switchMain works).
+            // On a separate saved draft, mainId/identity may already differ from applied (e.g.
+            // via archive-save catalog overlay or already targeting toId), so re-anchor cleanly.
+            const matches_from = eq(from_id, main) and (eq(from_ident, orig_ident) or eq(from_ident, ident));
+            if (eq(side, "applied") and !matches_from) return error.RevisionConflict;
+            var proposed = refs.Reference{ .kind = "node", .cardId = "__main__", .ruleId = "", .active = true };
+            dir.resolve(&proposed, to, to_ident);
+            if (proposed.status != .exact or to_ident.len == 0) return error.InvalidSwitch;
+            if (eq(side, "applied") and primary.status.valid() and eq(proposed.nodeId, main) and eq(to_ident, orig_ident)) return error.InvalidSwitch;
+            primary = proposed;
+            try snap.object.put("mainId", .{ .string = primary.nodeId });
+            dir = try refs.Directory.init(a, snap);
+        } else if (!primary.status.valid()) {
+            // If a separate saved draft still holds an obsolete deleted mainId while applied's
+            // mainId resolved cleanly in the new catalog, align saved to applied's live mainId.
+            var aligned = false;
+            if (eq(side, "saved") and fallback_main_id != null) {
+                if (find(try required(snap, "nodes"), fallback_main_id.?)) |live_node| {
+                    const live_ident = try read(live_node, "identity", "");
+                    var proposed = refs.Reference{ .kind = "node", .cardId = "__main__", .ruleId = "", .active = true };
+                    dir.resolve(&proposed, fallback_main_id.?, live_ident);
+                    if (proposed.status == .exact and live_ident.len != 0) {
+                        primary = proposed;
+                        try snap.object.put("mainId", .{ .string = primary.nodeId });
+                        dir = try refs.Directory.init(a, snap);
+                        aligned = true;
+                    }
+                }
+            }
+            if (!aligned) try audit.note(side, primary, "main", @tagName(primary.status));
         } else {
             if (primary.status == .rebound) try audit.note(side, primary, "main", "rebound");
-            if (in.object.get("switchMain")) |sw| {
-                if (sw != .object or !eq(try read(sw, "fromId", ""), main) or !eq(try read(sw, "fromIdentity", ""), ident)) return error.RevisionConflict;
-                const to = try read(sw, "toId", "");
-                const identity = try read(sw, "toIdentity", "");
-                var proposed = primary;
-                dir.resolve(&proposed, to, identity);
-                if (proposed.status != .exact or identity.len == 0 or eq(identity, ident)) return error.InvalidSwitch;
-                primary = proposed;
-            }
             try snap.object.put("mainId", .{ .string = primary.nodeId });
             dir = try refs.Directory.init(a, snap);
         }
@@ -513,7 +540,7 @@ pub fn run(s: Store, in: Value, op: Text, w: *std.Io.Writer) !void {
     } else if (!usage and (try required(eff_in, "catalog")) != .object) {
         return error.InvalidCatalog;
     }
-    const live = try project(&audit, running, "applied", eff_in, query);
+    const live = try project(&audit, running, "applied", eff_in, query, null);
     const separate = !eq(h.saved.key, h.applied.key);
     var draft = live;
     if (separate) {
@@ -528,7 +555,8 @@ pub fn run(s: Store, in: Value, op: Text, w: *std.Io.Writer) !void {
                 _ = draft_in.object.getPtr("catalog").?.object.orderedRemove("customPresets");
             }
         }
-        draft = try project(&audit, saved, "saved", draft_in, query);
+        const live_main_id: ?Text = if (query == .null and !audit.blocked) get(try required(live.input, "snapshot"), "mainId") else null;
+        draft = try project(&audit, saved, "saved", draft_in, query, live_main_id);
     }
     const changed = live.changed or draft.changed;
     if (!usage and !audit.blocked and changed) {
@@ -590,4 +618,118 @@ test "subIdentityRotated allows same subscription profile+name+primary server ch
     try std.testing.expect(try subIdentityRotated(a, old_sub, new_sub));
     try std.testing.expect(!try subIdentityRotated(a, old_sub, diff_prof));
     try std.testing.expect(!try subIdentityRotated(a, old_sub, manual_row));
+}
+
+test "project switchMain handles deleted/replaced main, post-rotation identity, and separate saved draft" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const make_gen = struct {
+        fn call(alloc: Allocator, main_id: Text, nodes_json: Text, rev: u32) !Value {
+            const raw = try std.fmt.allocPrint(alloc,
+                \\{{"snapshot":{{"mainMode":7,"mainId":"{s}","rulesetRev":"r1","proxyIpv6":false,
+                \\"capabilities":{{"arch":"aarch64","isLite":false,"ipv6Ready":false,"ipv6Deferred":false,"xtMacV4":true,"xtMacV6":false,"ipsetV6":false,"dnsPlan":"chinadns-ng","dnsGroupsUsed":0,"dnsGroupsMax":20,"supportedSidecars":[],"unsupportedProtocols":[]}},
+                \\"presets":[],"nodes":{s},
+                \\"profiles":{{"version":2,"rev":{d},"updated_at":1,"default_acl_mode":"follow",
+                \\"default_gate":{{"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":false,"quic_block":true}},
+                \\"devices":[],"remaining_xray":{{"rules":[],"default_target":{{"kind":"main"}},"outbound_order":["main"],"global_ack":false,"global_ack_digest":""}}}}}},
+                \\"options":{{"operation":"apply","hot":true,"cron":0,"dns":0}}}}
+            , .{ main_id, nodes_json, rev });
+            return std.json.parseFromSliceLeaky(Value, alloc, raw, .{});
+        }
+    }.call;
+
+    // 1. Deleted old main node ("1") -> switchMain to valid new node ("2") must succeed (no deadlock).
+    {
+        const old_gen = try make_gen(a, "1",
+            \\[{"id":"1","type":4,"name":"Old","identity":"id_old"},{"id":"2","type":4,"name":"New","identity":"id_new"}]
+        , 1);
+        const req = try std.json.parseFromSliceLeaky(Value, a,
+            \\{"catalog":{"nodes":[{"id":"2","type":4,"name":"New","identity":"id_new"}]},"switchMain":{"fromId":"1","fromIdentity":"id_old","toId":"2","toIdentity":"id_new"}}
+        , .{});
+        var audit = Audit{ .a = a };
+        const res = try project(&audit, old_gen, "applied", req, Value.null, null);
+        try std.testing.expect(!audit.blocked);
+        try std.testing.expectEqualStrings("2", get(try required(res.input, "snapshot"), "mainId"));
+    }
+
+    // 2. Replaced same numeric ID ("1" id_old -> "1" id_new) -> switchMain must succeed.
+    {
+        const old_gen = try make_gen(a, "1",
+            \\[{"id":"1","type":4,"name":"Old","identity":"id_old"}]
+        , 1);
+        const req = try std.json.parseFromSliceLeaky(Value, a,
+            \\{"catalog":{"nodes":[{"id":"1","type":4,"name":"Replaced","identity":"id_new"}]},"switchMain":{"fromId":"1","fromIdentity":"id_old","toId":"1","toIdentity":"id_new"}}
+        , .{});
+        var audit = Audit{ .a = a };
+        const res = try project(&audit, old_gen, "applied", req, Value.null, null);
+        try std.testing.expect(!audit.blocked);
+        try std.testing.expectEqualStrings("1", get(try required(res.input, "snapshot"), "mainId"));
+    }
+
+    // 3. Subscription identity rotation on old main + switchMain with pre-rotation fromIdentity must not throw RevisionConflict.
+    {
+        const old_gen = try make_gen(a, "1",
+            \\[{"id":"1","type":0,"name":"JP 05","_source":"subscribe","_profile_id":"p1","server":"old.example.com","port":"443","identity":"e9286868_cafce5bc","_identity_primary":"e9286868"},{"id":"2","type":4,"name":"HK","identity":"id_hk"}]
+        , 1);
+        const req = try std.json.parseFromSliceLeaky(Value, a,
+            \\{"catalog":{"nodes":[{"id":"1","type":0,"name":"JP 05","_source":"subscribe","_profile_id":"p1","server":"new.example.com","port":"8443","identity":"e9286868_0d4b4f7f","_identity_primary":"e9286868"},{"id":"2","type":4,"name":"HK","identity":"id_hk"}]},"switchMain":{"fromId":"1","fromIdentity":"e9286868_cafce5bc","toId":"2","toIdentity":"id_hk"}}
+        , .{});
+        var audit = Audit{ .a = a };
+        const res = try project(&audit, old_gen, "applied", req, Value.null, null);
+        try std.testing.expect(!audit.blocked);
+        try std.testing.expectEqualStrings("2", get(try required(res.input, "snapshot"), "mainId"));
+    }
+
+    // 4. Separate saved draft with different mainId (already at target "2" or stale deleted "3") must not throw RevisionConflict/InvalidSwitch.
+    {
+        const saved_at_target = try make_gen(a, "2",
+            \\[{"id":"1","type":4,"name":"Old","identity":"id_old"},{"id":"2","type":4,"name":"New","identity":"id_new"}]
+        , 2);
+        const saved_stale = try make_gen(a, "3",
+            \\[{"id":"3","type":4,"name":"Gone","identity":"id_gone"},{"id":"2","type":4,"name":"New","identity":"id_new"}]
+        , 2);
+        const req = try std.json.parseFromSliceLeaky(Value, a,
+            \\{"catalog":{"nodes":[{"id":"2","type":4,"name":"New","identity":"id_new"}]},"switchMain":{"fromId":"1","fromIdentity":"id_old","toId":"2","toIdentity":"id_new"}}
+        , .{});
+        for ([_]Value{ saved_at_target, saved_stale }) |draft_gen| {
+            var audit = Audit{ .a = a };
+            const res = try project(&audit, draft_gen, "saved", req, Value.null, "2");
+            try std.testing.expect(!audit.blocked);
+            try std.testing.expectEqualStrings("2", get(try required(res.input, "snapshot"), "mainId"));
+        }
+    }
+
+    // 5. Separate saved draft without switchMain whose stale mainId was deleted aligns to live_main_id ("2").
+    {
+        const saved_stale = try make_gen(a, "3",
+            \\[{"id":"3","type":4,"name":"Gone","identity":"id_gone"},{"id":"2","type":4,"name":"New","identity":"id_new"}]
+        , 2);
+        const req = try std.json.parseFromSliceLeaky(Value, a,
+            \\{"catalog":{"nodes":[{"id":"2","type":4,"name":"New","identity":"id_new"}]}}
+        , .{});
+        var audit = Audit{ .a = a };
+        const res = try project(&audit, saved_stale, "saved", req, Value.null, "2");
+        try std.testing.expect(!audit.blocked);
+        try std.testing.expectEqualStrings("2", get(try required(res.input, "snapshot"), "mainId"));
+    }
+
+    // 6. Applied still enforces RevisionConflict on wrong fromId/fromIdentity and InvalidSwitch on no-op switch.
+    {
+        const old_gen = try make_gen(a, "1",
+            \\[{"id":"1","type":4,"name":"A","identity":"id_a"},{"id":"2","type":4,"name":"B","identity":"id_b"}]
+        , 1);
+        const bad_from = try std.json.parseFromSliceLeaky(Value, a,
+            \\{"catalog":{"nodes":[{"id":"1","type":4,"name":"A","identity":"id_a"},{"id":"2","type":4,"name":"B","identity":"id_b"}]},"switchMain":{"fromId":"9","fromIdentity":"id_x","toId":"2","toIdentity":"id_b"}}
+        , .{});
+        var audit1 = Audit{ .a = a };
+        try std.testing.expectError(error.RevisionConflict, project(&audit1, old_gen, "applied", bad_from, Value.null, null));
+
+        const noop_sw = try std.json.parseFromSliceLeaky(Value, a,
+            \\{"catalog":{"nodes":[{"id":"1","type":4,"name":"A","identity":"id_a"},{"id":"2","type":4,"name":"B","identity":"id_b"}]},"switchMain":{"fromId":"1","fromIdentity":"id_a","toId":"1","toIdentity":"id_a"}}
+        , .{});
+        var audit2 = Audit{ .a = a };
+        try std.testing.expectError(error.InvalidSwitch, project(&audit2, old_gen, "applied", noop_sw, Value.null, null));
+    }
 }
