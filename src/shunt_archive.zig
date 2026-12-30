@@ -416,7 +416,7 @@ fn manualSelect(s: Store, in: Value, original: Archive, head: ?j.Head, w: *Write
         if (n != .object) continue;
         if (eq(try ctx.read(n, "id", ""), nid)) {
             ident = try ctx.read(n, "identity", "");
-            label = try ctx.read(n, "name", "");
+            label = try profile.sanitizeSingleLine(a, try ctx.read(n, "name", ""));
             found_node = true;
             break;
         }

@@ -85,6 +85,20 @@ pub fn singleLine(s: Text) bool {
     return std.mem.indexOfAny(u8, s, "\x00\r\n") == null;
 }
 
+pub fn sanitizeSingleLine(a: Allocator, s: Text) !Text {
+    if (singleLine(s)) return s;
+    var out = try std.ArrayList(u8).initCapacity(a, s.len);
+    for (s) |ch| {
+        if (ch == 0) continue;
+        if (ch == '\r' or ch == '\n') {
+            out.appendAssumeCapacity(' ');
+            continue;
+        }
+        out.appendAssumeCapacity(ch);
+    }
+    return std.mem.trim(u8, out.items, " \t");
+}
+
 // Match JS Number.isSafeInteger rather than silently truncating JSON floats.
 pub fn number(v: Value) ?i64 {
     switch (v) {
@@ -727,4 +741,14 @@ test "v2 reader distinguishes malformed and future input without emitting a fall
         try std.testing.expectEqual(case.status, result.status);
         try std.testing.expect(result.issue != null and result.profiles == null);
     }
+}
+
+test "sanitizeSingleLine preserves clean utf8 and strips control chars" {
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    const a = memory.allocator();
+    try std.testing.expectEqualStrings("🇭🇰 香港S01", try sanitizeSingleLine(a, "🇭🇰 香港S01"));
+    const cleaned = try sanitizeSingleLine(a, "🇭🇰 香港\r\nS01\x00\n");
+    try std.testing.expect(singleLine(cleaned));
+    try std.testing.expectEqualStrings("🇭🇰 香港  S01", cleaned);
 }
