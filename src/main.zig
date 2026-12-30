@@ -8,7 +8,7 @@ const shunt_hot = @import("shunt_hot.zig");
 const ip_address = @import("ip_address.zig");
 const dns_joint_classify = @import("dns_joint_classify.zig");
 
-const app_version = "0.1.89";
+const app_version = "0.1.90";
 const webtest_cache_gen_rev = "20261228_xray_flat_settings";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -7787,13 +7787,15 @@ fn isNumericNodeKey(key: []const u8) bool {
 }
 
 fn parseSkipdBody(body: []const u8) !SkipdBody {
-    const trimmed = std.mem.trimRight(u8, body, "\r\n");
+    const trimmed = std.mem.trimRight(u8, body, "\r\n\x00");
     const first_space = std.mem.indexOfScalar(u8, trimmed, ' ') orelse return error.InvalidSkipdBody;
     const second_space = std.mem.indexOfScalarPos(u8, trimmed, first_space + 1, ' ') orelse return error.InvalidSkipdBody;
+    const raw_value = trimmed[second_space + 1 ..];
+    const cstr_value = if (std.mem.indexOfScalar(u8, raw_value, 0)) |nul_idx| raw_value[0..nul_idx] else raw_value;
     return .{
         .command = trimmed[0..first_space],
         .key = trimmed[first_space + 1 .. second_space],
-        .value = trimmed[second_space + 1 ..],
+        .value = std.mem.trimRight(u8, cstr_value, "\r\n"),
     };
 }
 
@@ -8840,6 +8842,34 @@ test "parse skipd list body" {
     try std.testing.expect(std.mem.eql(u8, parsed.command, "list"));
     try std.testing.expect(std.mem.eql(u8, parsed.key, "fss_node_order"));
     try std.testing.expect(std.mem.eql(u8, parsed.value, "1,2,3"));
+}
+
+test "parse skipdbv2 nul-terminated bodies" {
+    // skipdbv2 overwrites trailing '\n' with '\0' without decrementing data_len,
+    // so every stored value carries a trailing NUL byte on the wire.
+    const get_schema = try parseSkipdBody("get fss_data_schema 2\x00");
+    try std.testing.expectEqualStrings("get", get_schema.command);
+    try std.testing.expectEqualStrings("fss_data_schema", get_schema.key);
+    try std.testing.expectEqualStrings("2", get_schema.value);
+
+    const list_node = try parseSkipdBody("list fss_node_1 eyJ0eXBlIjoxfQ==\x00");
+    try std.testing.expectEqualStrings("list", list_node.command);
+    try std.testing.expectEqualStrings("fss_node_1", list_node.key);
+    try std.testing.expectEqualStrings("eyJ0eXBlIjoxfQ==", list_node.value);
+
+    const empty_val = try parseSkipdBody("get fss_node_order \x00");
+    try std.testing.expectEqualStrings("get", empty_val.command);
+    try std.testing.expectEqualStrings("fss_node_order", empty_val.key);
+    try std.testing.expectEqualStrings("", empty_val.value);
+
+    const missing_val = try parseSkipdBody("get fss_data_schema none\n");
+    try std.testing.expectEqualStrings("none", missing_val.value);
+
+    const crlf_nul = try parseSkipdBody("get k val\r\n\x00");
+    try std.testing.expectEqualStrings("val", crlf_nul.value);
+
+    const embedded_nul = try parseSkipdBody("get k val\x00tail");
+    try std.testing.expectEqualStrings("val", embedded_nul.value);
 }
 
 test "TUIC endpoint cache handles legacy, native and pinned addresses" {
