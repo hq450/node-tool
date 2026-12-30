@@ -153,7 +153,9 @@ fn devicesFor(a: Allocator, db: Value, prior: acl.Report) ![]const Device {
     const devices = try a.alloc(Device, prior.rows.len);
     for (prior.rows, devices) |row, *device| {
         const mode = if (row.action_mode == 7) prior.shunt_ingress else row.action_mode;
-        const dev_name = try field(a, db, "name", row.index);
+        const name_key = try std.fmt.allocPrint(a, "ss_acl_name_{s}", .{row.index});
+        const raw_name = if (db.object.get(name_key)) |v| (if (v == .string) v.string else "") else "";
+        const dev_name = try profile.sanitizeSingleLine(a, raw_name);
         const members = try a.alloc(Member, 1);
         members[0] = .{
             .id = try std.mem.concat(a, u8, &.{ "m_", row.index }),
