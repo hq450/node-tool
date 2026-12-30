@@ -98,6 +98,10 @@ pub const Capabilities = struct {
     routerProxy: bool = false,
     // 0=off, 1=redirect LAN/VPN :53 to :1053 (default), 2=redirect LAN/VPN :53 to local :53 (dnsmasq/AGH)
     dnsHijack: u8 = 1,
+    // Transparent proxy sniffing destination override (false -> routeOnly=true on all ports).
+    sniffOverride: bool = true,
+    // Custom domains excluded from sniffing destination override (still routeOnly-routed).
+    sniffExclude: []const Text = &.{},
     dnsPlan: Text,
     dnsGroupsUsed: u32,
     dnsGroupsMax: u32,
@@ -120,6 +124,10 @@ pub const Capabilities = struct {
             const list = try required(v, field);
             if (list != .array) return error.InvalidContext;
             for (list.array.items) |s| if (s != .string or !profile.singleLine(s.string) or s.string.len == 0) return error.InvalidContext;
+        }
+        if (v.object.get("sniffExclude")) |list| {
+            if (list != .array or list.array.items.len > 1024) return error.InvalidContext;
+            for (list.array.items) |s| if (s != .string or !profile.singleLine(s.string) or s.string.len == 0 or s.string.len > 512) return error.InvalidContext;
         }
         return caps;
     }

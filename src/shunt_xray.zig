@@ -231,18 +231,110 @@ fn hasGeositeCn(domains: Texts) bool {
     return false;
 }
 
-// Non-standard TLS / push / IoT / voice endpoints that break if sniffed SNI
-// overrides the original destination IP under routeOnly=false.
-// Xray checks non-regexp entries against strings.ToLower(domain).
+// Non-standard TLS / push / IoT / voice / IM endpoints that break if sniffed SNI
+// overrides the original destination IP under routeOnly=false (even on Web/CDN ports).
+// Non-Web ports (995/993/465/587/5223/5228/8883/...) are preserved by Xray Patch 10,
+// and IPv6 / .cn domains are preserved by Patches 07 & 08.
+// Xray matches ExcludeForDomain against strings.ToLower(domain) and keeps ob.RouteTarget
+// on transparent dokodemo-door/tunnel inbounds so local Xray domain routing still works.
 const sniff_domains_excluded = [_]Text{
-    "courier.push.apple.com",
+    "domain:push.apple.com",
     "mijia cloud",
-    "dlg.io.mi.com",
-    "regexp:(?i)(^|.*\\.)oray\\.com$",
-    "regexp:(?i)(^|.*\\.)sunlogin\\.net$",
-    "regexp:(?i)(^|.*\\.)vivox\\.com$",
-    "regexp:(?i)(^|.*\\.)c2c\\.wechat\\.com$",
+    "full:dlg.io.mi.com",
+    "domain:oray.com",
+    "domain:sunlogin.net",
+    "domain:vivox.com",
+    "domain:c2c.wechat.com",
+    "domain:kakao.com",
 };
+
+fn trimDomainEdges(raw: Text) Text {
+    var s = std.mem.trim(u8, raw, " \t\r\n");
+    while (std.mem.startsWith(u8, s, "*.") or std.mem.startsWith(u8, s, "+.")) {
+        s = s[2..];
+    }
+    while (s.len > 0 and s[0] == '.') s = s[1..];
+    while (s.len > 0 and s[s.len - 1] == '.') s = s[0 .. s.len - 1];
+    return s;
+}
+
+fn isPlainDomainToken(s: Text) bool {
+    if (s.len == 0 or s.len > 253) return false;
+    var has_dot = false;
+    var label_len: usize = 0;
+    for (s) |c| {
+        if (c == '.') {
+            if (label_len == 0) return false;
+            has_dot = true;
+            label_len = 0;
+            continue;
+        }
+        const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '-' or c == '_';
+        if (!ok) return false;
+        label_len += 1;
+        if (label_len > 63) return false;
+    }
+    return has_dot and label_len > 0;
+}
+
+fn lowerDup(a: Allocator, s: Text) !Text {
+    const out = try a.alloc(u8, s.len);
+    for (s, 0..) |c, i| out[i] = std.ascii.toLower(c);
+    return out;
+}
+
+fn normalizeSniffExcludeEntry(a: Allocator, raw: Text) !?Text {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len == 0 or s[0] == '#') return null;
+    if (s.len >= 7 and std.ascii.eqlIgnoreCase(s[0..7], "regexp:")) {
+        const body = std.mem.trim(u8, s[7..], " \t");
+        if (body.len == 0) return null;
+        return try std.mem.concat(a, u8, &.{ "regexp:", body });
+    }
+    if (s.len >= 7 and std.ascii.eqlIgnoreCase(s[0..7], "domain:")) {
+        const body = trimDomainEdges(s[7..]);
+        if (body.len == 0) return null;
+        const low = try lowerDup(a, body);
+        return try std.mem.concat(a, u8, &.{ "domain:", low });
+    }
+    if (s.len >= 5 and std.ascii.eqlIgnoreCase(s[0..5], "full:")) {
+        const body = trimDomainEdges(s[5..]);
+        if (body.len == 0) return null;
+        const low = try lowerDup(a, body);
+        return try std.mem.concat(a, u8, &.{ "full:", low });
+    }
+    if (s.len >= 8 and std.ascii.eqlIgnoreCase(s[0..8], "keyword:")) {
+        const body = std.mem.trim(u8, s[8..], " \t");
+        if (body.len == 0) return null;
+        const low = try lowerDup(a, body);
+        return try std.mem.concat(a, u8, &.{ "keyword:", low });
+    }
+    const stripped = trimDomainEdges(s);
+    if (isPlainDomainToken(stripped)) {
+        const low = try lowerDup(a, stripped);
+        return try std.mem.concat(a, u8, &.{ "domain:", low });
+    }
+    return try lowerDup(a, s);
+}
+
+fn buildSniffExcluded(a: Allocator, custom: []const Text) ![]const Text {
+    var out: std.ArrayList(Text) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (sniff_domains_excluded) |entry| {
+        if (!seen.contains(entry)) {
+            try seen.put(a, entry, {});
+            try out.append(a, entry);
+        }
+    }
+    for (custom) |raw| {
+        const norm = (try normalizeSniffExcludeEntry(a, raw)) orelse continue;
+        if (!seen.contains(norm)) {
+            try seen.put(a, norm, {});
+            try out.append(a, norm);
+        }
+    }
+    return out.items;
+}
 
 fn inbounds(a: Allocator, p: *const Plan) ![]const Value {
     const rows = try a.alloc(Value, p.listeners.len + 2);
@@ -261,6 +353,7 @@ fn inbounds(a: Allocator, p: *const Plan) ![]const Value {
         .settings = .{ .address = "127.0.0.1" },
     });
     const uses_xray = p.mainMode == 7 or p.resources.xrayCards > 0 or p.activeGroups > 0;
+    const sniff_excluded = try buildSniffExcluded(a, p.capabilities.sniffExclude);
     for (p.listeners, rows[2..]) |l, *row| {
         if (!uses_xray) {
             if (!l.tcp or !eq(l.inboundTag, "redir-in") or l.port != 3333 or !eq(l.protocol, "current-core")) return error.InvalidRoute;
@@ -268,7 +361,7 @@ fn inbounds(a: Allocator, p: *const Plan) ![]const Value {
         const sniff_val = if (l.routeOnly)
             try valueOf(a, .{ .enabled = true, .routeOnly = true, .destOverride = .{ "http", "tls", "quic" } })
         else
-            try valueOf(a, .{ .enabled = true, .routeOnly = false, .destOverride = .{ "http", "tls", "quic" }, .domainsExcluded = &sniff_domains_excluded });
+            try valueOf(a, .{ .enabled = true, .routeOnly = false, .destOverride = .{ "http", "tls", "quic" }, .domainsExcluded = sniff_excluded });
         row.* = try valueOf(a, .{
             .tag = l.inboundTag,
             .port = l.port,
@@ -752,4 +845,31 @@ test "Builder inserts GFW .cn guard before geosite:cn direct rule on proxy-defau
     }
     try std.testing.expect(guard_idx != null and cn_idx != null and guard_idx.? + 1 == cn_idx.?);
     try std.testing.expect(!dev1_guard);
+}
+
+test "buildSniffExcluded normalizes, deduplicates and merges built-in and custom entries" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const custom = [_]Text{
+        "  # comment line ",
+        "*.Example.COM.",
+        "+.example.com",
+        "kakao.com",
+        "full:API.Test.Net.",
+        "keyword:CustomSNI",
+        "regexp:^chat[0-9]+\\.app\\.net$",
+        "Custom Device Name",
+    };
+    const merged = try buildSniffExcluded(a, &custom);
+    // 8 built-ins + 5 unique custom entries (example.com deduped, kakao.com already built-in)
+    try std.testing.expectEqual(@as(usize, sniff_domains_excluded.len + 5), merged.len);
+    try std.testing.expectEqualStrings("domain:push.apple.com", merged[0]);
+    try std.testing.expectEqualStrings("domain:kakao.com", merged[7]);
+    try std.testing.expectEqualStrings("domain:example.com", merged[8]);
+    try std.testing.expectEqualStrings("full:api.test.net", merged[9]);
+    try std.testing.expectEqualStrings("keyword:customsni", merged[10]);
+    try std.testing.expectEqualStrings("regexp:^chat[0-9]+\\.app\\.net$", merged[11]);
+    try std.testing.expectEqualStrings("custom device name", merged[12]);
 }

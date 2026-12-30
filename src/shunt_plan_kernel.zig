@@ -416,7 +416,7 @@ pub fn project(a: Allocator, input: Value, doc: Value, main: u8, caps: Capabilit
             .ipv4 = group.ipv4,
             .ipv6 = group.ipv6,
             .udp = uses_xray or v4.requiresUdpRoute or v6.requiresUdpRoute,
-            .routeOnly = false,
+            .routeOnly = !caps.sniffOverride,
             .followRedirect = uses_xray,
             .protocol = if (uses_xray) "dokodemo-door" else "current-core",
         };

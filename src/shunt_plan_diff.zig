@@ -174,7 +174,16 @@ const Projection = struct {
                 row.scope.inboundPort = e.port;
             }
         }
-        for (p.listeners) |l| try result.listeners.put(a, l.inboundTag, try auth.hash(a, .{ l.port, l.ipv4, l.ipv6, l.tcp, l.udp, l.protocol }));
+        for (p.listeners) |l| try result.listeners.put(a, l.inboundTag, try auth.hash(a, .{
+            l.port,
+            l.ipv4,
+            l.ipv6,
+            l.tcp,
+            l.udp,
+            l.protocol,
+            l.routeOnly,
+            if (l.routeOnly) @as([]const Text, &.{}) else p.capabilities.sniffExclude,
+        }));
         for (p.outbounds) |n| {
             const key = try auth.hash(a, .{
                 n.identity, n.protocol,                 n.configDigest, stamp.nodes.get(n.nodeId),
@@ -624,4 +633,61 @@ test "changing capabilities.dnsHijack is Tier 2 firewall-only hot-reload" {
         try std.testing.expect(!d.actions.routing);
         try std.testing.expect(!d.actions.setLayout);
     }
+}
+
+test "changing capabilities.sniffOverride or active sniffExclude triggers Tier 4 listener rebuild" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tpl =
+        \\{{
+        \\  "mainMode": 7, "mainId": "1", "rulesetRev": "r1", "proxyIpv6": false,
+        \\  "capabilities": {{"arch":"aarch64","isLite":false,"ipv6Ready":false,"ipv6Deferred":false,"xtMacV4":true,"xtMacV6":false,"ipsetV6":false,"sniffOverride":{s},"sniffExclude":{s},"dnsPlan":"chinadns-ng","dnsGroupsUsed":2,"dnsGroupsMax":20,"supportedSidecars":["tuic","anytls","ssr"],"unsupportedProtocols":[]}},
+        \\  "presets": [],
+        \\  "nodes": [{{"id":"1","type":4,"name":"HK 01","group":"airportA","identity":"id_1"}}],
+        \\  "profiles": {{
+        \\    "version": 2, "rev": 1, "updated_at": 1,
+        \\    "default_acl_mode": "follow",
+        \\    "default_gate": {{"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":true,"quic_block":true}},
+        \\    "devices": [],
+        \\    "remaining_xray": {{
+        \\      "rules": [], "default_target": {{"kind":"main"}}, "outbound_order": ["main"], "global_ack": false, "global_ack_digest": ""
+        \\    }}
+        \\  }}
+        \\}}
+    ;
+    const raw_on_empty = try std.fmt.allocPrint(a, tpl, .{ "true", "[]" });
+    const raw_on_custom = try std.fmt.allocPrint(a, tpl, .{ "true", "[\"example.com\"]" });
+    const raw_off_empty = try std.fmt.allocPrint(a, tpl, .{ "false", "[]" });
+    const raw_off_custom = try std.fmt.allocPrint(a, tpl, .{ "false", "[\"example.com\"]" });
+
+    const s_on_e = try std.json.parseFromSliceLeaky(Value, a, raw_on_empty, .{});
+    const s_on_c = try std.json.parseFromSliceLeaky(Value, a, raw_on_custom, .{});
+    const s_off_e = try std.json.parseFromSliceLeaky(Value, a, raw_off_empty, .{});
+    const s_off_c = try std.json.parseFromSliceLeaky(Value, a, raw_off_custom, .{});
+
+    const c_on_e = switch (try compiled.build(a, s_on_e)) { .compiled => |c| c, .failure => return error.TestUnexpectedResult };
+    const c_on_c = switch (try compiled.build(a, s_on_c)) { .compiled => |c| c, .failure => return error.TestUnexpectedResult };
+    const c_off_e = switch (try compiled.build(a, s_off_e)) { .compiled => |c| c, .failure => return error.TestUnexpectedResult };
+    const c_off_c = switch (try compiled.build(a, s_off_c)) { .compiled => |c| c, .failure => return error.TestUnexpectedResult };
+
+    try std.testing.expect(!c_on_e.plan.listeners[0].routeOnly);
+    try std.testing.expect(c_off_e.plan.listeners[0].routeOnly);
+
+    const st_on_e = try auth.stamp(a, s_on_e, &c_on_e);
+    const st_on_c = try auth.stamp(a, s_on_c, &c_on_c);
+    const st_off_e = try auth.stamp(a, s_off_e, &c_off_e);
+    const st_off_c = try auth.stamp(a, s_off_c, &c_off_c);
+
+    const d_toggle = try compare(a, &c_on_e, &c_off_e, st_on_e, st_off_e);
+    try std.testing.expectEqual(@as(u8, 4), d_toggle.tier);
+    try std.testing.expect(d_toggle.actions.listeners);
+
+    const d_excl_on = try compare(a, &c_on_e, &c_on_c, st_on_e, st_on_c);
+    try std.testing.expectEqual(@as(u8, 4), d_excl_on.tier);
+    try std.testing.expect(d_excl_on.actions.listeners);
+
+    const d_excl_off = try compare(a, &c_off_e, &c_off_c, st_off_e, st_off_c);
+    try std.testing.expectEqual(@as(u8, 0), d_excl_off.tier);
+    try std.testing.expect(!d_excl_off.actions.listeners);
 }

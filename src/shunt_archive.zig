@@ -267,6 +267,14 @@ fn portableContext(s: Store, ref: j.Ref) !Value {
         if (c == .object) c.object.get("dnsHijack") else null
     else
         null;
+    const so_val: ?Value = if (snap.object.get("capabilities")) |c|
+        if (c == .object) c.object.get("sniffOverride") else null
+    else
+        null;
+    const se_val: ?Value = if (snap.object.get("capabilities")) |c|
+        if (c == .object) c.object.get("sniffExclude") else null
+    else
+        null;
     return value(s.a, .{
         .mainId = main,
         .identity = identity,
@@ -274,6 +282,8 @@ fn portableContext(s: Store, ref: j.Ref) !Value {
         .proxyIpv6 = try required(snap, "proxyIpv6"),
         .routerProxy = rp_val,
         .dnsHijack = dh_val,
+        .sniffOverride = so_val,
+        .sniffExclude = se_val,
         .xrayLists = snap.object.get("xrayLists"),
         .options = try required(gen, "options"),
     });
@@ -304,6 +314,21 @@ fn restoreGeneration(s: Store, host: Value, context: Value, doc: Value, custom: 
         if (mode > 2) return error.InvalidCandidate;
         if (snap.object.getPtr("capabilities")) |caps_ptr| {
             if (caps_ptr.* == .object) try caps_ptr.object.put("dnsHijack", .{ .integer = @intCast(mode) });
+        }
+    };
+    if (context.object.get("sniffOverride")) |v| if (v != .null) {
+        if (v != .bool) return error.InvalidCandidate;
+        if (snap.object.getPtr("capabilities")) |caps_ptr| {
+            if (caps_ptr.* == .object) try caps_ptr.object.put("sniffOverride", v);
+        }
+    };
+    if (context.object.get("sniffExclude")) |v| if (v != .null) {
+        if (v != .array or v.array.items.len > 1024) return error.InvalidCandidate;
+        for (v.array.items) |item| {
+            if (item != .string or !profile.singleLine(item.string) or item.string.len == 0 or item.string.len > 512) return error.InvalidCandidate;
+        }
+        if (snap.object.getPtr("capabilities")) |caps_ptr| {
+            if (caps_ptr.* == .object) try caps_ptr.object.put("sniffExclude", v);
         }
     };
     if (context.object.get("xrayLists")) |v| if (v != .null) {
