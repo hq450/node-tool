@@ -8,7 +8,7 @@ const shunt_hot = @import("shunt_hot.zig");
 const ip_address = @import("ip_address.zig");
 const dns_joint_classify = @import("dns_joint_classify.zig");
 
-const app_version = "0.1.97";
+const app_version = "0.1.98";
 const webtest_cache_gen_rev = "20261228_xray_flat_settings";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -3137,6 +3137,26 @@ fn wrapUserOutboundJsonAlloc(allocator: std.mem.Allocator, user_json: []const u8
             if (outbound_obj.getPtr("settings")) |settings_ptr| {
                 if (settings_ptr.* == .object) {
                     try jsonPutString(arena, &settings_ptr.object, "address", target_addr);
+                }
+            }
+        } else if (std.mem.eql(u8, protocol, "wireguard")) {
+            if (outbound_obj.getPtr("settings")) |settings_ptr| {
+                if (settings_ptr.* == .object) {
+                    if (settings_ptr.object.getPtr("peers")) |peers_ptr| {
+                        if (peers_ptr.* == .array and peers_ptr.array.items.len > 0 and peers_ptr.array.items[0] == .object) {
+                            const peer_obj = &peers_ptr.array.items[0].object;
+                            const old_ep = jsonScalarToText(arena, peer_obj.get("endpoint"));
+                            const hp = splitHostPortSlice(old_ep);
+                            if (hp.port.len > 0) {
+                                const trimmed_target = std.mem.trim(u8, target_addr, "[]");
+                                const next_ep = if (std.mem.indexOfScalar(u8, trimmed_target, ':') != null)
+                                    try std.fmt.allocPrint(arena, "[{s}]:{s}", .{ trimmed_target, hp.port })
+                                else
+                                    try std.fmt.allocPrint(arena, "{s}:{s}", .{ trimmed_target, hp.port });
+                                try jsonPutString(arena, peer_obj, "endpoint", next_ep);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -7933,6 +7953,7 @@ fn protocolInfo(type_id: []const u8, xray_prot: []const u8) struct { short: []co
     if (std.mem.eql(u8, type_id, "3")) return .{ .short = "vmess", .label = "VMess" };
     if (std.mem.eql(u8, type_id, "4")) {
         if (std.ascii.eqlIgnoreCase(xray_prot, "vmess")) return .{ .short = "vmess", .label = "VMess" };
+        if (std.ascii.eqlIgnoreCase(xray_prot, "wireguard")) return .{ .short = "wireguard", .label = "WireGuard" };
         if (std.ascii.eqlIgnoreCase(xray_prot, "vless") or xray_prot.len == 0) return .{ .short = "vless", .label = "VLESS" };
         return .{ .short = "xray", .label = "Xray" };
     }
@@ -11885,6 +11906,86 @@ test "mieru native outbound generation, endpoint extraction, and chain eligibili
     try std.testing.expectEqualStrings("MULTIPLEXING_HIGH", settings.get("multiplexing").?.string);
     try std.testing.expectEqualStrings("HANDSHAKE_NO_WAIT", settings.get("handshakeMode").?.string);
     try std.testing.expectEqual(@as(i64, 1400), settings.get("mtu").?.integer);
+}
+
+test "wireguard xray json outbound generation, endpoint extraction, and chain eligibility" {
+    const a = std.testing.allocator;
+    const wg_raw_json =
+        \\{"outbounds":[{"protocol":"wireguard","settings":{"secretKey":"c2VjcmV0a2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM=","address":["10.66.66.2/32","fd42:42:42::2/128"],"peers":[{"publicKey":"cHVibGlja2V5MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM=","endpoint":"wg.example.com:51820","allowedIPs":["0.0.0.0/0","::/0"],"keepAlive":25}],"mtu":1280,"reserved":[12,34,56],"remoteDNS":["1.1.1.1"]}}]}
+    ;
+    const wg_b64_len = std.base64.standard.Encoder.calcSize(wg_raw_json.len);
+    const wg_b64 = try a.alloc(u8, wg_b64_len);
+    defer a.free(wg_b64);
+    _ = std.base64.standard.Encoder.encode(wg_b64, wg_raw_json);
+    const node_json = try std.fmt.allocPrint(
+        a,
+        "{{\"_id\":\"55\",\"type\":\"4\",\"name\":\"LA-WG\",\"xray_prot\":\"wireguard\",\"xray_use_json\":\"1\",\"server\":\"wg.example.com\",\"port\":\"51820\",\"xray_json\":\"{s}\"}}",
+        .{wg_b64},
+    );
+    defer a.free(node_json);
+
+    var node = try parseNodeRecordFromRawJson(a, node_json);
+    defer node.deinit(a);
+    try std.testing.expectEqualStrings("wireguard", node.protocol);
+    try std.testing.expectEqualStrings("WireGuard", node.protocol_label);
+    try std.testing.expectEqualStrings("wg.example.com", node.server);
+    try std.testing.expectEqualStrings("51820", node.port);
+    try std.testing.expect(isWebtestXrayLike(node));
+    try std.testing.expect(isShuntRuntimeSupported(node));
+    try std.testing.expect(isChainRelayTypeAllowed(node, true));
+    try std.testing.expect(isChainLandingTypeAllowed(node));
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Verify endpoint IP replacement preserves port and brackets IPv6
+    const wrapped_v4 = (try wrapUserOutboundJsonAlloc(a, wg_raw_json, "23.106.155.137", "proxy55")).?;
+    defer a.free(wrapped_v4);
+    try std.testing.expect(std.mem.indexOf(u8, wrapped_v4, "\"endpoint\":\"23.106.155.137:51820\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wrapped_v4, "\"reserved\":[12,34,56]") != null);
+
+    const wrapped_v6 = (try wrapUserOutboundJsonAlloc(a, wg_raw_json, "2001:db8::1", "proxy55")).?;
+    defer a.free(wrapped_v6);
+    try std.testing.expect(std.mem.indexOf(u8, wrapped_v6, "\"endpoint\":\"[2001:db8::1]:51820\"") != null);
+
+    // Verify native webtest & chain-landing build
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(root_path);
+    const node_dir = try std.fmt.allocPrint(a, "{s}/nodes", .{root_path});
+    defer a.free(node_dir);
+    const meta_dir = try std.fmt.allocPrint(a, "{s}/meta", .{root_path});
+    defer a.free(meta_dir);
+    try std.fs.cwd().makePath(node_dir);
+    try std.fs.cwd().makePath(meta_dir);
+
+    var relay = try parseNodeRecordFromRawJson(a,
+        \\{"_id":"10","type":"0","name":"Relay-SS","server":"1.2.3.4","port":"8388","method":"aes-256-gcm","password":"secret"}
+    );
+    defer relay.deinit(a);
+    var chain = try parseNodeRecordFromRawJson(a,
+        \\{"_id":"60","type":"10","name":"Chain-WG","chain_relay_id":"10","chain_landing_id":"55"}
+    );
+    defer chain.deinit(a);
+
+    const runtime_cfg = WebtestRuntimeConfig{
+        .linux_ver = @constCast("515"),
+        .resolv_mode = @constCast("0"),
+        .resolver = @constCast(""),
+    };
+    const all_nodes = [_]NodeRecord{ relay, node, chain };
+    var ports = std.StringHashMap(u16).init(a);
+    defer ports.deinit();
+    try std.testing.expect(try buildWebtestChainNative(a, chain, &all_nodes, node_dir, meta_dir, runtime_cfg, &ports));
+
+    const chain_out_path = try std.fmt.allocPrint(a, "{s}/60_outbounds.json", .{node_dir});
+    defer a.free(chain_out_path);
+    const chain_bytes = try std.fs.cwd().readFileAlloc(arena, chain_out_path, 65536);
+    try std.testing.expect(std.mem.indexOf(u8, chain_bytes, "\"protocol\": \"wireguard\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, chain_bytes, "\"dialerProxy\": \"proxy10\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, chain_bytes, "\"remoteDNS\"") != null);
 }
 
 test {
