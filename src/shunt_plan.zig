@@ -148,20 +148,97 @@ fn checkRefs(report: resolver.Report, log: *ctx.Log) !void {
     }
 }
 
-fn listsDigest(a: Allocator, raw: ?Value) !Text {
-    const lists = raw orelse return "";
-    if (lists != .object or lists.object.count() != 4) return error.InvalidLists;
-    for ([_]Text{ "whiteDomains", "whiteCidrs", "blackDomains", "blackCidrs" }) |key| {
-        const items = lists.object.get(key) orelse return error.InvalidLists;
-        if (items != .array or items.array.items.len > 65536) return error.InvalidLists;
-        for (items.array.items) |v| {
-            if (v != .string or !fields.validListItem(v.string, std.mem.endsWith(u8, key, "Domains"))) return error.InvalidLists;
+fn sanitizeListPreview(a: Allocator, s: Text) !Text {
+    const max_bytes: usize = 64;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    var truncated = false;
+    while (i < s.len) {
+        const ch = s[i];
+        if (ch < 0x20 or ch == 0x7f) {
+            if (out.items.len + 1 > max_bytes) {
+                truncated = true;
+                break;
+            }
+            try out.append(a, ' ');
+            i += 1;
+            continue;
         }
+        const seq_len = std.unicode.utf8ByteSequenceLength(ch) catch 1;
+        if (i + seq_len > s.len or !std.unicode.utf8ValidateSlice(s[i .. i + seq_len])) {
+            if (out.items.len + 1 > max_bytes) {
+                truncated = true;
+                break;
+            }
+            try out.append(a, '?');
+            i += 1;
+            continue;
+        }
+        if (out.items.len + seq_len > max_bytes) {
+            truncated = true;
+            break;
+        }
+        try out.appendSlice(a, s[i .. i + seq_len]);
+        i += seq_len;
+    }
+    if (truncated) try out.appendSlice(a, "...");
+    return out.toOwnedSlice(a);
+}
+
+fn validateXrayLists(a: Allocator, raw: ?Value) !?profile.Result {
+    const lists = raw orelse return null;
+    if (lists != .object or lists.object.count() != 4) {
+        return profile.Result.failure(.corrupted, "invalid_lists", "【黑白名单】结构不完整（需包含域名/IP 黑白名单 4 项）。");
+    }
+    const specs = [_]struct { key: Text, label: Text, domain: bool }{
+        .{ .key = "whiteDomains", .label = "域名白名单", .domain = true },
+        .{ .key = "whiteCidrs", .label = "IP/CIDR 白名单", .domain = false },
+        .{ .key = "blackDomains", .label = "域名黑名单", .domain = true },
+        .{ .key = "blackCidrs", .label = "IP/CIDR 黑名单", .domain = false },
+    };
+    for (specs) |spec| {
+        const items = lists.object.get(spec.key) orelse {
+            const path = try std.fmt.allocPrint(a, "xrayLists.{s}", .{spec.key});
+            const msg = try std.fmt.allocPrint(a, "【黑白名单】缺少「{s}」字段。", .{spec.label});
+            return .{ .status = .corrupted, .issue = .{ .path = path, .code = "invalid_lists", .message = msg } };
+        };
+        if (items != .array) {
+            const path = try std.fmt.allocPrint(a, "xrayLists.{s}", .{spec.key});
+            const msg = try std.fmt.allocPrint(a, "【黑白名单】「{s}」格式无效（必须为列表）。", .{spec.label});
+            return .{ .status = .corrupted, .issue = .{ .path = path, .code = "invalid_lists", .message = msg } };
+        }
+        if (items.array.items.len > 65536) {
+            const path = try std.fmt.allocPrint(a, "xrayLists.{s}", .{spec.key});
+            const msg = try std.fmt.allocPrint(a, "【黑白名单】「{s}」条目数超过上限（65536）。", .{spec.label});
+            return .{ .status = .corrupted, .issue = .{ .path = path, .code = "invalid_lists", .message = msg } };
+        }
+        for (items.array.items, 0..) |v, idx| {
+            if (v != .string) {
+                const path = try std.fmt.allocPrint(a, "xrayLists.{s}[{d}]", .{ spec.key, idx });
+                const msg = try std.fmt.allocPrint(a, "【黑白名单】{s} 第 {d} 项类型无效（必须为文本）。", .{ spec.label, idx + 1 });
+                return .{ .status = .corrupted, .issue = .{ .path = path, .code = "invalid_lists", .message = msg } };
+            }
+            if (!fields.validListItem(v.string, spec.domain)) {
+                const path = try std.fmt.allocPrint(a, "xrayLists.{s}[{d}]", .{ spec.key, idx });
+                const preview = try sanitizeListPreview(a, v.string);
+                const msg = try std.fmt.allocPrint(a, "【黑白名单】{s} 第 {d} 项「{s}」格式无效。", .{ spec.label, idx + 1, preview });
+                return .{ .status = .corrupted, .issue = .{ .path = path, .code = "invalid_lists", .message = msg } };
+            }
+        }
+    }
+    return null;
+}
+
+fn listsDigest(a: Allocator, raw: ?Value, list_failure: *?profile.Result) !Text {
+    const lists = raw orelse return "";
+    if (try validateXrayLists(a, lists)) |failure| {
+        list_failure.* = failure;
+        return error.InvalidLists;
     }
     return migration.canonicalDigest(a, lists);
 }
 
-fn compilePlan(a: Allocator, input: Value, doc: Value) !Plan {
+fn compilePlan(a: Allocator, input: Value, doc: Value, list_failure: *?profile.Result) !Plan {
     const keys = [_]Text{
         "profiles",    "nodes",     "mainId",       "mainMode", "sourceNodes",   "presets", "customPresets", "rulesetRev",
         "catalogRev",  "proxyIpv6", "capabilities", "limits",   "occupiedPorts", "slots",   "xrayLists",
@@ -266,7 +343,7 @@ fn compilePlan(a: Allocator, input: Value, doc: Value) !Plan {
         .proxyIpv6 = ipv6.bool,
         .routerProxy = router_proxy,
         .dnsHijack = caps.dnsHijack,
-        .xrayListsDigest = try listsDigest(a, input.object.get("xrayLists")),
+        .xrayListsDigest = try listsDigest(a, input.object.get("xrayLists"), list_failure),
         .defaultAclMode = doc.object.get("default_acl_mode").?,
         .capabilities = caps,
         .devices = k.devices,
@@ -310,7 +387,14 @@ pub const Build = union(enum) { failure: profile.Result, compiled: Compiled };
 pub fn build(a: Allocator, input: Value) !Build {
     const checked = try profile.validateValue(a, try ctx.required(input, "profiles"));
     const doc = checked.profiles orelse return .{ .failure = checked };
-    return .{ .compiled = .{ .document = doc, .plan = try compilePlan(a, input, doc), .xray_lists = input.object.get("xrayLists") } };
+    var list_failure: ?profile.Result = null;
+    const compiled_plan = compilePlan(a, input, doc, &list_failure) catch |err| {
+        if (err == error.InvalidLists) {
+            if (list_failure) |failure| return .{ .failure = failure };
+        }
+        return err;
+    };
+    return .{ .compiled = .{ .document = doc, .plan = compiled_plan, .xray_lists = input.object.get("xrayLists") } };
 }
 
 pub fn run(a: Allocator, input: Value, output: *std.Io.Writer) !bool {
@@ -378,6 +462,40 @@ test "capabilities.dnsHijack parses 0/1/2 cleanly and rejects out-of-range value
     const bad = try std.fmt.allocPrint(a, tpl, .{@as(u8, 3)});
     const bad_val = try std.json.parseFromSliceLeaky(Value, a, bad, .{});
     try std.testing.expectError(error.InvalidContext, ctx.Capabilities.parse(a, bad_val));
+}
+
+test "validateXrayLists reports exact list name, index and offending token" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const ok_raw =
+        \\{"whiteDomains":["example.com","full:api.example.com"],"whiteCidrs":["1.1.1.1","2001:db8::/32"],"blackDomains":["google.com"],"blackCidrs":["8.8.8.0/24"]}
+    ;
+    const ok_val = try std.json.parseFromSliceLeaky(Value, a, ok_raw, .{});
+    try std.testing.expect((try validateXrayLists(a, ok_val)) == null);
+
+    const bad_dom_raw =
+        \\{"whiteDomains":["good.example.com","*.example.com*"],"whiteCidrs":[],"blackDomains":[],"blackCidrs":[]}
+    ;
+    const bad_dom_val = try std.json.parseFromSliceLeaky(Value, a, bad_dom_raw, .{});
+    const dom_res = (try validateXrayLists(a, bad_dom_val)).?;
+    try std.testing.expectEqual(profile.Status.corrupted, dom_res.status);
+    try std.testing.expectEqualStrings("invalid_lists", dom_res.issue.?.code);
+    try std.testing.expectEqualStrings("xrayLists.whiteDomains[1]", dom_res.issue.?.path);
+    try std.testing.expect(std.mem.indexOf(u8, dom_res.issue.?.message, "域名白名单") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dom_res.issue.?.message, "第 2 项") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dom_res.issue.?.message, "*.example.com*") != null);
+
+    const bad_ip_raw =
+        \\{"whiteDomains":[],"whiteCidrs":[],"blackDomains":[],"blackCidrs":["0.0.0.0/0"]}
+    ;
+    const bad_ip_val = try std.json.parseFromSliceLeaky(Value, a, bad_ip_raw, .{});
+    const ip_res = (try validateXrayLists(a, bad_ip_val)).?;
+    try std.testing.expectEqualStrings("invalid_lists", ip_res.issue.?.code);
+    try std.testing.expectEqualStrings("xrayLists.blackCidrs[0]", ip_res.issue.?.path);
+    try std.testing.expect(std.mem.indexOf(u8, ip_res.issue.?.message, "IP/CIDR 黑名单") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ip_res.issue.?.message, "0.0.0.0/0") != null);
 }
 
 test {
