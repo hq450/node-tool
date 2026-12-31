@@ -184,6 +184,15 @@ const Projection = struct {
             l.routeOnly,
             if (l.routeOnly) @as([]const Text, &.{}) else p.capabilities.sniffExclude,
         }));
+        if (p.localSocks.enabled) {
+            try result.listeners.put(a, "local-socks-in", try auth.hash(a, .{
+                p.localSocks.port,
+                p.localSocks.scope,
+                p.localSocks.ipv6,
+                p.capabilities.localSocks.user,
+                p.capabilities.localSocks.pass,
+            }));
+        }
         for (p.outbounds) |n| {
             const key = try auth.hash(a, .{
                 n.identity, n.protocol,                 n.configDigest, stamp.nodes.get(n.nodeId),
@@ -417,9 +426,9 @@ pub fn compare(a: Allocator, running: *const compiled.Compiled, candidate: *cons
         .chains = !sameMap(l.chains, r.chains),
         .dnsPolicy = !eq(left.capabilities.dnsPlan, right.capabilities.dnsPlan) or left.dnsFilterAAAA != right.dnsFilterAAAA,
         .demandPool = !sameMap(l.dynamic, r.dynamic) or !sameMap(l.fixed, r.fixed),
-        .routing = !sameMap(l.trees, r.trees) or !eq(l.balancersSig, r.balancersSig) or !eq(l.manualOverridesSig, r.manualOverridesSig) or !eq(l.observatorySig, r.observatorySig) or !eq(left.mainOutboundTag, right.mainOutboundTag),
+        .routing = !sameMap(l.trees, r.trees) or !eq(l.balancersSig, r.balancersSig) or !eq(l.manualOverridesSig, r.manualOverridesSig) or !eq(l.observatorySig, r.observatorySig) or !eq(left.mainOutboundTag, right.mainOutboundTag) or (left.localSocks.enabled and right.localSocks.enabled and !eq(left.localSocks.mode, right.localSocks.mode)),
         .staticSets = !sameMap(l.fixed, r.fixed),
-        .firewall = left.routerProxy != right.routerProxy or left.dnsHijack != right.dnsHijack,
+        .firewall = left.routerProxy != right.routerProxy or left.dnsHijack != right.dnsHijack or left.localSocks.enabled != right.localSocks.enabled or (right.localSocks.enabled and (left.localSocks.port != right.localSocks.port or !eq(left.localSocks.scope, right.localSocks.scope) or left.localSocks.ipv6 != right.localSocks.ipv6)),
         .dns = !sameMap(l.dynamic, r.dynamic) or !sameMap(l.ordinary, r.ordinary) or !sameMap(l.regular, r.regular) or
             !eq(left.capabilities.dnsPlan, right.capabilities.dnsPlan) or left.dnsFilterAAAA != right.dnsFilterAAAA or
             left.routing.dns.filterOnDemandAAAA != right.routing.dns.filterOnDemandAAAA or
@@ -690,4 +699,58 @@ test "changing capabilities.sniffOverride or active sniffExclude triggers Tier 4
     const d_excl_off = try compare(a, &c_off_e, &c_off_c, st_off_e, st_off_c);
     try std.testing.expectEqual(@as(u8, 0), d_excl_off.tier);
     try std.testing.expect(!d_excl_off.actions.listeners);
+}
+
+test "localSocks mode toggle is Tier 1 routing while port, scope, auth, or enable changes trigger Tier 4" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tpl =
+        \\{{
+        \\  "mainMode": 7, "mainId": "1", "rulesetRev": "r1", "proxyIpv6": false,
+        \\  "capabilities": {{"arch":"aarch64","isLite":false,"ipv6Ready":false,"ipv6Deferred":false,"xtMacV4":true,"xtMacV6":false,"ipsetV6":false,"ip6tables":true,"localSocks":{s},"dnsPlan":"chinadns-ng","dnsGroupsUsed":2,"dnsGroupsMax":20,"supportedSidecars":["tuic","anytls","ssr"],"unsupportedProtocols":[]}},
+        \\  "presets": [],
+        \\  "nodes": [{{"id":"1","type":4,"name":"HK 01","group":"airportA","identity":"id_1"}}],
+        \\  "profiles": {{
+        \\    "version": 2, "rev": 1, "updated_at": 1,
+        \\    "default_acl_mode": "follow",
+        \\    "default_gate": {{"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":true,"quic_block":true}},
+        \\    "devices": [],
+        \\    "remaining_xray": {{
+        \\      "rules": [], "default_target": {{"kind":"main"}}, "outbound_order": ["main"], "global_ack": false, "global_ack_digest": ""
+        \\    }}
+        \\  }}
+        \\}}
+    ;
+    const raw_off = try std.fmt.allocPrint(a, tpl, .{"{\"enabled\":false}"});
+    const raw_lan_proxy = try std.fmt.allocPrint(a, tpl, .{"{\"enabled\":true,\"port\":10808,\"scope\":\"lan\",\"mode\":\"proxy\"}"});
+    const raw_lan_direct = try std.fmt.allocPrint(a, tpl, .{"{\"enabled\":true,\"port\":10808,\"scope\":\"lan\",\"mode\":\"direct\"}"});
+    const raw_wan_direct = try std.fmt.allocPrint(a, tpl, .{"{\"enabled\":true,\"port\":10808,\"scope\":\"wan\",\"mode\":\"direct\",\"user\":\"u\",\"pass\":\"p\"}"});
+
+    const s_off = try std.json.parseFromSliceLeaky(Value, a, raw_off, .{});
+    const s_lp = try std.json.parseFromSliceLeaky(Value, a, raw_lan_proxy, .{});
+    const s_ld = try std.json.parseFromSliceLeaky(Value, a, raw_lan_direct, .{});
+    const s_wd = try std.json.parseFromSliceLeaky(Value, a, raw_wan_direct, .{});
+
+    const c_off = switch (try compiled.build(a, s_off)) { .compiled => |c| c, .failure => return error.TestUnexpectedResult };
+    const c_lp = switch (try compiled.build(a, s_lp)) { .compiled => |c| c, .failure => return error.TestUnexpectedResult };
+    const c_ld = switch (try compiled.build(a, s_ld)) { .compiled => |c| c, .failure => return error.TestUnexpectedResult };
+    const c_wd = switch (try compiled.build(a, s_wd)) { .compiled => |c| c, .failure => return error.TestUnexpectedResult };
+
+    const st_off = try auth.stamp(a, s_off, &c_off);
+    const st_lp = try auth.stamp(a, s_lp, &c_lp);
+    const st_ld = try auth.stamp(a, s_ld, &c_ld);
+    const st_wd = try auth.stamp(a, s_wd, &c_wd);
+
+    const d_en = try compare(a, &c_off, &c_lp, st_off, st_lp);
+    try std.testing.expectEqual(@as(u8, 4), d_en.tier);
+    try std.testing.expect(d_en.actions.listeners and d_en.actions.firewall);
+
+    const d_mode = try compare(a, &c_lp, &c_ld, st_lp, st_ld);
+    try std.testing.expectEqual(@as(u8, 1), d_mode.tier);
+    try std.testing.expect(d_mode.actions.routing and !d_mode.actions.listeners and !d_mode.actions.firewall);
+
+    const d_scope = try compare(a, &c_ld, &c_wd, st_ld, st_wd);
+    try std.testing.expectEqual(@as(u8, 4), d_scope.tier);
+    try std.testing.expect(d_scope.actions.listeners and d_scope.actions.firewall);
 }

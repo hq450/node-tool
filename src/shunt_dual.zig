@@ -4,6 +4,7 @@ const std = @import("std");
 const ctx = @import("shunt_plan_context.zig");
 const fields = @import("shunt_fields.zig");
 const kernel = @import("shunt_plan_kernel.zig");
+const planner = @import("shunt_plan.zig");
 const profile = @import("shunt_profile.zig");
 const files = @import("shunt_migration_files.zig");
 const xray = @import("shunt_xray.zig");
@@ -143,7 +144,9 @@ const Policy = struct {
 
 // Trusted client-side LAN bridge and VPN/mesh server interfaces allowed to enter
 // transparent proxy and DNS hijack. WAN interfaces (ppp0, eth*, wgc*, tun1*, etc.)
-// never match this list and return untouched.
+// must never match this list. Because iptables prefix "et+" (EasyTier) also
+// matches Ethernet WAN ports ("eth0", "eth4", ...), every chain iterating
+// trusted_ifaces MUST guard "-i eth+" before the loop.
 const trusted_ifaces = [_]Text{
     "br+",
     "tailscale+",
@@ -198,7 +201,27 @@ fn managedSetName(a: Allocator, logical: Text, six: bool, slot: u8) !Text {
     return fmt(a, "fss_{s}{s}_{c}", .{ label, if (six) @as(Text, "6") else "", slot });
 }
 
-fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, id: Text, six: bool, ports: []const u16) !Family {
+fn appendLocalSocksGuard(a: Allocator, protect: *Table, ls: planner.ResolvedLocalSocks, six: bool) !void {
+    if (!ls.enabled or ls.port == 0) return;
+    if (six and !ls.ipv6) return;
+    const chain_name: Text = if (six) "SHADOWSOCKS6_LSOCKS_IN" else "SHADOWSOCKS_LSOCKS_IN";
+    try protect.chain(chain_name);
+    if (eq(ls.scope, "wan")) {
+        try protect.rule(chain_name, "-j ACCEPT", false);
+    } else {
+        try protect.rule(chain_name, "-i lo -j ACCEPT", false);
+        try protect.rule(chain_name, "-i eth+ -j DROP", false);
+        for (trusted_ifaces) |dev| {
+            try protect.rule(chain_name, try fmt(a, "-i {s} -j ACCEPT", .{dev}), false);
+        }
+        try protect.rule(chain_name, "-j DROP", false);
+    }
+    for ([_]Text{ "tcp", "udp" }) |proto| {
+        try protect.rule("INPUT", try fmt(a, "-p {s} --dport {d} -j {s}", .{ proto, ls.port, chain_name }), true);
+    }
+}
+
+fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, id: Text, six: bool, ports: []const u16, local_socks: planner.ResolvedLocalSocks) !Family {
     const family: Text = if (six) "6" else "4";
     const ss_root: Text = if (six) "SHADOWSOCKS6" else "SHADOWSOCKS";
     const slot = id[id.len - 1];
@@ -225,6 +248,9 @@ fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, id: Text, s
     try n.chain(acl);
     try m.chain(acl);
     try f.chain(acl);
+    try n.rule(ss_root, "-i eth+ -j RETURN", false);
+    try m.rule(ss_root, "-i eth+ -j RETURN", false);
+    try f.rule(ss_root, "-i eth+ -j RETURN", false);
     for (trusted_ifaces) |dev| {
         const gate_rule = try fmt(a, "-i {s} -g {s}", .{ dev, acl });
         try n.rule(ss_root, gate_rule, false);
@@ -263,11 +289,13 @@ fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, id: Text, s
     if (plan.requiresUdpRoute) {
         const udp_in = try fmt(a, "{s}_UDP", .{ss_root});
         try f.chain(udp_in);
+        try f.rule(udp_in, "-i eth+ -j RETURN", false);
         for (trusted_ifaces) |dev| {
             try f.rule(udp_in, try fmt(a, "-i {s} -j ACCEPT", .{dev}), false);
         }
         try f.rule("INPUT", try fmt(a, "-p udp -m mark --mark 0x07 -j {s}", .{udp_in}), true);
     }
+    try protect.rule(guard, "-i eth+ -j DROP", false);
     for (trusted_ifaces) |dev| {
         try protect.rule(guard, try fmt(a, "-i {s} -p tcp -m conntrack --ctstate DNAT -j ACCEPT", .{dev}), false);
         if (plan.requiresUdpRoute) try protect.rule(guard, try fmt(a, "-i {s} -p udp -m mark --mark 0x07 -j ACCEPT", .{dev}), false);
@@ -308,6 +336,7 @@ fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, id: Text, s
             try n.rule(dns_redir, try fmt(a, "-p udp -j REDIRECT --to-ports {d}", .{plan.dnsHijackPort}), false);
             try n.rule(dns_redir, try fmt(a, "-p tcp -j REDIRECT --to-ports {d}", .{plan.dnsHijackPort}), false);
             try n.rule(dns_chain, magic_dns_return, false);
+            try n.rule(dns_chain, "-i eth+ -j RETURN", false);
             for (trusted_ifaces) |dev| {
                 try n.rule(dns_chain, try fmt(a, "-i {s} -g {s}", .{ dev, dns_redir }), false);
             }
@@ -317,6 +346,7 @@ fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, id: Text, s
         }
         try protect.chain(dns_in);
         try protect.rule(dns_in, "-i lo -j ACCEPT", false);
+        try protect.rule(dns_in, "-i eth+ -j DROP", false);
         for (trusted_ifaces) |dev| {
             try protect.rule(dns_in, try fmt(a, "-i {s} -j ACCEPT", .{dev}), false);
         }
@@ -332,6 +362,7 @@ fn project(a: Allocator, artifacts: *Artifacts, plan: kernel.Family, id: Text, s
         const group = try numbers(a, ports[offset..@min(offset + 15, ports.len)]);
         for ([_]Text{ "tcp", "udp" }) |proto| try protect.rule("INPUT", try fmt(a, "-p {s} -m multiport --dports {s} -j {s}", .{ proto, group, guard }), true);
     }
+    try appendLocalSocksGuard(a, &protect, local_socks, six);
     for ([_]*Table{ &protect, &f, &m, &n }) |table| {
         for ([_]bool{ false, true }) |remove| {
             try artifacts.append(a, .{
@@ -361,7 +392,7 @@ pub fn validBridge(name: Text) bool {
     return true;
 }
 
-pub fn appendIngress(a: Allocator, checked: xray.Verified, entry: Value, artifacts: *Artifacts) !void {
+pub fn appendIngress(a: Allocator, checked: xray.Verified, entry: Value, allow_local_socks: bool, artifacts: *Artifacts) !void {
     if (entry != .object or entry.object.count() != 2) return error.InvalidScope;
     const id = try ctx.read(entry, "id", "");
     const iface = try ctx.read(entry, "bridge", "");
@@ -370,8 +401,30 @@ pub fn appendIngress(a: Allocator, checked: xray.Verified, entry: Value, artifac
     const p = checked.plan;
     var ports: std.ArrayList(u16) = .empty;
     for (p.listeners) |l| try ports.append(a, l.port);
-    const four = try project(a, artifacts, p.ipv4, id, false, ports.items);
-    const six = if (p.ipv6.enabled) try project(a, artifacts, p.ipv6, id, true, ports.items) else null;
+    const effective_ls = if (allow_local_socks and p.localSocks.enabled)
+        p.localSocks
+    else
+        planner.ResolvedLocalSocks{
+            .enabled = false,
+            .requestedPort = p.localSocks.requestedPort,
+            .port = 0,
+            .scope = p.localSocks.scope,
+            .mode = p.localSocks.mode,
+            .ipv6 = false,
+            .auth = p.localSocks.auth,
+        };
+    const four = try project(a, artifacts, p.ipv4, id, false, ports.items, effective_ls);
+    const six = if (p.ipv6.enabled) try project(a, artifacts, p.ipv6, id, true, ports.items, effective_ls) else null;
+    if (!p.ipv6.enabled and effective_ls.enabled and effective_ls.ipv6) {
+        var protect6 = Table{ .a = a, .table = "filter" };
+        try appendLocalSocksGuard(a, &protect6, effective_ls, true);
+        for ([_]bool{ false, true }) |remove| {
+            try artifacts.append(a, .{
+                .name = if (remove) "v6.guard.del" else "v6.guard.add",
+                .bytes = try protect6.stream(remove),
+            });
+        }
+    }
     const data = try std.json.Stringify.valueAlloc(a, .{
         .ok = true,
         .applied = false,
@@ -381,6 +434,17 @@ pub fn appendIngress(a: Allocator, checked: xray.Verified, entry: Value, artifac
         .reason = p.ipv6.reason,
         .filterAAAA = p.dnsFilterAAAA,
         .listeners = ports.items,
+        .localSocks = .{
+            .active = effective_ls.enabled,
+            .enabled = p.localSocks.enabled,
+            .skippedStandalone = p.localSocks.enabled and !allow_local_socks,
+            .requestedPort = p.localSocks.requestedPort,
+            .port = if (effective_ls.enabled) effective_ls.port else @as(u16, 0),
+            .scope = p.localSocks.scope,
+            .mode = p.localSocks.mode,
+            .ipv6 = effective_ls.enabled and effective_ls.ipv6,
+            .auth = p.localSocks.auth,
+        },
         .v4 = four,
         .v6 = six,
     }, .{});
@@ -403,7 +467,7 @@ test "router ipset participates ONLY in nat OUTPUT with anti-loop mark and loopb
         .routerPort = 3335,
     };
     var arts: Artifacts = .empty;
-    const res = try project(a, &arts, fam_on, "0123456789aa", false, &.{ 3333, 3335 });
+    const res = try project(a, &arts, fam_on, "0123456789aa", false, &.{ 3333, 3335 }, .{});
     try std.testing.expect(res.routerProxy);
     try std.testing.expectEqual(@as(u16, 3335), res.routerPort);
     try std.testing.expectEqualStrings("fss_router_a", res.sets.object.get("router").?.string);
@@ -440,7 +504,7 @@ test "router ipset participates ONLY in nat OUTPUT with anti-loop mark and loopb
         .routerPort = 0,
     };
     var arts_off: Artifacts = .empty;
-    const res_off = try project(a, &arts_off, fam_off, "0123456789aa", false, &.{3333});
+    const res_off = try project(a, &arts_off, fam_off, "0123456789aa", false, &.{3333}, .{});
     try std.testing.expect(!res_off.routerProxy);
     try std.testing.expect(res_off.sets.object.get("router") == null);
     for (arts_off.items) |item| {
@@ -470,7 +534,7 @@ test "IPv6 projects SHADOWSOCKS6_DNS hijack and INPUT port 1053 guard with Tails
         .routerPort = 0,
     };
     var arts: Artifacts = .empty;
-    _ = try project(a, &arts, fam6, "0123456789aa", true, &.{3333});
+    _ = try project(a, &arts, fam6, "0123456789aa", true, &.{3333}, .{});
 
     var nat_add: Text = "";
     var guard_add: Text = "";
@@ -506,7 +570,7 @@ test "dnsHijackPort supports local 53 redirect and disabled mode while preservin
             .dnsHijackPort = 53,
         };
         var arts: Artifacts = .empty;
-        const res = try project(a, &arts, fam, "0123456789aa", six, &.{3333});
+        const res = try project(a, &arts, fam, "0123456789aa", six, &.{3333}, .{});
         try std.testing.expectEqual(@as(u16, 53), res.dnsHijackPort);
         const nat_name = if (six) "v6.nat.add" else "v4.nat.add";
         const guard_name = if (six) "v6.guard.add" else "v4.guard.add";
@@ -538,7 +602,7 @@ test "dnsHijackPort supports local 53 redirect and disabled mode while preservin
             .dnsHijackPort = 0,
         };
         var arts: Artifacts = .empty;
-        const res = try project(a, &arts, fam, "0123456789aa", six, &.{3333});
+        const res = try project(a, &arts, fam, "0123456789aa", six, &.{3333}, .{});
         try std.testing.expectEqual(@as(u16, 0), res.dnsHijackPort);
         const nat_name = if (six) "v6.nat.add" else "v4.nat.add";
         const guard_name = if (six) "v6.guard.add" else "v4.guard.add";
@@ -555,5 +619,73 @@ test "dnsHijackPort supports local 53 redirect and disabled mode while preservin
         try std.testing.expect(std.mem.indexOf(u8, nat_add, "-p tcp --dport 53 ") == null);
         try std.testing.expect(std.mem.indexOf(u8, guard_add, try fmt(a, "-N {s}\n", .{dns_in})) != null);
         try std.testing.expect(std.mem.indexOf(u8, guard_add, try fmt(a, "-I INPUT 1 -p udp --dport 1053 -j {s}\n", .{dns_in})) != null);
+    }
+}
+
+test "localSocks emits LAN-only DROP or WAN ACCEPT INPUT guards for IPv4 and IPv6" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const fam4 = kernel.Family{
+        .enabled = true,
+        .entries = &.{},
+        .requiresUdpRoute = false,
+        .needsQuicFilter = false,
+        .bypassSet = "ignlist",
+        .setSuffix = "",
+    };
+    // LAN scope: allows lo + trusted_ifaces, drops WAN.
+    {
+        var arts: Artifacts = .empty;
+        const ls = planner.ResolvedLocalSocks{
+            .enabled = true,
+            .requestedPort = 10808,
+            .port = 10808,
+            .scope = "lan",
+            .mode = "proxy",
+            .ipv6 = true,
+            .auth = false,
+        };
+        _ = try project(a, &arts, fam4, "0123456789aa", false, &.{3333}, ls);
+        var guard_add: Text = "";
+        var guard_del: Text = "";
+        for (arts.items) |item| {
+            if (eq(item.name, "v4.guard.add")) guard_add = item.bytes;
+            if (eq(item.name, "v4.guard.del")) guard_del = item.bytes;
+        }
+        try std.testing.expect(std.mem.indexOf(u8, guard_add, "-N SHADOWSOCKS_LSOCKS_IN\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, guard_add, "-A SHADOWSOCKS_LSOCKS_IN -i lo -j ACCEPT\n") != null);
+        const eth_drop_pos = std.mem.indexOf(u8, guard_add, "-A SHADOWSOCKS_LSOCKS_IN -i eth+ -j DROP\n") orelse return error.TestUnexpectedResult;
+        const et_acc_pos = std.mem.indexOf(u8, guard_add, "-A SHADOWSOCKS_LSOCKS_IN -i et+ -j ACCEPT\n") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(eth_drop_pos < et_acc_pos);
+        try std.testing.expect(std.mem.indexOf(u8, guard_add, "-A SHADOWSOCKS_LSOCKS_IN -i br+ -j ACCEPT\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, guard_add, "-A SHADOWSOCKS_LSOCKS_IN -j DROP\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, guard_add, "-I INPUT 1 -p tcp --dport 10808 -j SHADOWSOCKS_LSOCKS_IN\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, guard_add, "-I INPUT 1 -p udp --dport 10808 -j SHADOWSOCKS_LSOCKS_IN\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, guard_del, "-D INPUT -p tcp --dport 10808 -j SHADOWSOCKS_LSOCKS_IN\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, guard_del, "-X SHADOWSOCKS_LSOCKS_IN\n") != null);
+    }
+    // WAN scope: standalone IPv6 guard accepts TCP & UDP on INPUT 1.
+    {
+        var protect6 = Table{ .a = a, .table = "filter" };
+        const ls_wan = planner.ResolvedLocalSocks{
+            .enabled = true,
+            .requestedPort = 10808,
+            .port = 10809,
+            .scope = "wan",
+            .mode = "direct",
+            .ipv6 = true,
+            .auth = true,
+        };
+        try appendLocalSocksGuard(a, &protect6, ls_wan, true);
+        const add6 = try protect6.stream(false);
+        const del6 = try protect6.stream(true);
+        try std.testing.expect(std.mem.indexOf(u8, add6, "-N SHADOWSOCKS6_LSOCKS_IN\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, add6, "-A SHADOWSOCKS6_LSOCKS_IN -j ACCEPT\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, add6, "-j DROP") == null);
+        try std.testing.expect(std.mem.indexOf(u8, add6, "-I INPUT 1 -p tcp --dport 10809 -j SHADOWSOCKS6_LSOCKS_IN\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, add6, "-I INPUT 1 -p udp --dport 10809 -j SHADOWSOCKS6_LSOCKS_IN\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, del6, "-X SHADOWSOCKS6_LSOCKS_IN\n") != null);
     }
 }

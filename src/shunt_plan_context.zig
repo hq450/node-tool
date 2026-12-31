@@ -78,6 +78,41 @@ pub const Log = struct {
     }
 };
 
+pub const LocalSocks = struct {
+    enabled: bool = false,
+    requestedPort: u16 = 10808,
+    port: u16 = 10808,
+    scope: Text = "lan",
+    mode: Text = "proxy",
+    user: Text = "",
+    pass: Text = "",
+
+    pub fn hasAuth(self: LocalSocks) bool {
+        return self.user.len > 0 and self.pass.len > 0;
+    }
+
+    pub fn jsonStringify(self: LocalSocks, jw: anytype) !void {
+        var pass_digest: [64]u8 = undefined;
+        var digest_slice: []const u8 = "";
+        if (self.pass.len > 0) {
+            var raw: [32]u8 = undefined;
+            @import("shunt_sha256.zig").Sha256.hash(self.pass, &raw);
+            pass_digest = std.fmt.bytesToHex(raw, .lower);
+            digest_slice = &pass_digest;
+        }
+        try jw.write(.{
+            .enabled = self.enabled,
+            .requestedPort = self.requestedPort,
+            .port = self.port,
+            .scope = self.scope,
+            .mode = self.mode,
+            .user = self.user,
+            .auth = self.hasAuth(),
+            .passDigest = digest_slice,
+        });
+    }
+};
+
 pub const Capabilities = struct {
     arch: Text = "unknown",
     isLite: bool,
@@ -102,6 +137,8 @@ pub const Capabilities = struct {
     sniffOverride: bool = true,
     // Custom domains excluded from sniffing destination override (still routeOnly-routed).
     sniffExclude: []const Text = &.{},
+    // Optional local SOCKS5 inbound hosted inside Xray (LAN-only or LAN+WAN).
+    localSocks: LocalSocks = .{},
     dnsPlan: Text,
     dnsGroupsUsed: u32,
     dnsGroupsMax: u32,
@@ -116,7 +153,7 @@ pub const Capabilities = struct {
         _ = try count(try required(v, "dnsGroupsMax"));
         _ = try read(v, "arch", "unknown");
         _ = try read(v, "dnsPlan", "");
-        const caps = std.json.parseFromValueLeaky(Capabilities, a, v, .{ .ignore_unknown_fields = true }) catch return error.InvalidContext;
+        var caps = std.json.parseFromValueLeaky(Capabilities, a, v, .{ .ignore_unknown_fields = true }) catch return error.InvalidContext;
         if (caps.dnsHijack > 2) return error.InvalidContext;
         if (!eq(caps.dnsPlan, "chinadns-ng") and !eq(caps.dnsPlan, "smartdns")) return error.InvalidContext;
         if (!profile.singleLine(caps.arch) or caps.arch.len == 0) return error.InvalidContext;
@@ -128,6 +165,20 @@ pub const Capabilities = struct {
         if (v.object.get("sniffExclude")) |list| {
             if (list != .array or list.array.items.len > 1024) return error.InvalidContext;
             for (list.array.items) |s| if (s != .string or !profile.singleLine(s.string) or s.string.len == 0 or s.string.len > 512) return error.InvalidContext;
+        }
+        if (v.object.get("localSocks")) |ls_val| {
+            if (ls_val != .object) return error.InvalidContext;
+            if (ls_val.object.get("port")) |pv| _ = try count(pv);
+            if (ls_val.object.get("requestedPort")) |rv| _ = try count(rv);
+            if (!eq(caps.localSocks.scope, "lan") and !eq(caps.localSocks.scope, "wan")) return error.InvalidContext;
+            if (!eq(caps.localSocks.mode, "proxy") and !eq(caps.localSocks.mode, "direct")) return error.InvalidContext;
+            if (!profile.singleLine(caps.localSocks.user) or caps.localSocks.user.len > 128) return error.InvalidContext;
+            if (!profile.singleLine(caps.localSocks.pass) or caps.localSocks.pass.len > 128) return error.InvalidContext;
+            if (!ls_val.object.contains("requestedPort") and ls_val.object.contains("port")) {
+                caps.localSocks.requestedPort = caps.localSocks.port;
+            } else if (ls_val.object.contains("requestedPort") and !ls_val.object.contains("port")) {
+                caps.localSocks.port = caps.localSocks.requestedPort;
+            }
         }
         return caps;
     }

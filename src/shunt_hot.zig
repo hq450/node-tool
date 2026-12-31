@@ -357,12 +357,20 @@ fn renderRouteChecksAlloc(a: Allocator, doc: Value) !Text {
     var out = std.ArrayList(u8){};
     const w = out.writer(a);
 
-    // 1. fss_socks_in
+    // 1. fss_socks_in & fss_local_socks_in
     for (rules) |r| {
         if (r != .object) continue;
         if (eq(strFieldOrEmpty(r.object, "ruleTag"), "fss_socks_in")) {
             if (try targetSpecAlloc(a, r.object, balancers)) |t| {
                 try w.print("socks-in|tcp|80||||{s}\n", .{t});
+            }
+        }
+    }
+    for (rules) |r| {
+        if (r != .object) continue;
+        if (eq(strFieldOrEmpty(r.object, "ruleTag"), "fss_local_socks_in")) {
+            if (try targetSpecAlloc(a, r.object, balancers)) |t| {
+                try w.print("local-socks-in|tcp|80||||{s}\n", .{t});
             }
         }
     }
@@ -536,7 +544,7 @@ pub fn run(allocator: Allocator, opts: Options) !void {
         const btag = strField(r.object, "balancerTag");
         const has_target = (otag != null or btag != null);
         if (eq(rtag, "fss_current_main") and has_target) has_valid_main = true;
-        if (eq(rtag, "fss_socks_in") or eq(rtag, "fss_current_main")) {
+        if (eq(rtag, "fss_socks_in") or eq(rtag, "fss_local_socks_in") or eq(rtag, "fss_current_main")) {
             try putTagVal(a, &main_rules, rtag, r);
         }
         if (isManagedRuleTag(rtag)) {
@@ -564,10 +572,11 @@ pub fn run(allocator: Allocator, opts: Options) !void {
             }
         }
         if (matched_old) continue;
-        if (eq(rtag, "fss_socks_in") or eq(rtag, "fss_current_main")) {
+        if (eq(rtag, "fss_socks_in") or eq(rtag, "fss_local_socks_in") or eq(rtag, "fss_current_main")) {
             const otag = strFieldOrEmpty(r.object, "outboundTag");
             const btag = strFieldOrEmpty(r.object, "balancerTag");
-            if (!isProxyTag(otag) and !isBalancerTag(btag)) return error.ColdRequired;
+            const target_ok = isProxyTag(otag) or isBalancerTag(btag) or (eq(rtag, "fss_local_socks_in") and eq(otag, "direct"));
+            if (!target_ok) return error.ColdRequired;
             var main_ok = false;
             for (old_rules) |o| {
                 if (o == .object and eq(strFieldOrEmpty(o.object, "ruleTag"), rtag) and
@@ -1186,4 +1195,69 @@ test "shunt_hot supports adding, updating, and removing fss_internal_direct_site
     try std.testing.expect(std.mem.indexOf(u8, removed_final, "\"fss_internal_direct_site\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, removed_final, "\"fss_internal_direct_cidr\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, removed_final, "\"fss_internal_204\"") != null);
+}
+
+test "shunt_hot allows hot-switching fss_local_socks_in between proxy and direct while requiring cold on port change" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realpathAlloc(a, ".");
+
+    const proxy_json =
+        \\{"inbounds":[{"tag":"socks-in","protocol":"socks","port":23456},{"tag":"local-socks-in","protocol":"socks","port":10808}],
+        \\ "outbounds":[
+        \\   {"tag":"direct","protocol":"freedom"},
+        \\   {"tag":"proxy1","protocol":"vless","settings":{"address":"1.1.1.1"}}
+        \\ ],
+        \\ "routing":{"rules":[
+        \\   {"type":"field","ruleTag":"fss_socks_in","inboundTag":["socks-in"],"outboundTag":"proxy1"},
+        \\   {"type":"field","ruleTag":"fss_local_socks_in","inboundTag":["local-socks-in"],"outboundTag":"proxy1"},
+        \\   {"type":"field","ruleTag":"fss_current_main","inboundTag":["redir-in"],"outboundTag":"proxy1"}
+        \\ ]}}
+    ;
+    const direct_json =
+        \\{"inbounds":[{"tag":"socks-in","protocol":"socks","port":23456},{"tag":"local-socks-in","protocol":"socks","port":10808}],
+        \\ "outbounds":[
+        \\   {"tag":"direct","protocol":"freedom"},
+        \\   {"tag":"proxy1","protocol":"vless","settings":{"address":"1.1.1.1"}}
+        \\ ],
+        \\ "routing":{"rules":[
+        \\   {"type":"field","ruleTag":"fss_socks_in","inboundTag":["socks-in"],"outboundTag":"proxy1"},
+        \\   {"type":"field","ruleTag":"fss_local_socks_in","inboundTag":["local-socks-in"],"outboundTag":"direct"},
+        \\   {"type":"field","ruleTag":"fss_current_main","inboundTag":["redir-in"],"outboundTag":"proxy1"}
+        \\ ]}}
+    ;
+    const port_changed_json =
+        \\{"inbounds":[{"tag":"socks-in","protocol":"socks","port":23456},{"tag":"local-socks-in","protocol":"socks","port":10809}],
+        \\ "outbounds":[
+        \\   {"tag":"direct","protocol":"freedom"},
+        \\   {"tag":"proxy1","protocol":"vless","settings":{"address":"1.1.1.1"}}
+        \\ ],
+        \\ "routing":{"rules":[
+        \\   {"type":"field","ruleTag":"fss_socks_in","inboundTag":["socks-in"],"outboundTag":"proxy1"},
+        \\   {"type":"field","ruleTag":"fss_local_socks_in","inboundTag":["local-socks-in"],"outboundTag":"direct"},
+        \\   {"type":"field","ruleTag":"fss_current_main","inboundTag":["redir-in"],"outboundTag":"proxy1"}
+        \\ ]}}
+    ;
+    try writeFile(tmp.dir, "p.json", proxy_json);
+    try writeFile(tmp.dir, "d.json", direct_json);
+    try writeFile(tmp.dir, "c.json", port_changed_json);
+    try writeFile(tmp.dir, "live.tags", "direct\nproxy1\n");
+    try tmp.dir.makeDir("out_hot");
+    try tmp.dir.makeDir("out_cold");
+
+    const pp = try std.fs.path.join(a, &.{ dir_path, "p.json" });
+    const dp = try std.fs.path.join(a, &.{ dir_path, "d.json" });
+    const cp = try std.fs.path.join(a, &.{ dir_path, "c.json" });
+    const lp = try std.fs.path.join(a, &.{ dir_path, "live.tags" });
+
+    const out_hot = try std.fs.path.join(a, &.{ dir_path, "out_hot" });
+    try run(a, .{ .old_path = pp, .candidate_path = dp, .live_tags_path = lp, .managed_core = "100:200", .out_dir = out_hot });
+    const post = try readFileAlloc(a, try std.fs.path.join(a, &.{ out_hot, "post" }), 4096);
+    try std.testing.expect(std.mem.indexOf(u8, post, "local-socks-in|tcp|80||||direct\n") != null);
+
+    const out_cold = try std.fs.path.join(a, &.{ dir_path, "out_cold" });
+    try std.testing.expectError(error.ColdRequired, run(a, .{ .old_path = pp, .candidate_path = cp, .live_tags_path = lp, .managed_core = "100:200", .out_dir = out_cold }));
 }

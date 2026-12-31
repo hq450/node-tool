@@ -116,6 +116,15 @@ const Builder = struct {
         assignTarget(&socks_rule, self.main);
         try self.add(socks_rule, "__system__", "socks-in", "socks");
         try self.add(.{ .ruleTag = "fss_api_in", .inboundTag = &.{"api-in"}, .outboundTag = "api" }, "__system__", "api-in", "api");
+        if (p.localSocks.enabled) {
+            var lsocks_rule = Rule{ .ruleTag = "fss_local_socks_in", .inboundTag = &.{"local-socks-in"} };
+            if (eq(p.localSocks.mode, "direct")) {
+                lsocks_rule.outboundTag = p.system.directTag;
+            } else {
+                assignTarget(&lsocks_rule, self.main);
+            }
+            try self.add(lsocks_rule, "__system__", "local-socks-in", "local_socks");
+        }
         const uses_xray = p.mainMode == 7 or p.resources.xrayCards > 0 or p.activeGroups > 0;
         if (!uses_xray) {
             // Pure kernel mode (no active mode-7 device cards or node groups).
@@ -337,7 +346,8 @@ fn buildSniffExcluded(a: Allocator, custom: []const Text) ![]const Text {
 }
 
 fn inbounds(a: Allocator, p: *const Plan) ![]const Value {
-    const rows = try a.alloc(Value, p.listeners.len + 2);
+    const extra: usize = if (p.localSocks.enabled) 1 else 0;
+    const rows = try a.alloc(Value, p.listeners.len + 2 + extra);
     rows[0] = try valueOf(a, .{
         .tag = "socks-in",
         .listen = "127.0.0.1",
@@ -354,7 +364,7 @@ fn inbounds(a: Allocator, p: *const Plan) ![]const Value {
     });
     const uses_xray = p.mainMode == 7 or p.resources.xrayCards > 0 or p.activeGroups > 0;
     const sniff_excluded = try buildSniffExcluded(a, p.capabilities.sniffExclude);
-    for (p.listeners, rows[2..]) |l, *row| {
+    for (p.listeners, rows[2 .. 2 + p.listeners.len]) |l, *row| {
         if (!uses_xray) {
             if (!l.tcp or !eq(l.inboundTag, "redir-in") or l.port != 3333 or !eq(l.protocol, "current-core")) return error.InvalidRoute;
         } else if (!l.tcp or !l.udp or !l.followRedirect or !eq(l.protocol, "dokodemo-door")) return error.InvalidRoute;
@@ -370,6 +380,32 @@ fn inbounds(a: Allocator, p: *const Plan) ![]const Value {
             .settings = .{ .network = if (l.udp) @as(Text, "tcp,udp") else "tcp", .followRedirect = true },
             .sniffing = sniff_val,
         });
+    }
+    if (p.localSocks.enabled) {
+        if (p.localSocks.port < 1024) return error.InvalidRoute;
+        const ls_listen: Text = if (p.localSocks.ipv6) "::" else "0.0.0.0";
+        if (p.localSocks.auth) {
+            const Account = struct { user: Text, pass: Text };
+            const accounts = [_]Account{.{
+                .user = p.capabilities.localSocks.user,
+                .pass = p.capabilities.localSocks.pass,
+            }};
+            rows[2 + p.listeners.len] = try valueOf(a, .{
+                .tag = "local-socks-in",
+                .listen = ls_listen,
+                .port = p.localSocks.port,
+                .protocol = "socks",
+                .settings = .{ .auth = "password", .accounts = &accounts, .udp = true },
+            });
+        } else {
+            rows[2 + p.listeners.len] = try valueOf(a, .{
+                .tag = "local-socks-in",
+                .listen = ls_listen,
+                .port = p.localSocks.port,
+                .protocol = "socks",
+                .settings = .{ .auth = "noauth", .udp = true },
+            });
+        }
     }
     return rows;
 }
@@ -881,4 +917,56 @@ test "buildSniffExcluded normalizes, deduplicates and merges built-in and custom
     try std.testing.expectEqualStrings("keyword:customsni", merged[10]);
     try std.testing.expectEqualStrings("regexp:^chat[0-9]+\\.app\\.net$", merged[11]);
     try std.testing.expectEqualStrings("custom device name", merged[12]);
+}
+
+test "local-socks-in inbound and fss_local_socks_in rule render for auth/noauth, proxy/direct, and dual-stack" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const raw_snap =
+        \\{
+        \\  "mainMode": 2, "mainId": "1", "rulesetRev": "r1", "proxyIpv6": false,
+        \\  "capabilities": {
+        \\    "arch":"aarch64","isLite":false,"ipv6Ready":false,"ipv6Deferred":false,"xtMacV4":true,"xtMacV6":false,"ipsetV6":false,"ip6tables":true,
+        \\    "localSocks":{"enabled":true,"port":10808,"scope":"wan","mode":"direct","user":"u1","pass":"p1"},
+        \\    "dnsPlan":"chinadns-ng","dnsGroupsUsed":2,"dnsGroupsMax":20,"supportedSidecars":[],"unsupportedProtocols":[]
+        \\  },
+        \\  "presets": [],
+        \\  "nodes": [{"id":"1","type":4,"name":"HK 01","group":"airportA","identity":"id_1"}],
+        \\  "profiles": {
+        \\    "version": 2, "rev": 1, "updated_at": 1,
+        \\    "default_acl_mode": "follow",
+        \\    "default_gate": {"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":false,"quic_block":false},
+        \\    "devices": [],
+        \\    "remaining_xray": {"rules": [], "default_target": {"kind":"main"}, "outbound_order": ["main"], "global_ack": false, "global_ack_digest": ""}
+        \\  }
+        \\}
+    ;
+    const snap = try std.json.parseFromSliceLeaky(Value, a, raw_snap, .{});
+    const compiled = switch (try planner.build(a, snap)) { .compiled => |c| c, .failure => return error.TestUnexpectedResult };
+    const inbs = try inbounds(a, &compiled.plan);
+    const last = inbs[inbs.len - 1].object;
+    try std.testing.expectEqualStrings("local-socks-in", last.get("tag").?.string);
+    try std.testing.expectEqualStrings("::", last.get("listen").?.string);
+    try std.testing.expectEqual(@as(i64, 10808), last.get("port").?.integer);
+    const st = last.get("settings").?.object;
+    try std.testing.expectEqualStrings("password", st.get("auth").?.string);
+    try std.testing.expect(st.get("udp").?.bool);
+    const acct = st.get("accounts").?.array.items[0].object;
+    try std.testing.expectEqualStrings("u1", acct.get("user").?.string);
+    try std.testing.expectEqualStrings("p1", acct.get("pass").?.string);
+
+    const empty_lists = try std.json.parseFromSliceLeaky(Value, a, "{\"whiteDomains\":[],\"whiteCidrs\":[],\"blackDomains\":[],\"blackCidrs\":[]}", .{});
+    var b = Builder{ .a = a, .main = "proxy1" };
+    try b.render(&compiled.plan, empty_lists);
+    var found_rule = false;
+    for (b.rules.items) |r| {
+        if (eq(r.ruleTag, "fss_local_socks_in")) {
+            found_rule = true;
+            try std.testing.expectEqualStrings("local-socks-in", r.inboundTag[0]);
+            try std.testing.expectEqualStrings("direct", r.outboundTag.?);
+        }
+    }
+    try std.testing.expect(found_rule);
 }

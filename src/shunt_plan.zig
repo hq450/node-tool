@@ -84,6 +84,16 @@ pub const Resources = struct {
     }
 };
 
+pub const ResolvedLocalSocks = struct {
+    enabled: bool = false,
+    requestedPort: u16 = 10808,
+    port: u16 = 0,
+    scope: Text = "lan",
+    mode: Text = "proxy",
+    ipv6: bool = false,
+    auth: bool = false,
+};
+
 pub const Plan = struct {
     ok: bool,
     status: enum { planned, blocked },
@@ -102,6 +112,7 @@ pub const Plan = struct {
     proxyIpv6: bool,
     routerProxy: bool = false,
     dnsHijack: u8 = 1,
+    localSocks: ResolvedLocalSocks = .{},
     xrayListsDigest: Text = "",
     defaultAclMode: Value,
     system: System = .{},
@@ -238,6 +249,99 @@ fn listsDigest(a: Allocator, raw: ?Value, list_failure: *?profile.Result) !Text 
     return migration.canonicalDigest(a, lists);
 }
 
+fn isReservedLocalSocksPort(port: u16) bool {
+    if (port < 1024) return true;
+    if (port >= 3341 and port <= 3399) return true;
+    return switch (port) {
+        803, 1053, 3333, 3334, 3335, 10085, 23456 => true,
+        else => false,
+    };
+}
+
+fn isLocalSocksPortBusy(port: u16, input: Value, listeners: []const kernel.Listener) bool {
+    if (isReservedLocalSocksPort(port)) return true;
+    for (listeners) |l| if (l.port == port) return true;
+    if (input.object.get("occupiedPorts")) |ports| {
+        if (ports == .array) {
+            for (ports.array.items) |item| {
+                if (profile.number(item)) |n| {
+                    if (n == port) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn resolveLocalSocks(input: Value, caps: ctx.Capabilities, listeners: []const kernel.Listener, log: *ctx.Log) !ResolvedLocalSocks {
+    const ls = caps.localSocks;
+    if (!ls.enabled) {
+        return .{
+            .enabled = false,
+            .requestedPort = ls.requestedPort,
+            .port = 0,
+            .scope = ls.scope,
+            .mode = ls.mode,
+            .ipv6 = false,
+            .auth = ls.hasAuth(),
+        };
+    }
+    if (ls.requestedPort < 1024) {
+        try log.fail(.{
+            .code = "local_socks_invalid_port",
+            .field = "localSocks.port",
+            .message = "本机 SOCKS5 端口必须在 1024–65535 之间。",
+        });
+    }
+    if (eq(ls.scope, "wan") and !ls.hasAuth()) {
+        try log.fail(.{
+            .code = "local_socks_wan_auth_required",
+            .field = "localSocks.auth",
+            .message = "本机 SOCKS5 开放至 WAN 时必须同时设置账号和密码。",
+        });
+    } else if ((ls.user.len > 0) != (ls.pass.len > 0)) {
+        try log.fail(.{
+            .code = "local_socks_auth_incomplete",
+            .field = "localSocks.auth",
+            .message = "本机 SOCKS5 的账号和密码需要同时填写，或同时留空。",
+        });
+    }
+    var cand: u16 = if (ls.port >= 1024) ls.port else if (ls.requestedPort >= 1024) ls.requestedPort else 10808;
+    var found = false;
+    const total_range: usize = 65535 - 1024 + 1;
+    for (0..total_range) |_| {
+        if (!isLocalSocksPortBusy(cand, input, listeners)) {
+            found = true;
+            break;
+        }
+        cand = if (cand == 65535) 1024 else cand + 1;
+    }
+    if (!found) {
+        try log.fail(.{
+            .code = "local_socks_port_exhausted",
+            .field = "localSocks.port",
+            .message = "未找到可用的本机 SOCKS5 监听端口。",
+        });
+        cand = 0;
+    } else if (ls.requestedPort >= 1024 and cand != ls.requestedPort) {
+        try log.warn(.{
+            .code = "local_socks_port_shifted",
+            .field = "localSocks.port",
+            .used = cand,
+            .message = "本机 SOCKS5 设定端口已被占用或属于系统保留端口，已自动顺延至可用端口。",
+        });
+    }
+    return .{
+        .enabled = true,
+        .requestedPort = ls.requestedPort,
+        .port = cand,
+        .scope = ls.scope,
+        .mode = ls.mode,
+        .ipv6 = caps.ip6tables,
+        .auth = ls.hasAuth(),
+    };
+}
+
 fn compilePlan(a: Allocator, input: Value, doc: Value, list_failure: *?profile.Result) !Plan {
     const keys = [_]Text{
         "profiles",    "nodes",     "mainId",       "mainMode", "sourceNodes",   "presets", "customPresets", "rulesetRev",
@@ -273,6 +377,7 @@ fn compilePlan(a: Allocator, input: Value, doc: Value, list_failure: *?profile.R
         }
     }
     const k = try kernel.project(a, input, doc, main, caps, reason, router_proxy, &log);
+    const local_socks = try resolveLocalSocks(input, caps, k.listeners, &log);
     const directory = try resolver.Directory.init(a, input);
     const refs = try resolver.scanIndexed(a, input, k.effective, directory);
     try checkRefs(refs, &log);
@@ -343,6 +448,7 @@ fn compilePlan(a: Allocator, input: Value, doc: Value, list_failure: *?profile.R
         .proxyIpv6 = ipv6.bool,
         .routerProxy = router_proxy,
         .dnsHijack = caps.dnsHijack,
+        .localSocks = local_socks,
         .xrayListsDigest = try listsDigest(a, input.object.get("xrayLists"), list_failure),
         .defaultAclMode = doc.object.get("default_acl_mode").?,
         .capabilities = caps,
@@ -496,6 +602,54 @@ test "validateXrayLists reports exact list name, index and offending token" {
     try std.testing.expectEqualStrings("xrayLists.blackCidrs[0]", ip_res.issue.?.path);
     try std.testing.expect(std.mem.indexOf(u8, ip_res.issue.?.message, "IP/CIDR 黑名单") != null);
     try std.testing.expect(std.mem.indexOf(u8, ip_res.issue.?.message, "0.0.0.0/0") != null);
+}
+
+test "resolveLocalSocks validates WAN auth, shifts conflicted/reserved ports, and redacts pass in JSON" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Secret redaction in Capabilities.localSocks JSON serialization
+    const raw_caps =
+        \\{"arch":"aarch64","isLite":false,"ipv6Ready":false,"ipv6Deferred":false,"xtMacV4":true,"xtMacV6":false,"ipsetV6":false,"ip6tables":true,"dnsPlan":"chinadns-ng","dnsGroupsUsed":2,"dnsGroupsMax":20,"supportedSidecars":[],"unsupportedProtocols":[],"localSocks":{"enabled":true,"requestedPort":10808,"port":10808,"scope":"wan","mode":"proxy","user":"alice","pass":"TopSecret!99"}}
+    ;
+    const caps_val = try std.json.parseFromSliceLeaky(Value, a, raw_caps, .{});
+    const caps = try ctx.Capabilities.parse(a, caps_val);
+    try std.testing.expectEqualStrings("TopSecret!99", caps.localSocks.pass);
+    const dumped = try std.json.Stringify.valueAlloc(a, caps, .{});
+    try std.testing.expect(std.mem.indexOf(u8, dumped, "TopSecret!99") == null);
+    try std.testing.expect(std.mem.indexOf(u8, dumped, "\"passDigest\":\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dumped, "\"auth\":true") != null);
+
+    // 2. Occupied port shifts +1 with warning and preserves ipv6=caps.ip6tables even when ipv6Ready=false
+    const inp_occ = try std.json.parseFromSliceLeaky(Value, a, "{\"occupiedPorts\":[10808,10809]}", .{});
+    var log1 = ctx.Log{ .arena = a };
+    const r1 = try resolveLocalSocks(inp_occ, caps, &.{}, &log1);
+    try std.testing.expectEqual(@as(usize, 0), log1.errors.items.len);
+    try std.testing.expectEqual(@as(u16, 10810), r1.port);
+    try std.testing.expectEqual(@as(u16, 10808), r1.requestedPort);
+    try std.testing.expect(r1.ipv6);
+    try std.testing.expect(log1.warnings.items.len == 1 and eq(log1.warnings.items[0].code, "local_socks_port_shifted"));
+
+    // 3. WAN scope without credentials fails clearly
+    var caps_wan_noauth = caps;
+    caps_wan_noauth.localSocks.user = "";
+    caps_wan_noauth.localSocks.pass = "";
+    var log2 = ctx.Log{ .arena = a };
+    _ = try resolveLocalSocks(inp_occ, caps_wan_noauth, &.{}, &log2);
+    try std.testing.expect(log2.errors.items.len == 1 and eq(log2.errors.items[0].code, "local_socks_wan_auth_required"));
+
+    // 4. Reserved port (23456) auto-shifts to 23457
+    var caps_res = caps;
+    caps_res.localSocks.scope = "lan";
+    caps_res.localSocks.user = "";
+    caps_res.localSocks.pass = "";
+    caps_res.localSocks.requestedPort = 23456;
+    caps_res.localSocks.port = 23456;
+    var log3 = ctx.Log{ .arena = a };
+    const r3 = try resolveLocalSocks(try std.json.parseFromSliceLeaky(Value, a, "{}", .{}), caps_res, &.{}, &log3);
+    try std.testing.expectEqual(@as(usize, 0), log3.errors.items.len);
+    try std.testing.expectEqual(@as(u16, 23457), r3.port);
 }
 
 test {

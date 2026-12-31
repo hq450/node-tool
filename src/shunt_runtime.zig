@@ -311,7 +311,7 @@ fn compile(a: Allocator, input: Value, output: Text, bins: Text, dat: Text, writ
         cold[2].name = "cold.receipt";
         try exports.appendSlice(a, &cold);
     }
-    try dual.appendIngress(a, verified, ingress, &exports);
+    try dual.appendIngress(a, verified, ingress, !is_standalone, &exports);
     var od = try ondemand.renderPlan(a, &final, verified.plan_digest, bins, dat);
     od[7].name = "ondemand.receipt";
     try exports.appendSlice(a, &od);
