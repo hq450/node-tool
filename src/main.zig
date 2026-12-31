@@ -8,7 +8,7 @@ const shunt_hot = @import("shunt_hot.zig");
 const ip_address = @import("ip_address.zig");
 const dns_joint_classify = @import("dns_joint_classify.zig");
 
-const app_version = "0.1.100";
+const app_version = "0.1.101";
 const webtest_cache_gen_rev = "20261228_xray_flat_settings";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -8722,7 +8722,8 @@ fn isWebtestXrayLikeTag(tag: []const u8) bool {
         std.mem.eql(u8, tag, "04") or
         std.mem.eql(u8, tag, "05") or
         std.mem.eql(u8, tag, "08") or
-        std.mem.eql(u8, tag, "10");
+        std.mem.eql(u8, tag, "10") or
+        std.mem.eql(u8, tag, "11");
 }
 
 fn writeSourceBuckets(allocator: std.mem.Allocator, buckets: *std.ArrayList(SourceExportBucket)) !void {
