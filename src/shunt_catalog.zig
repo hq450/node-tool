@@ -298,6 +298,29 @@ fn rotate(a: Allocator, doc: *Value, snap: *Value, old: Value, dir: refs.Directo
         }
     }
 }
+fn mainRequiresShunt(snap: Value, doc: Value) bool {
+    if (doc.object.get("main_target")) |mt| {
+        if (mt == .object) {
+            if (mt.object.get("kind")) |kv| {
+                if (kv == .string and eq(kv.string, "group")) return false;
+            }
+        }
+    }
+    if (profile.number(snap.object.get("mainMode") orelse Value.null) == 7) return true;
+    if (doc.object.get("devices")) |devs| {
+        if (devs == .array) {
+            for (devs.array.items) |card| {
+                if (card == .object) {
+                    const en = card.object.get("enabled") orelse Value{ .bool = false };
+                    if (en == .bool and en.bool and profile.number(card.object.get("mode") orelse Value.null) == 7) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
 fn project(audit: *Audit, gen: Value, side: Text, in: Value, query: Value, fallback_main_id: ?Text) !Projection {
     const a = audit.a;
     const old = try required(gen, "snapshot");
@@ -325,8 +348,9 @@ fn project(audit: *Audit, gen: Value, side: Text, in: Value, query: Value, fallb
     var ident = orig_ident;
     if (ident.len == 0) return error.InvalidCatalog;
     if (query == .null) try rotate(a, &doc, &snap, old, dir, main, &ident);
+    const req_shunt = mainRequiresShunt(snap, doc);
     var primary = refs.Reference{ .kind = "node", .cardId = "__main__", .ruleId = "", .active = true };
-    dir.resolve(&primary, main, ident);
+    dir.resolvePrimary(&primary, main, ident, req_shunt);
     if (query != .null and try matches(main, ident, query)) try audit.note(side, primary, "main", "exact");
     if (query == .null) {
         if (in.object.get("switchMain")) |sw| {
@@ -342,7 +366,7 @@ fn project(audit: *Audit, gen: Value, side: Text, in: Value, query: Value, fallb
             const matches_from = eq(from_id, main) and (eq(from_ident, orig_ident) or eq(from_ident, ident));
             if (eq(side, "applied") and !matches_from) return error.RevisionConflict;
             var proposed = refs.Reference{ .kind = "node", .cardId = "__main__", .ruleId = "", .active = true };
-            dir.resolve(&proposed, to, to_ident);
+            dir.resolvePrimary(&proposed, to, to_ident, req_shunt);
             if (proposed.status != .exact or to_ident.len == 0) return error.InvalidSwitch;
             if (eq(side, "applied") and primary.status.valid() and eq(proposed.nodeId, main) and eq(to_ident, orig_ident)) return error.InvalidSwitch;
             primary = proposed;
@@ -356,7 +380,7 @@ fn project(audit: *Audit, gen: Value, side: Text, in: Value, query: Value, fallb
                 if (find(try required(snap, "nodes"), fallback_main_id.?)) |live_node| {
                     const live_ident = try read(live_node, "identity", "");
                     var proposed = refs.Reference{ .kind = "node", .cardId = "__main__", .ruleId = "", .active = true };
-                    dir.resolve(&proposed, fallback_main_id.?, live_ident);
+                    dir.resolvePrimary(&proposed, fallback_main_id.?, live_ident, req_shunt);
                     if (proposed.status == .exact and live_ident.len != 0) {
                         primary = proposed;
                         try snap.object.put("mainId", .{ .string = primary.nodeId });
@@ -731,5 +755,102 @@ test "project switchMain handles deleted/replaced main, post-rotation identity, 
         , .{});
         var audit2 = Audit{ .a = a };
         try std.testing.expectError(error.InvalidSwitch, project(&audit2, old_gen, "applied", noop_sw, Value.null, null));
+    }
+}
+
+test "project allows standalone NaiveProxy and SS tls-obfs primary in non-Xray modes while still blocking Xray modes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const make_mode_gen = struct {
+        fn call(alloc: Allocator, main_mode: u8, main_id: Text, nodes_json: Text, devices_json: Text) !Value {
+            const raw = try std.fmt.allocPrint(alloc,
+                \\{{"snapshot":{{"mainMode":{d},"mainId":"{s}","rulesetRev":"r1","proxyIpv6":false,
+                \\"capabilities":{{"arch":"armv7l","isLite":false,"ipv6Ready":false,"ipv6Deferred":false,"xtMacV4":true,"xtMacV6":false,"ipsetV6":false,"dnsPlan":"chinadns-ng","dnsGroupsUsed":0,"dnsGroupsMax":20,"supportedSidecars":[],"unsupportedProtocols":[]}},
+                \\"presets":[],"nodes":{s},
+                \\"profiles":{{"version":2,"rev":1,"updated_at":1,"default_acl_mode":"follow",
+                \\"default_gate":{{"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":false,"quic_block":true}},
+                \\"devices":{s},"remaining_xray":{{"rules":[],"default_target":{{"kind":"main"}},"outbound_order":["main"],"global_ack":false,"global_ack_digest":""}}}}}},
+                \\"options":{{"operation":"apply","hot":true,"cron":0,"dns":0}}}}
+            , .{ main_mode, main_id, nodes_json, devices_json });
+            return std.json.parseFromSliceLeaky(Value, alloc, raw, .{});
+        }
+    }.call;
+
+    const naive_nodes =
+        \\[{"id":"1","type":6,"name":"NaiveMain","identity":"id_naive","shuntSupported":false,"naive_prot":"https","naive_server":"1.2.3.4","naive_port":"443","naive_user":"u","naive_pass":"p"},
+        \\ {"id":"2","type":4,"name":"Vless","identity":"id_vless"},
+        \\ {"id":"3","type":0,"name":"SsTls","identity":"id_sstls","shuntSupported":false,"ss_obfs":"tls"}]
+    ;
+
+    // 1. Catalog refresh/upgrade with NaiveProxy primary in mainMode=2 (chnroute) must NOT block.
+    {
+        const old_gen = try make_mode_gen(a, 2, "1", naive_nodes, "[]");
+        const req = try std.json.parseFromSliceLeaky(Value, a,
+            \\{"catalog":{"rulesetRev":"r2","nodes":[{"id":"1","type":6,"name":"NaiveMain","identity":"id_naive","shuntSupported":false,"naive_prot":"https","naive_server":"1.2.3.4","naive_port":"443","naive_user":"u","naive_pass":"p"},{"id":"2","type":4,"name":"Vless","identity":"id_vless"},{"id":"3","type":0,"name":"SsTls","identity":"id_sstls","shuntSupported":false,"ss_obfs":"tls"}]}}
+        , .{});
+        var audit = Audit{ .a = a };
+        const res = try project(&audit, old_gen, "applied", req, Value.null, null);
+        try std.testing.expect(!audit.blocked);
+        try std.testing.expectEqualStrings("1", get(try required(res.input, "snapshot"), "mainId"));
+    }
+
+    // 2. SS + TLS obfs primary in mainMode=1 (gfwlist) must NOT block.
+    {
+        const old_gen = try make_mode_gen(a, 1, "3", naive_nodes, "[]");
+        const req = try std.json.parseFromSliceLeaky(Value, a,
+            \\{"catalog":{"rulesetRev":"r2","nodes":[{"id":"3","type":0,"name":"SsTls","identity":"id_sstls","shuntSupported":false,"ss_obfs":"tls"}]}}
+        , .{});
+        var audit = Audit{ .a = a };
+        _ = try project(&audit, old_gen, "applied", req, Value.null, null);
+        try std.testing.expect(!audit.blocked);
+    }
+
+    // 3. switchMain from VLESS -> NaiveProxy in mainMode=2 must succeed; switching 7 -> 2 + NaiveProxy must also succeed.
+    {
+        const old_gen = try make_mode_gen(a, 2, "2", naive_nodes, "[]");
+        const sw_req = try std.json.parseFromSliceLeaky(Value, a,
+            \\{"catalog":{"nodes":[{"id":"1","type":6,"name":"NaiveMain","identity":"id_naive","shuntSupported":false},{"id":"2","type":4,"name":"Vless","identity":"id_vless"}]},"switchMain":{"fromId":"2","fromIdentity":"id_vless","toId":"1","toIdentity":"id_naive"}}
+        , .{});
+        var audit = Audit{ .a = a };
+        const res = try project(&audit, old_gen, "applied", sw_req, Value.null, null);
+        try std.testing.expect(!audit.blocked);
+        try std.testing.expectEqualStrings("1", get(try required(res.input, "snapshot"), "mainId"));
+
+        const from_shunt = try make_mode_gen(a, 7, "2", naive_nodes, "[]");
+        const sw_mode_req = try std.json.parseFromSliceLeaky(Value, a,
+            \\{"catalog":{"mainMode":2,"nodes":[{"id":"1","type":6,"name":"NaiveMain","identity":"id_naive","shuntSupported":false},{"id":"2","type":4,"name":"Vless","identity":"id_vless"}]},"switchMain":{"fromId":"2","fromIdentity":"id_vless","toId":"1","toIdentity":"id_naive"}}
+        , .{});
+        var audit2 = Audit{ .a = a };
+        const res2 = try project(&audit2, from_shunt, "applied", sw_mode_req, Value.null, null);
+        try std.testing.expect(!audit2.blocked);
+        try std.testing.expectEqualStrings("1", get(try required(res2.input, "snapshot"), "mainId"));
+    }
+
+    // 4. NaiveProxy primary MUST still be rejected when mainMode=7 or when an active mode=7 Xray device card exists.
+    {
+        const old_gen = try make_mode_gen(a, 7, "1", naive_nodes, "[]");
+        const req = try std.json.parseFromSliceLeaky(Value, a,
+            \\{"catalog":{"rulesetRev":"r2","nodes":[{"id":"1","type":6,"name":"NaiveMain","identity":"id_naive","shuntSupported":false}]}}
+        , .{});
+        var audit = Audit{ .a = a };
+        _ = try project(&audit, old_gen, "applied", req, Value.null, null);
+        try std.testing.expect(audit.blocked);
+
+        const sw_bad = try std.json.parseFromSliceLeaky(Value, a,
+            \\{"catalog":{"nodes":[{"id":"1","type":6,"name":"NaiveMain","identity":"id_naive","shuntSupported":false},{"id":"2","type":4,"name":"Vless","identity":"id_vless"}]},"switchMain":{"fromId":"2","fromIdentity":"id_vless","toId":"1","toIdentity":"id_naive"}}
+        , .{});
+        const old_vless_7 = try make_mode_gen(a, 7, "2", naive_nodes, "[]");
+        var audit2 = Audit{ .a = a };
+        try std.testing.expectError(error.InvalidSwitch, project(&audit2, old_vless_7, "applied", sw_bad, Value.null, null));
+
+        const active_xray_dev =
+            \\[{"id":"dev1","name":"PC","enabled":true,"mode":7,"port_slot":3341,"members":[{"id":"m1","label":"PC","enabled":true,"match_mode":"ip","ip":"192.0.2.10","ipv6_mode":"skip"}],"gate":{"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":false,"quic_block":true},"rules":[],"default_target":{"kind":"main"},"outbound_order":["main"],"global_ack":false,"global_ack_digest":""}]
+        ;
+        const with_xray_dev = try make_mode_gen(a, 2, "1", naive_nodes, active_xray_dev);
+        var audit3 = Audit{ .a = a };
+        _ = try project(&audit3, with_xray_dev, "applied", req, Value.null, null);
+        try std.testing.expect(audit3.blocked);
     }
 }

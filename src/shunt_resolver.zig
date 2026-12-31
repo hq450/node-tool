@@ -105,22 +105,32 @@ const Node = struct {
     id: Text,
     identity: Text,
     tag: Text,
+    primary_ok: bool,
 
     fn init(arena: Allocator, row: Value, id: Text) !Node {
         const typ = profile.number(try required(row, "type")) orelse return error.InvalidCatalog;
         const flag = row.object.get("shuntSupported") orelse Value{ .bool = true };
         if (flag != .bool) return error.InvalidCatalog;
+        const retired_val = row.object.get("retired") orelse Value{ .bool = false };
+        if (retired_val != .bool) return error.InvalidCatalog;
         const cfg = try string(row.object.get("cfgErr") orelse Value{ .string = "" });
+        // Standalone non-Xray primary allows all valid node types (including NaïveProxy type=6
+        // and SS with TLS obfs where shuntSupported=false), subject to planner capability checks.
+        const primary_ok = switch (typ) {
+            0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11 => cfg.len == 0 and !retired_val.bool,
+            else => false,
+        };
         // Host-dependent checks (retired nodes, sidecars, chain endpoints,
         // obfs and static errors) belong to the snapshot producer.
         const supported = switch (typ) {
-            0, 1, 3, 4, 5, 7, 8, 9, 10, 11 => flag.bool and cfg.len == 0,
+            0, 1, 3, 4, 5, 7, 8, 9, 10, 11 => primary_ok and flag.bool,
             else => false,
         };
         return .{
             .id = id,
             .identity = try identityOf(row),
             .tag = if (supported) try std.mem.concat(arena, u8, &.{ "proxy", id }) else "",
+            .primary_ok = primary_ok,
         };
     }
 
@@ -128,6 +138,13 @@ const Node = struct {
         ref.nodeId = self.id;
         ref.identity = self.identity;
         ref.status = if (self.tag.len == 0) .unsupported else status;
+        ref.outboundTag = self.tag;
+    }
+
+    fn bindPrimary(self: Node, ref: *Reference, status: Status) void {
+        ref.nodeId = self.id;
+        ref.identity = self.identity;
+        ref.status = if (!self.primary_ok) .unsupported else status;
         ref.outboundTag = self.tag;
     }
 };
@@ -194,6 +211,26 @@ pub const Directory = struct {
                 .ambiguous => ref.candidates = matches.items,
                 else => unreachable,
             }
+        }
+    }
+
+    pub fn resolvePrimary(self: *const Directory, ref: *Reference, id: Text, identity: Text, require_shunt: bool) void {
+        if (require_shunt) {
+            self.resolve(ref, id, identity);
+            return;
+        }
+        ref.identity = if (identity.len != 0) identity else self.source.get(id) orelse "";
+        const matches = self.identities.get(ref.identity) orelse {
+            ref.status = .missing;
+            return;
+        };
+        const same_id = self.nodes.get(id);
+        ref.status = fixedStatus(same_id != null and eq(same_id.?.identity, ref.identity), matches.items.len);
+        switch (ref.status) {
+            .exact => same_id.?.bindPrimary(ref, .exact),
+            .rebound => self.nodes.get(matches.items[0]).?.bindPrimary(ref, .rebound),
+            .ambiguous => ref.candidates = matches.items,
+            else => unreachable,
         }
     }
 };
@@ -442,4 +479,40 @@ test "reject duplicate IDs in both node catalogs and reject wrong types" {
     }) |raw| {
         try std.testing.expectError(error.InvalidCatalog, Directory.init(a, try std.json.parseFromSliceLeaky(Value, a, raw, .{})));
     }
+}
+
+test "resolvePrimary allows standalone naive and ss tls-obfs when shunt is not required" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const raw =
+        \\{"nodes":[
+        \\{"id":"1","type":6,"identity":"naive_id","shuntSupported":false},
+        \\{"id":"2","type":0,"identity":"ss_tls","shuntSupported":false},
+        \\{"id":"3","type":6,"identity":"naive_err","cfgErr":"bad"},
+        \\{"id":"4","type":6,"identity":"naive_ret","retired":true}
+        \\],"mainId":"1"}
+    ;
+    const dir = try Directory.init(a, try std.json.parseFromSliceLeaky(Value, a, raw, .{}));
+
+    var r1 = Reference{ .kind = "node", .cardId = "__main__", .ruleId = "", .active = true };
+    dir.resolvePrimary(&r1, "1", "naive_id", false);
+    try std.testing.expectEqual(Status.exact, r1.status);
+    try std.testing.expectEqualStrings("1", r1.nodeId);
+
+    var r1_shunt = Reference{ .kind = "node", .cardId = "__main__", .ruleId = "", .active = true };
+    dir.resolvePrimary(&r1_shunt, "1", "naive_id", true);
+    try std.testing.expectEqual(Status.unsupported, r1_shunt.status);
+
+    var r2 = Reference{ .kind = "node", .cardId = "__main__", .ruleId = "", .active = true };
+    dir.resolvePrimary(&r2, "2", "ss_tls", false);
+    try std.testing.expectEqual(Status.exact, r2.status);
+
+    var r3 = Reference{ .kind = "node", .cardId = "__main__", .ruleId = "", .active = true };
+    dir.resolvePrimary(&r3, "3", "naive_err", false);
+    try std.testing.expectEqual(Status.unsupported, r3.status);
+
+    var r4 = Reference{ .kind = "node", .cardId = "__main__", .ruleId = "", .active = true };
+    dir.resolvePrimary(&r4, "4", "naive_ret", false);
+    try std.testing.expectEqual(Status.unsupported, r4.status);
 }
