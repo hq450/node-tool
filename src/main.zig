@@ -8,7 +8,7 @@ const shunt_hot = @import("shunt_hot.zig");
 const ip_address = @import("ip_address.zig");
 const dns_joint_classify = @import("dns_joint_classify.zig");
 
-const app_version = "0.1.98";
+const app_version = "0.1.99";
 const webtest_cache_gen_rev = "20261228_xray_flat_settings";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -3176,9 +3176,113 @@ fn jsonCopyObjectFieldsExcept(target: *std.json.ObjectMap, src: std.json.ObjectM
     }
 }
 
+fn buildLegacyS3EndpointUrlAlloc(
+    arena: std.mem.Allocator,
+    raw_endpoint: []const u8,
+    bucket: []const u8,
+    path_style_false: bool,
+) ![]const u8 {
+    const ep = std.mem.trim(u8, raw_endpoint, " \t\r\n");
+    const b = std.mem.trim(u8, bucket, " \t\r\n");
+    if (ep.len == 0 or b.len == 0) return ep;
+    if (path_style_false) {
+        if (std.mem.indexOf(u8, ep, "://")) |scheme_end| {
+            const prefix = ep[0 .. scheme_end + 3];
+            const rest = ep[scheme_end + 3 ..];
+            if (rest.len > 0) {
+                return std.fmt.allocPrint(arena, "{s}{s}.{s}", .{ prefix, b, rest });
+            }
+        }
+    }
+    const trimmed = std.mem.trimRight(u8, ep, "/");
+    return std.fmt.allocPrint(arena, "{s}/{s}", .{ trimmed, b });
+}
+
+fn normalizeXdriveSettingsForModernXray(arena: std.mem.Allocator, ss_obj: *std.json.ObjectMap) !void {
+    const xd_ptr = ss_obj.getPtr("xdriveSettings") orelse return;
+    if (xd_ptr.* != .object) return;
+    const xd = &xd_ptr.object;
+
+    var svc: []const u8 = if (xd.get("service")) |sv| switch (sv) {
+        .string => sv.string,
+        else => "",
+    } else "";
+
+    // Xray v26.12.31 removed the legacy "Google Drive" alias in favor of "google-drive".
+    if (std.mem.eql(u8, svc, "Google Drive")) {
+        try xd.put("service", .{ .string = "google-drive" });
+        svc = "google-drive";
+    }
+
+    if (!std.mem.eql(u8, svc, "s3")) return;
+
+    const top_ep: []const u8 = if (xd.get("endpoint")) |ev| switch (ev) {
+        .string => std.mem.trim(u8, ev.string, " \t\r\n"),
+        else => "",
+    } else "";
+
+    var new_ep: []const u8 = "";
+    var remove_remote_folder = false;
+    var remove_empty_s3 = false;
+
+    if (xd.getPtr("s3")) |s3_ptr| {
+        if (s3_ptr.* == .object) {
+            const s3 = &s3_ptr.object;
+            const removed_ep = s3.fetchOrderedRemove("endpoint");
+            const removed_bucket = s3.fetchOrderedRemove("bucket");
+            const removed_ps = s3.fetchOrderedRemove("pathStyle");
+
+            const legacy_ep: []const u8 = if (removed_ep) |kv| switch (kv.value) {
+                .string => std.mem.trim(u8, kv.value.string, " \t\r\n"),
+                else => "",
+            } else "";
+            const legacy_bucket: []const u8 = if (removed_bucket) |kv| switch (kv.value) {
+                .string => std.mem.trim(u8, kv.value.string, " \t\r\n"),
+                else => "",
+            } else "";
+            const path_style_false = if (removed_ps) |kv| (kv.value == .bool and !kv.value.bool) else false;
+
+            if (top_ep.len == 0 and legacy_ep.len > 0) {
+                new_ep = try buildLegacyS3EndpointUrlAlloc(arena, legacy_ep, legacy_bucket, path_style_false);
+
+                // Legacy remoteFolder was the S3 object prefix; Xray v26.12.31 treats
+                // remoteFolder as an alias for endpoint, so move it to s3.prefix before mutating xd.
+                if (xd.get("remoteFolder")) |rf_val| {
+                    remove_remote_folder = true;
+                    if (rf_val == .string) {
+                        const rf = std.mem.trim(u8, rf_val.string, " \t\r\n");
+                        const has_prefix = if (s3.get("prefix")) |pv| (pv == .string and pv.string.len > 0) else false;
+                        if (rf.len > 0 and !has_prefix) {
+                            try s3.put("prefix", .{ .string = rf });
+                        }
+                    }
+                }
+            }
+            if (s3.count() == 0) {
+                remove_empty_s3 = true;
+            }
+        }
+    }
+
+    if (new_ep.len > 0) {
+        try xd.put("endpoint", .{ .string = new_ep });
+    }
+    if (remove_remote_folder) {
+        _ = xd.orderedRemove("remoteFolder");
+    }
+    if (remove_empty_s3) {
+        _ = xd.orderedRemove("s3");
+    }
+}
+
 fn normalizeRuntimeOutboundValue(arena: std.mem.Allocator, outbound_ptr: *std.json.Value, is_linux_26: bool) !void {
     if (outbound_ptr.* != .object) return;
     const obj = &outbound_ptr.object;
+    if (obj.getPtr("streamSettings")) |ss| {
+        if (ss.* == .object) {
+            try normalizeXdriveSettingsForModernXray(arena, &ss.object);
+        }
+    }
     if (is_linux_26) {
         if (obj.getPtr("sockopt")) |so| {
             if (so.* == .object) _ = so.object.orderedRemove("tcpFastOpen");
@@ -8018,10 +8122,20 @@ fn splitHostPortSlice(raw: []const u8) NodeEndpoint {
 fn extractUrlHostPort(raw: []const u8) NodeEndpoint {
     const s = std.mem.trim(u8, raw, " \t\r\n");
     var rest: []const u8 = "";
+    var default_port: []const u8 = "";
     if (s.len > 8 and std.ascii.eqlIgnoreCase(s[0..8], "https://")) {
         rest = s[8..];
     } else if (s.len > 7 and std.ascii.eqlIgnoreCase(s[0..7], "http://")) {
         rest = s[7..];
+    } else if (s.len > 11 and std.ascii.eqlIgnoreCase(s[0..11], "postgres://")) {
+        rest = s[11..];
+        default_port = "5432";
+    } else if (s.len > 8 and std.ascii.eqlIgnoreCase(s[0..8], "mysql://")) {
+        rest = s[8..];
+        default_port = "3306";
+    } else if (s.len > 8 and std.ascii.eqlIgnoreCase(s[0..8], "redis://")) {
+        rest = s[8..];
+        default_port = "6379";
     } else {
         return .{ .server = "", .port = "" };
     }
@@ -8030,7 +8144,11 @@ fn extractUrlHostPort(raw: []const u8) NodeEndpoint {
     if (std.mem.lastIndexOfScalar(u8, auth, '@')) |at_pos| {
         auth = auth[at_pos + 1 ..];
     }
-    return splitHostPortSlice(auth);
+    var hp = splitHostPortSlice(auth);
+    if (hp.server.len > 0 and hp.port.len == 0 and default_port.len > 0) {
+        hp.port = default_port;
+    }
+    return hp;
 }
 
 fn jsonScalarToText(arena: std.mem.Allocator, value: ?std.json.Value) []const u8 {
@@ -8072,6 +8190,18 @@ fn appendXdriveUrlEndpoints(arena: std.mem.Allocator, ob: std.json.ObjectMap, ou
     if (xd_val != .object) return;
     const xd = xd_val.object;
 
+    if (xd.get("endpoint")) |ep| {
+        if (ep == .string) {
+            const hp = extractUrlHostPort(ep.string);
+            if (hp.server.len > 0) try out.append(arena, hp);
+        }
+    }
+    if (xd.get("remoteFolder")) |rf| {
+        if (rf == .string) {
+            const hp = extractUrlHostPort(rf.string);
+            if (hp.server.len > 0) try out.append(arena, hp);
+        }
+    }
     if (xd.get("s3")) |s3_val| {
         if (s3_val == .object) {
             if (s3_val.object.get("endpoint")) |ep| {
@@ -11864,6 +11994,49 @@ test "wrapUserOutboundJsonAlloc flattens legacy vnext/servers/mux for Xray v26.1
     try collectNodeDirectDomains(arena, flat_node, &domains);
     try std.testing.expectEqual(@as(usize, 1), domains.items.len);
     try std.testing.expectEqualStrings("flat.example.org", domains.items[0]);
+
+    // 5. Legacy XDRIVE S3 (v26.12.22 s3.endpoint/bucket/pathStyle + remoteFolder) auto-upgrades to v26.12.31
+    const legacy_xdrive_s3 =
+        \\{"outbounds":[{"protocol":"vless","settings":{"address":"s3.example.com","port":443,"id":"11111111-2222-3333-4444-555555555555","encryption":"enc-key"},"streamSettings":{"network":"xdrive","security":"tls","xdriveSettings":{"service":"s3","remoteFolder":"fancyss/data","secrets":["AK","SK"],"s3":{"endpoint":"https://storage.example.com/","region":"us-east-1","bucket":"mybucket","pathStyle":true}}}}]}
+    ;
+    const upgraded_s3 = (try wrapUserOutboundJsonAlloc(a, legacy_xdrive_s3, "", "proxy12")).?;
+    defer a.free(upgraded_s3);
+    try std.testing.expect(std.mem.indexOf(u8, upgraded_s3, "\"endpoint\":\"https://storage.example.com/mybucket\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, upgraded_s3, "\"prefix\":\"fancyss/data\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, upgraded_s3, "\"region\":\"us-east-1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, upgraded_s3, "\"remoteFolder\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, upgraded_s3, "\"bucket\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, upgraded_s3, "\"pathStyle\"") == null);
+
+    // 6. Legacy XDRIVE S3 pathStyle=false -> virtual-hosted bucket URL & legacy "Google Drive" -> "google-drive"
+    const legacy_xdrive_vh =
+        \\{"outbounds":[{"protocol":"vless","settings":{"address":"s3.example.com","port":443,"id":"u","encryption":"enc"},"streamSettings":{"network":"xdrive","security":"tls","xdriveSettings":{"service":"s3","remoteFolder":"pref","secrets":["AK","SK"],"s3":{"endpoint":"https://s3.amazonaws.com","bucket":"my-bucket","pathStyle":false}}}}]}
+    ;
+    const upgraded_vh = (try wrapUserOutboundJsonAlloc(a, legacy_xdrive_vh, "", "proxy13")).?;
+    defer a.free(upgraded_vh);
+    try std.testing.expect(std.mem.indexOf(u8, upgraded_vh, "\"endpoint\":\"https://my-bucket.s3.amazonaws.com\"") != null);
+
+    const legacy_gd =
+        \\{"outbounds":[{"protocol":"vless","settings":{"address":"gd.example.com","port":443,"id":"u","encryption":"enc"},"streamSettings":{"network":"xdrive","security":"tls","xdriveSettings":{"service":"Google Drive","remoteFolder":"folder123","secrets":["c","s","r"]}}}]}
+    ;
+    const upgraded_gd = (try wrapUserOutboundJsonAlloc(a, legacy_gd, "", "proxy14")).?;
+    defer a.free(upgraded_gd);
+    try std.testing.expect(std.mem.indexOf(u8, upgraded_gd, "\"service\":\"google-drive\"") != null);
+
+    // 7. v26.12.31 XDRIVE top-level endpoint (S3 & DB) direct domain extraction
+    var xd_new_s3 = try parseNodeRecordFromRawJson(a,
+        \\{"_id":"106","type":"4","xray_use_json":"1","server":"","xray_json":"{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"address\":\"127.0.0.1\",\"port\":443,\"id\":\"u\",\"encryption\":\"enc\"},\"streamSettings\":{\"network\":\"xdrive\",\"xdriveSettings\":{\"service\":\"s3\",\"endpoint\":\"https://r2.example.net:8443/my-bucket\",\"secrets\":[\"ak\",\"sk\"]}}}]}"}
+    );
+    defer xd_new_s3.deinit(a);
+    try std.testing.expectEqualStrings("r2.example.net", xd_new_s3.server);
+    try std.testing.expectEqualStrings("8443", xd_new_s3.port);
+
+    var xd_db = try parseNodeRecordFromRawJson(a,
+        \\{"_id":"107","type":"4","xray_use_json":"1","server":"","xray_json":"{\"outbounds\":[{\"protocol\":\"vless\",\"settings\":{\"address\":\"127.0.0.1\",\"port\":443,\"id\":\"u\",\"encryption\":\"enc\"},\"streamSettings\":{\"network\":\"xdrive\",\"xdriveSettings\":{\"service\":\"db\",\"endpoint\":\"postgres://pg.example.org/mydb/objects\",\"secrets\":[\"u\",\"p\"]}}}]}"}
+    );
+    defer xd_db.deinit(a);
+    try std.testing.expectEqualStrings("pg.example.org", xd_db.server);
+    try std.testing.expectEqualStrings("5432", xd_db.port);
 }
 
 test "mieru native outbound generation, endpoint extraction, and chain eligibility" {
