@@ -202,7 +202,19 @@ fn initial(s: Store, source: Value) !Archive {
     try pair(a, r);
     return r;
 }
-fn advance(s: Store, r: *Archive, h: ?j.Head, doc: Value, discard: bool, catalog_overlay: ?Value) !void {
+fn applyCatalogOverlay(a: Allocator, snap: *Value, catalog_overlay: ?Value) !void {
+    const cat = catalog_overlay orelse return;
+    if (cat != .object) return error.InvalidCatalog;
+    for (cat.object.keys(), cat.object.values()) |key, v| {
+        if (!ctx.includes(&.{ "nodes", "presets", "rulesetRev", "catalogRev", "mainId", "mainMode", "proxyIpv6", "capabilities", "xrayLists" }, key)) return error.InvalidCatalog;
+        if (eq(key, "nodes")) {
+            const clean = try @import("shunt_catalog.zig").businessNodes(a, v);
+            try snap.object.put(key, clean);
+            if (!cat.object.contains("catalogRev")) _ = snap.object.orderedRemove("catalogRev");
+        } else try snap.object.put(key, v);
+    }
+}
+fn advance(s: Store, r: *Archive, h: ?j.Head, doc: Value, discard: bool, catalog_overlay: ?Value, partial_draft: bool) !void {
     const base = try revision(r.profiles);
     if (base >= 9007199254740991) return error.InvalidRevision;
     try valid(s.a, doc);
@@ -212,20 +224,11 @@ fn advance(s: Store, r: *Archive, h: ?j.Head, doc: Value, discard: bool, catalog
         // DNS options. Only discard explicitly reverts to the live context.
         const prev = try s.validate(if (discard) head.applied else head.saved);
         var snap = try required(prev, "snapshot");
-        if (!discard) if (catalog_overlay) |cat| {
-            if (cat != .object) return error.InvalidCatalog;
-            for (cat.object.keys(), cat.object.values()) |key, v| {
-                if (!ctx.includes(&.{ "nodes", "presets", "rulesetRev", "catalogRev", "mainId", "mainMode", "proxyIpv6", "capabilities", "xrayLists" }, key)) return error.InvalidCatalog;
-                if (eq(key, "nodes")) {
-                    const clean = try @import("shunt_catalog.zig").businessNodes(s.a, v);
-                    try snap.object.put(key, clean);
-                    if (!cat.object.contains("catalogRev")) _ = snap.object.orderedRemove("catalogRev");
-                } else try snap.object.put(key, v);
-            }
-        };
+        if (!discard) try applyCatalogOverlay(s.a, &snap, catalog_overlay);
         try snap.object.put("profiles", doc);
         if (!discard) try snap.object.put("customPresets", r.customPresets);
-        const ref = try s.generation(try value(s.a, .{ .snapshot = snap, .options = try required(prev, "options") }));
+        const body = try value(s.a, .{ .snapshot = snap, .options = try required(prev, "options") });
+        const ref = if (!discard and partial_draft) try s.draftGeneration(body) else try s.generation(body);
         var next = head;
         next.saved = ref;
         if (discard) next.applied = ref;
@@ -412,13 +415,16 @@ fn restoreArchive(s: Store, in: Value, w: *Writer) !void {
 }
 
 // One-way conversion under the installer lock. Rebind saved and applied
-// independently, keeping the existing node snapshots and service intent.
-fn rematerialize(s: Store, prior: j.Ref, doc: Value, entries: Value) !j.Ref {
+// independently, optionally refreshing the snapshot catalog when promoting
+// a verified stopped/suspended repair onto applied.
+fn rematerialize(s: Store, prior: j.Ref, doc: Value, entries: Value, catalog_overlay: ?Value, allow_partial: bool) !j.Ref {
     const prev = try s.validate(prior);
     var snap = try required(prev, "snapshot");
+    try applyCatalogOverlay(s.a, &snap, catalog_overlay);
     try snap.object.put("profiles", doc);
     try snap.object.put("customPresets", entries);
-    return s.generation(try value(s.a, .{ .snapshot = snap, .options = try required(prev, "options") }));
+    const body = try value(s.a, .{ .snapshot = snap, .options = try required(prev, "options") });
+    return if (allow_partial) s.draftGeneration(body) else s.generation(body);
 }
 
 fn updateManualGroupSelection(a: Allocator, doc: Value, gid: Text, sel: Value) !?Value {
@@ -486,13 +492,13 @@ fn manualSelect(s: Store, in: Value, original: Archive, head: ?j.Head, w: *Write
 
     var r = original;
     var next = prior;
-    next.applied = try rematerialize(s, prior.applied, new_applied, r.appliedCustomPresets.?);
+    next.applied = try rematerialize(s, prior.applied, new_applied, r.appliedCustomPresets.?, null, false);
     r.appliedProfiles = new_applied;
     if (eq(prior.applied.key, prior.saved.key)) {
         next.saved = next.applied;
         r.profiles = new_applied;
     } else if (try updateManualGroupSelection(a, original.profiles, gid, sel)) |new_saved| {
-        next.saved = try rematerialize(s, prior.saved, new_saved, r.customPresets);
+        next.saved = try rematerialize(s, prior.saved, new_saved, r.customPresets, null, true);
         r.profiles = new_saved;
     }
     r.appliedKey = next.applied.key;
@@ -532,9 +538,10 @@ fn normalize(s: Store, in: Value, original: Archive, head: ?j.Head, w: *Writer) 
     r.baseline = null;
     r.sealed = true;
     if (head) |prior| {
+        const cat = if (in.object.get("catalog")) |c| if (c == .null) null else c else null;
         var next = prior;
-        next.applied = try rematerialize(s, prior.applied, r.appliedProfiles.?, r.appliedCustomPresets.?);
-        next.saved = if (eq(prior.applied.key, prior.saved.key)) next.applied else try rematerialize(s, prior.saved, r.profiles, r.customPresets);
+        next.applied = try rematerialize(s, prior.applied, r.appliedProfiles.?, r.appliedCustomPresets.?, cat, false);
+        next.saved = if (eq(prior.applied.key, prior.saved.key)) next.applied else try rematerialize(s, prior.saved, r.profiles, r.customPresets, cat, true);
         next.previous = null;
         r.appliedKey = next.applied.key;
         r.savedKey = next.saved.key;
@@ -590,7 +597,7 @@ fn execute(s: Store, in: Value, op: Text, w: *Writer) !void {
             if (try revision(prev) == try revision(r.profiles)) return respond(w, r, "noop", false);
             const next = try revision(r.profiles) + 1;
             try prev.object.put("rev", .{ .integer = next });
-            try advance(s, &r, head, prev, true, null);
+            try advance(s, &r, head, prev, true, null, false);
         } else {
             if (in.object.get("customPresets")) |items| {
                 const empty = try parsed(a, "[]");
@@ -599,7 +606,8 @@ fn execute(s: Store, in: Value, op: Text, w: *Writer) !void {
                 r.customPresets = items;
             }
             const cat = if (in.object.get("catalog")) |c| if (c == .null) null else c else null;
-            try advance(s, &r, head, try required(in, "profiles"), false, cat);
+            const partial = try ctx.flag(in, "partialDraft", false);
+            try advance(s, &r, head, try required(in, "profiles"), false, cat, partial);
         }
         return respond(w, r, if (eq(op, "save")) "saved" else "discarded", false);
     }
@@ -621,4 +629,187 @@ pub fn run(s: Store, in: Value, op: Text, w: *Writer) !void {
         };
         return j.reply(w, .{ .ok = false, .status = status, .code = @errorName(err), .readOnly = true });
     };
+}
+
+test "archive-save partialDraft persists recoverable broken refs, rejects hard errors, and archive-normalize updates applied catalog" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const root_path = try std.fmt.allocPrint(a, "/tmp/fss-zig-archive-test-{d}", .{std.time.nanoTimestamp()});
+    defer std.fs.cwd().deleteTree(root_path) catch {};
+    const ledger_path = try std.fmt.allocPrint(a, "{s}/configs/fancyss/shunt-ledger", .{root_path});
+    try std.fs.cwd().makePath(ledger_path);
+    try std.posix.fchmodat(std.fs.cwd().fd, ledger_path, 0o700, 0);
+
+    const callJournal = struct {
+        fn exec(alloc: Allocator, dir: Text, req_json: Text) !Value {
+            const parsed_req = try std.json.parseFromSliceLeaky(Value, alloc, req_json, .{});
+            var out = std.Io.Writer.Allocating.init(alloc);
+            try j.run(alloc, parsed_req, dir, &out.writer);
+            return std.json.parseFromSliceLeaky(Value, alloc, out.written(), .{});
+        }
+    }.exec;
+
+    // 1. Install empty archive + save initial 2-vnode profiles (rev 2) + seed & init valid generation.
+    const inst = try callJournal(a, ledger_path, "{\"op\":\"archive-install\",\"source\":{\"source\":\"new\"}}");
+    try std.testing.expect(inst.object.get("ok").?.bool);
+
+    const init_profiles =
+        \\{"version":2,"rev":2,"updated_at":1,"default_acl_mode":"follow",
+        \\"default_gate":{"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":false,"quic_block":true},
+        \\"node_groups":[
+        \\  {"id":"grp_1","name":"G1","strategy":"manual","members":[{"node_id":"2","identity":"bbbb2222_22222222"}],"selected_member":{"node_id":"2","identity":"bbbb2222_22222222"}},
+        \\  {"id":"grp_2","name":"G2","strategy":"manual","members":[{"node_id":"2","identity":"bbbb2222_22222222"}],"selected_member":{"node_id":"2","identity":"bbbb2222_22222222"}}
+        \\],
+        \\"devices":[],"remaining_xray":{"rules":[
+        \\  {"id":"r1","name":"R1","enabled":true,"match_type":"custom","network":"tcp,udp","port":"","custom_domains":["example.com"],"custom_ips":[],"target":{"kind":"group","group_id":"grp_1"}},
+        \\  {"id":"r2","name":"R2","enabled":true,"match_type":"custom","network":"tcp,udp","port":"","custom_domains":["example.org"],"custom_ips":[],"target":{"kind":"group","group_id":"grp_2"}}
+        \\],"default_target":{"kind":"main"},"outbound_order":["main"],"global_ack":false,"global_ack_digest":""}}
+    ;
+    const pre_save = try callJournal(a, ledger_path, try std.fmt.allocPrint(a,
+        \\{{"op":"archive-save","baseRev":1,"profiles":{s}}}
+    , .{init_profiles}));
+    try std.testing.expect(pre_save.object.get("ok").?.bool);
+    const loaded_pre = try callJournal(a, ledger_path, "{\"op\":\"archive-load\"}");
+    const canonical_init_profiles = try std.json.Stringify.valueAlloc(a, loaded_pre.object.get("profiles").?, .{});
+
+    const init_snap_str = try std.fmt.allocPrint(a,
+        \\{{"mainMode":7,"mainId":"1","rulesetRev":"r1","proxyIpv6":false,
+        \\"capabilities":{{"arch":"aarch64","isLite":false,"ipv6Ready":false,"ipv6Deferred":false,"xtMacV4":true,"xtMacV6":false,"ipsetV6":false,"dnsPlan":"chinadns-ng","dnsGroupsUsed":0,"dnsGroupsMax":20,"supportedSidecars":[],"unsupportedProtocols":[]}},
+        \\"presets":[],"customPresets":[],"nodes":[
+        \\  {{"id":"1","type":4,"name":"US1","_source":"manual","_source_scope":"local","server":"1.1.1.1","port":"443","identity":"aaaa1111_11111111"}},
+        \\  {{"id":"2","type":4,"name":"JP1","_source":"manual","_source_scope":"local","server":"2.2.2.2","port":"443","identity":"bbbb2222_22222222"}}
+        \\],
+        \\"profiles":{s}}}
+    , .{canonical_init_profiles});
+    const seeded = try callJournal(a, ledger_path, try std.fmt.allocPrint(a,
+        \\{{"op":"seed","snapshot":{s},"options":{{"operation":"start","hot":true,"cron":0,"dns":0}}}}
+    , .{init_snap_str}));
+    const first_key = seeded.object.get("key").?.string;
+    const init_res = try callJournal(a, ledger_path, try std.fmt.allocPrint(a,
+        \\{{"op":"init","snapshot":{s},"options":{{"operation":"start","hot":true,"cron":0,"dns":0}},
+        \\"verified":{{"key":"{s}","pid":true,"listeners":true,"rules":true,"sets":true,"dns":true,"exit":true,"slots":true,"files":true}}}}
+    , .{ init_snap_str, first_key }));
+    try std.testing.expect(init_res.object.get("applied") != null);
+
+    // 2. Node 2 is deleted and Node 3 is added. Fixing G1 while G2 is still group_empty:
+    //    - Strict archive-save (without partialDraft) MUST fail ("review").
+    //    - archive-save WITH partialDraft:true MUST succeed ("saved").
+    const new_nodes =
+        \\[{"id":"1","type":4,"name":"US1","_source":"manual","_source_scope":"local","server":"1.1.1.1","port":"443","identity":"aaaa1111_11111111"},
+        \\ {"id":"3","type":4,"name":"SG1","_source":"manual","_source_scope":"local","server":"3.3.3.3","port":"443","identity":"cccc3333_33333333"}]
+    ;
+    const partial_profiles =
+        \\{"version":2,"rev":3,"updated_at":2,"default_acl_mode":"follow",
+        \\"default_gate":{"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":false,"quic_block":true},
+        \\"node_groups":[
+        \\  {"id":"grp_1","name":"G1","strategy":"manual","members":[{"node_id":"3","identity":"cccc3333_33333333"}],"selected_member":{"node_id":"3","identity":"cccc3333_33333333"}},
+        \\  {"id":"grp_2","name":"G2","strategy":"manual","members":[{"node_id":"2","identity":"bbbb2222_22222222"}],"selected_member":{"node_id":"2","identity":"bbbb2222_22222222"}}
+        \\],
+        \\"devices":[],"remaining_xray":{"rules":[
+        \\  {"id":"r1","name":"R1","enabled":true,"match_type":"custom","network":"tcp,udp","port":"","custom_domains":["example.com"],"custom_ips":[],"target":{"kind":"group","group_id":"grp_1"}},
+        \\  {"id":"r2","name":"R2","enabled":true,"match_type":"custom","network":"tcp,udp","port":"","custom_domains":["example.org"],"custom_ips":[],"target":{"kind":"group","group_id":"grp_2"}}
+        \\],"default_target":{"kind":"main"},"outbound_order":["main"],"global_ack":false,"global_ack_digest":""}}
+    ;
+    const strict_fail = try callJournal(a, ledger_path, try std.fmt.allocPrint(a,
+        \\{{"op":"archive-save","baseRev":2,"profiles":{s},"catalog":{{"nodes":{s}}}}}
+    , .{ partial_profiles, new_nodes }));
+    try std.testing.expect(!strict_fail.object.get("ok").?.bool);
+
+    const partial_ok = try callJournal(a, ledger_path, try std.fmt.allocPrint(a,
+        \\{{"op":"archive-save","baseRev":2,"partialDraft":true,"profiles":{s},"catalog":{{"nodes":{s}}}}}
+    , .{ partial_profiles, new_nodes }));
+    try std.testing.expect(partial_ok.object.get("ok").?.bool);
+    try std.testing.expectEqualStrings("saved", partial_ok.object.get("status").?.string);
+    try std.testing.expectEqual(@as(i64, 3), partial_ok.object.get("savedRev").?.integer);
+
+    // 3. Partial draft MUST still reject structural errors and non-recoverable plan hard errors (e.g. invalid_chain).
+    const bad_struct_profiles =
+        \\{"version":2,"rev":4,"updated_at":3,"default_acl_mode":"follow",
+        \\"default_gate":{"ingress_mode":"chnroute","ports":"custom","custom_ports":"999999","udp":false,"quic_block":true},
+        \\"node_groups":[
+        \\  {"id":"grp_1","name":"G1","strategy":"manual","members":[{"node_id":"3","identity":"cccc3333_33333333"}],"selected_member":{"node_id":"3","identity":"cccc3333_33333333"}},
+        \\  {"id":"grp_2","name":"G2","strategy":"manual","members":[{"node_id":"3","identity":"cccc3333_33333333"}],"selected_member":{"node_id":"3","identity":"cccc3333_33333333"}}
+        \\],
+        \\"devices":[],"remaining_xray":{"rules":[],"default_target":{"kind":"main"},"outbound_order":["main"],"global_ack":false,"global_ack_digest":""}}
+    ;
+    const struct_fail = try callJournal(a, ledger_path, try std.fmt.allocPrint(a,
+        \\{{"op":"archive-save","baseRev":3,"partialDraft":true,"profiles":{s},"catalog":{{"nodes":{s}}}}}
+    , .{ bad_struct_profiles, new_nodes }));
+    try std.testing.expect(!struct_fail.object.get("ok").?.bool);
+
+    const bad_chain_nodes =
+        \\[{"id":"1","type":4,"name":"US1","_source":"manual","_source_scope":"local","server":"1.1.1.1","port":"443","identity":"aaaa1111_11111111"},
+        \\ {"id":"3","type":4,"name":"SG1","_source":"manual","_source_scope":"local","server":"3.3.3.3","port":"443","identity":"cccc3333_33333333"},
+        \\ {"id":"4","type":10,"name":"BadChain","_source":"manual","_source_scope":"local","chain_relay_id":"3","chain_relay_identity":"cccc3333_33333333","chain_landing_id":"3","chain_landing_identity":"cccc3333_33333333","identity":"eeee4444_44444444"}]
+    ;
+    const bad_chain_profiles =
+        \\{"version":2,"rev":4,"updated_at":3,"default_acl_mode":"follow",
+        \\"default_gate":{"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":false,"quic_block":true},
+        \\"node_groups":[],
+        \\"devices":[],"remaining_xray":{"rules":[
+        \\  {"id":"r1","name":"R1","enabled":true,"match_type":"custom","network":"tcp,udp","port":"","custom_domains":["example.com"],"custom_ips":[],"target":{"kind":"node","node_id":"4","identity":"eeee4444_44444444"}}
+        \\],"default_target":{"kind":"main"},"outbound_order":["main"],"global_ack":false,"global_ack_digest":""}}
+    ;
+    const chain_fail = try callJournal(a, ledger_path, try std.fmt.allocPrint(a,
+        \\{{"op":"archive-save","baseRev":3,"partialDraft":true,"profiles":{s},"catalog":{{"nodes":{s}}}}}
+    , .{ bad_chain_profiles, bad_chain_nodes }));
+    try std.testing.expect(!chain_fail.object.get("ok").?.bool);
+
+    // 4. Now fix G2 as well -> strict save succeeds -> archive-normalize WITH catalog overlay updates applied.
+    const fixed_profiles_saved =
+        \\{"version":2,"rev":4,"updated_at":3,"default_acl_mode":"follow",
+        \\"default_gate":{"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":false,"quic_block":true},
+        \\"node_groups":[
+        \\  {"id":"grp_1","name":"G1","strategy":"manual","members":[{"node_id":"3","identity":"cccc3333_33333333"}],"selected_member":{"node_id":"3","identity":"cccc3333_33333333"}},
+        \\  {"id":"grp_2","name":"G2","strategy":"manual","members":[{"node_id":"3","identity":"cccc3333_33333333"}],"selected_member":{"node_id":"3","identity":"cccc3333_33333333"}}
+        \\],
+        \\"devices":[],"remaining_xray":{"rules":[
+        \\  {"id":"r1","name":"R1","enabled":true,"match_type":"custom","network":"tcp,udp","port":"","custom_domains":["example.com"],"custom_ips":[],"target":{"kind":"group","group_id":"grp_1"}},
+        \\  {"id":"r2","name":"R2","enabled":true,"match_type":"custom","network":"tcp,udp","port":"","custom_domains":["example.org"],"custom_ips":[],"target":{"kind":"group","group_id":"grp_2"}}
+        \\],"default_target":{"kind":"main"},"outbound_order":["main"],"global_ack":false,"global_ack_digest":""}}
+    ;
+    const fixed_profiles_applied =
+        \\{"version":2,"rev":2,"updated_at":3,"default_acl_mode":"follow",
+        \\"default_gate":{"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":false,"quic_block":true},
+        \\"node_groups":[
+        \\  {"id":"grp_1","name":"G1","strategy":"manual","members":[{"node_id":"3","identity":"cccc3333_33333333"}],"selected_member":{"node_id":"3","identity":"cccc3333_33333333"}},
+        \\  {"id":"grp_2","name":"G2","strategy":"manual","members":[{"node_id":"3","identity":"cccc3333_33333333"}],"selected_member":{"node_id":"3","identity":"cccc3333_33333333"}}
+        \\],
+        \\"devices":[],"remaining_xray":{"rules":[
+        \\  {"id":"r1","name":"R1","enabled":true,"match_type":"custom","network":"tcp,udp","port":"","custom_domains":["example.com"],"custom_ips":[],"target":{"kind":"group","group_id":"grp_1"}},
+        \\  {"id":"r2","name":"R2","enabled":true,"match_type":"custom","network":"tcp,udp","port":"","custom_domains":["example.org"],"custom_ips":[],"target":{"kind":"group","group_id":"grp_2"}}
+        \\],"default_target":{"kind":"main"},"outbound_order":["main"],"global_ack":false,"global_ack_digest":""}}
+    ;
+    const full_save = try callJournal(a, ledger_path, try std.fmt.allocPrint(a,
+        \\{{"op":"archive-save","baseRev":3,"profiles":{s},"catalog":{{"nodes":{s}}}}}
+    , .{ fixed_profiles_saved, new_nodes }));
+    try std.testing.expect(full_save.object.get("ok").?.bool);
+
+    const norm = try callJournal(a, ledger_path, try std.fmt.allocPrint(a,
+        \\{{"op":"archive-normalize","baseRev":4,"profiles":{s},"appliedProfiles":{s},"customPresets":[],"appliedCustomPresets":[],"catalog":{{"nodes":{s}}}}}
+    , .{ fixed_profiles_saved, fixed_profiles_applied, new_nodes }));
+    try std.testing.expect(norm.object.get("ok").?.bool);
+    try std.testing.expectEqualStrings("normalized", norm.object.get("status").?.string);
+
+    // Verify applied snapshot now holds node 3 (live catalog) and repaired groups!
+    const loaded_applied = try callJournal(a, ledger_path, "{\"op\":\"load\",\"side\":\"applied\"}");
+    const app_nodes = loaded_applied.object.get("snapshot").?.object.get("nodes").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), app_nodes.len);
+    try std.testing.expectEqualStrings("3", app_nodes[1].object.get("id").?.string);
+
+    // 5. Offline manual node edit (node 3 IP/identity changed) -> catalog-rebase-offline rotates applied+saved cleanly.
+    const edited_nodes =
+        \\[{"id":"1","type":4,"name":"US1","_source":"manual","_source_scope":"local","server":"1.1.1.1","port":"443","identity":"aaaa1111_11111111"},
+        \\ {"id":"3","type":4,"name":"SG1-v2","_source":"manual","_source_scope":"local","server":"4.4.4.4","port":"8443","identity":"dddd4444_44444444"}]
+    ;
+    const rebased = try callJournal(a, ledger_path, try std.fmt.allocPrint(a,
+        \\{{"op":"catalog-rebase-offline","catalog":{{"nodes":{s}}}}}
+    , .{edited_nodes}));
+    try std.testing.expect(rebased.object.get("ok").?.bool);
+    try std.testing.expectEqualStrings("rebased", rebased.object.get("status").?.string);
+    const after_applied = try callJournal(a, ledger_path, "{\"op\":\"load\",\"side\":\"applied\"}");
+    const g1_mem = after_applied.object.get("snapshot").?.object.get("profiles").?.object.get("node_groups").?.array.items[0].object.get("members").?.array.items[0];
+    try std.testing.expectEqualStrings("dddd4444_44444444", g1_mem.object.get("identity").?.string);
 }

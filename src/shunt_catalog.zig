@@ -165,6 +165,32 @@ pub fn subIdentityRotated(a: Allocator, old: Value, new: Value) !bool {
     return true;
 }
 
+fn isManualLocal(row: Value) !bool {
+    if (row != .object) return false;
+    const src = try read(row, "_source", "");
+    if (src.len == 0 or eq(src, "subscribe")) return false;
+    if ((try read(row, "_profile_id", "")).len != 0) return false;
+    const scope = try read(row, "_source_scope", "");
+    if (scope.len != 0 and !eq(scope, "local")) return false;
+    return true;
+}
+
+/// Allow in-place edits of a local/manual (non-subscribe) node with the same numeric ID
+/// to rotate its identity smoothly across strategy rules, virtual nodes, chains, and main.
+pub fn manualIdentityRotated(a: Allocator, old: Value, new: Value) !bool {
+    if (!try isManualLocal(old) or !try isManualLocal(new)) return false;
+    const old_id = get(old, "id");
+    const new_id = get(new, "id");
+    if (old_id.len == 0 or !eq(old_id, new_id)) return false;
+    const k = profile.number(new.object.get("type") orelse Value.null);
+    if (k == 10) {
+        return (try read(new, "chain_relay_id", "")).len != 0 and
+            (try read(new, "chain_landing_id", "")).len != 0;
+    }
+    const ep = app.effectiveEndpointValue(a, new);
+    return ep.server.len != 0 and ep.port.len != 0;
+}
+
 fn rotateTarget(t: *Value, id: Text, new_id: Text, was: Text, now: Text) !void {
     if (eq(get(t.*, "kind"), "node") and eq(try read(t.*, "identity", ""), was)) {
         const cur_id = try read(t.*, "node_id", "");
@@ -270,7 +296,10 @@ fn rotate(a: Allocator, doc: *Value, snap: *Value, old: Value, dir: refs.Directo
         const unique_prim = pkey.len != 0 and (old_prim_counts.get(pkey) orelse 0) == 1 and (new_prim_counts.get(pkey) orelse 0) == 1;
         var matched: ?Value = null;
         if (find(try required(snap.*, "nodes"), id)) |same_id| {
-            if (try sniOnly(a, row, same_id) or (unique_prim and try subIdentityRotated(a, row, same_id))) {
+            if (try sniOnly(a, row, same_id) or
+                (unique_prim and try subIdentityRotated(a, row, same_id)) or
+                try manualIdentityRotated(a, row, same_id))
+            {
                 matched = same_id;
             }
         }
@@ -462,10 +491,21 @@ fn project(audit: *Audit, gen: Value, side: Text, in: Value, query: Value, fallb
     return .{ .input = try pack(a, .{ .snapshot = snap, .options = try required(gen, "options") }), .changed = changed };
 }
 
-fn generation(s: Store, row: Projection, rev: i64) !journal.Ref {
+fn generation(s: Store, row: Projection, rev: i64, allow_partial: bool) !journal.Ref {
     var body = row.input;
     try body.object.getPtr("snapshot").?.object.getPtr("profiles").?.object.put("rev", .{ .integer = rev });
-    return s.generation(body);
+    return if (allow_partial) s.draftGeneration(body) else s.generation(body);
+}
+
+fn isExistingPartialDraft(a: Allocator, gen: Value) !bool {
+    const built = try planner.build(a, try required(gen, "snapshot"));
+    if (built != .compiled) return false;
+    if (built.compiled.plan.ok and built.compiled.plan.routingCompiled) return false;
+    if (built.compiled.plan.errors.len == 0) return false;
+    for (built.compiled.plan.errors) |e| {
+        if (!journal.isRecoverableDraftError(e.code)) return false;
+    }
+    return true;
 }
 fn clear(s: Store, h: journal.Head) !void {
     try s.dir.deleteFile(pending);
@@ -510,10 +550,11 @@ pub fn run(s: Store, in: Value, op: Text, w: *std.Io.Writer) !void {
         return reply(w, .{ .ok = true, .status = "applied", .savedRev = x.next.saved.rev, .appliedRev = x.next.applied.rev });
     }
     if (job != null) return error.RecoveryRequired;
-    if (!ctx.includes(&.{ "usage", "check", "stage", "prepare" }, op)) return error.InvalidOperation;
+    if (!ctx.includes(&.{ "usage", "check", "stage", "prepare", "rebase-offline" }, op)) return error.InvalidOperation;
     try archive.guard(s, h, "catalog", in);
     const usage = eq(op, "usage");
     const preparing = eq(op, "prepare");
+    const rebase_offline = eq(op, "rebase-offline");
     const query = if (usage) try required(in, "query") else Value.null;
     if (usage and (query != .object or !ctx.includes(&.{ "node", "preset" }, try read(query, "kind", "")) or (try read(query, "id", "")).len == 0)) return error.InvalidQuery;
     const running = try s.validate(h.applied);
@@ -567,6 +608,7 @@ pub fn run(s: Store, in: Value, op: Text, w: *std.Io.Writer) !void {
     const live = try project(&audit, running, "applied", eff_in, query, null);
     const separate = !eq(h.saved.key, h.applied.key);
     var draft = live;
+    var draft_partial = false;
     if (separate) {
         const saved = try s.validate(h.saved);
         var draft_in = eff_in;
@@ -578,16 +620,40 @@ pub fn run(s: Store, in: Value, op: Text, w: *std.Io.Writer) !void {
                 draft_in = try pack(a, eff_in);
                 _ = draft_in.object.getPtr("catalog").?.object.orderedRemove("customPresets");
             }
+            draft_partial = try isExistingPartialDraft(a, saved);
         }
         const live_main_id: ?Text = if (query == .null and !audit.blocked) get(try required(live.input, "snapshot"), "mainId") else null;
-        draft = try project(&audit, saved, "saved", draft_in, query, live_main_id);
+        if (draft_partial and !usage) {
+            // A pre-existing partial draft (user mid-repair across tabs) must not block
+            // catalog projection or restart of a healthy applied generation.
+            var draft_audit = Audit{ .a = a };
+            draft = try project(&draft_audit, saved, "saved", draft_in, query, live_main_id);
+        } else {
+            draft = try project(&audit, saved, "saved", draft_in, query, live_main_id);
+        }
     }
     const changed = live.changed or draft.changed;
     if (!usage and !audit.blocked and changed) {
-        for ([_]Projection{ live, draft }, 0..) |row, i| {
-            if (i == 1 and !separate) break;
-            const built = try planner.build(a, try required(row.input, "snapshot"));
-            if (built != .compiled or !built.compiled.plan.ok or !built.compiled.plan.routingCompiled) audit.blocked = true;
+        const live_built = try planner.build(a, try required(live.input, "snapshot"));
+        if (live_built != .compiled or !live_built.compiled.plan.ok or !live_built.compiled.plan.routingCompiled) {
+            audit.blocked = true;
+        }
+        if (separate and !audit.blocked) {
+            const draft_built = try planner.build(a, try required(draft.input, "snapshot"));
+            if (draft_built != .compiled) {
+                audit.blocked = true;
+            } else if (!draft_built.compiled.plan.ok or !draft_built.compiled.plan.routingCompiled) {
+                if (!draft_partial or draft_built.compiled.plan.errors.len == 0) {
+                    audit.blocked = true;
+                } else {
+                    for (draft_built.compiled.plan.errors) |e| {
+                        if (!journal.isRecoverableDraftError(e.code)) {
+                            audit.blocked = true;
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
     const report = .{ .moved = audit.moved, .unresolved = audit.unresolved, .separate = separate, .hits = audit.hits.items };
@@ -597,10 +663,19 @@ pub fn run(s: Store, in: Value, op: Text, w: *std.Io.Writer) !void {
         const status: Text = if (audit.blocked) "blocked" else if (changed) "changed" else "noop";
         return reply(w, .{ .ok = !audit.blocked, .status = status, .ticket = ticket, .report = report, .savedRev = h.saved.rev, .appliedRev = h.applied.rev });
     }
-    if (!preparing and (!eq(ticket, try read(in, "ticket", "")) or h.saved.rev > 9007199254740989)) return error.RevisionConflict;
     if (h.saved.rev > 9007199254740989) return error.RevisionConflict;
-    const nextLive = try generation(s, live, h.saved.rev + 1);
-    const nextDraft = if (separate) try generation(s, draft, h.saved.rev + 2) else nextLive;
+    if (rebase_offline) {
+        const nextLive = try generation(s, live, h.saved.rev + 1, false);
+        const nextDraft = if (separate) try generation(s, draft, h.saved.rev + 2, draft_partial) else nextLive;
+        const next = journal.Head{ .applied = nextLive, .saved = nextDraft, .previous = h.applied, .commitId = ticket };
+        try s.write("state.json", next);
+        try archive.reflect(s, next);
+        try journal.gc(s, next);
+        return reply(w, .{ .ok = true, .status = "rebased", .savedRev = next.saved.rev, .appliedRev = next.applied.rev, .report = report });
+    }
+    if (!preparing and !eq(ticket, try read(in, "ticket", ""))) return error.RevisionConflict;
+    const nextLive = try generation(s, live, h.saved.rev + 1, false);
+    const nextDraft = if (separate) try generation(s, draft, h.saved.rev + 2, draft_partial) else nextLive;
     const next = journal.Head{ .applied = nextLive, .saved = nextDraft, .previous = h.applied, .commitId = ticket };
     try s.write(pending, Job{ .prior = h, .next = next, .ticket = ticket });
     if (preparing) {
@@ -642,6 +717,68 @@ test "subIdentityRotated allows same subscription profile+name+primary server ch
     try std.testing.expect(try subIdentityRotated(a, old_sub, new_sub));
     try std.testing.expect(!try subIdentityRotated(a, old_sub, diff_prof));
     try std.testing.expect(!try subIdentityRotated(a, old_sub, manual_row));
+}
+
+test "manualIdentityRotated rotates in-place manual node edits across devices, remaining_xray, node_groups, and chains" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const old_manual = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"id":"5","type":4,"name":"SelfUS-Old","_source":"manual","_source_scope":"local","server":"1.2.3.4","port":"443","identity":"aaaa1111_bbbb2222"}
+    , .{});
+    const new_manual = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"id":"5","type":4,"name":"SelfUS-New","_source":"manual","_source_scope":"local","server":"5.6.7.8","port":"8443","identity":"cccc3333_dddd4444"}
+    , .{});
+    const diff_id_manual = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"id":"6","type":4,"name":"SelfUS-New","_source":"manual","_source_scope":"local","server":"5.6.7.8","port":"8443","identity":"cccc3333_dddd4444"}
+    , .{});
+    const sub_same_id = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"id":"5","type":4,"name":"SubUS","_source":"subscribe","_profile_id":"p1","server":"5.6.7.8","port":"8443","identity":"cccc3333_dddd4444"}
+    , .{});
+
+    try std.testing.expect(try manualIdentityRotated(a, old_manual, new_manual));
+    try std.testing.expect(!try manualIdentityRotated(a, old_manual, diff_id_manual));
+    try std.testing.expect(!try manualIdentityRotated(a, old_manual, sub_same_id));
+    try std.testing.expect(!try manualIdentityRotated(a, sub_same_id, new_manual));
+
+    // Full projection: manual node #5 edited in place (name + server + port + identity changed)
+    // rotates references in remaining_xray rules, devices, node_groups (members/selected/fallback), and main.
+    const old_gen = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"snapshot":{"mainMode":7,"mainId":"5","rulesetRev":"r1","proxyIpv6":false,
+        \\"capabilities":{"arch":"aarch64","isLite":false,"ipv6Ready":false,"ipv6Deferred":false,"xtMacV4":true,"xtMacV6":false,"ipsetV6":false,"dnsPlan":"chinadns-ng","dnsGroupsUsed":0,"dnsGroupsMax":20,"supportedSidecars":[],"unsupportedProtocols":[]},
+        \\"presets":[],"nodes":[
+        \\  {"id":"5","type":4,"name":"SelfUS-Old","_source":"manual","_source_scope":"local","server":"1.2.3.4","port":"443","identity":"aaaa1111_bbbb2222"},
+        \\  {"id":"9","type":4,"name":"BackupJP","_source":"manual","_source_scope":"local","server":"9.9.9.9","port":"443","identity":"eeee5555_ffff6666"}
+        \\],
+        \\"profiles":{"version":2,"rev":1,"updated_at":1,"default_acl_mode":"follow",
+        \\"default_gate":{"ingress_mode":"chnroute","ports":"all","custom_ports":"","udp":false,"quic_block":true},
+        \\"node_groups":[{"id":"grp_self","name":"SelfPool","strategy":"manual","members":[{"node_id":"5","identity":"aaaa1111_bbbb2222","label_snapshot":"SelfUS-Old"}],"selected_member":{"node_id":"5","identity":"aaaa1111_bbbb2222","label_snapshot":"SelfUS-Old"},"fallback_mode":"node","fallback_target":{"kind":"node","node_id":"5","identity":"aaaa1111_bbbb2222","label_snapshot":"SelfUS-Old"}}],
+        \\"devices":[],"remaining_xray":{"rules":[{"id":"r1","name":"Custom","enabled":true,"match_type":"custom","network":"tcp,udp","port":"","custom_domains":["example.com"],"custom_ips":[],"target":{"kind":"node","node_id":"5","identity":"aaaa1111_bbbb2222"}}],"default_target":{"kind":"main"},"outbound_order":["main","node:5@aaaa1111_bbbb2222"],"global_ack":false,"global_ack_digest":""}}},
+        \\"options":{"operation":"apply","hot":true,"cron":0,"dns":0}}
+    , .{});
+    const req = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"catalog":{"nodes":[
+        \\  {"id":"5","type":4,"name":"SelfUS-New","_source":"manual","_source_scope":"local","server":"5.6.7.8","port":"8443","identity":"cccc3333_dddd4444"},
+        \\  {"id":"9","type":4,"name":"BackupJP","_source":"manual","_source_scope":"local","server":"9.9.9.9","port":"443","identity":"eeee5555_ffff6666"}
+        \\]}}
+    , .{});
+    var audit = Audit{ .a = a };
+    const res = try project(&audit, old_gen, "applied", req, Value.null, null);
+    try std.testing.expect(!audit.blocked);
+    try std.testing.expect(res.changed);
+    const snap = try required(res.input, "snapshot");
+    const doc = try required(snap, "profiles");
+    const rule_target = doc.object.get("remaining_xray").?.object.get("rules").?.array.items[0].object.get("target").?;
+    try std.testing.expectEqualStrings("cccc3333_dddd4444", try read(rule_target, "identity", ""));
+    const grp = doc.object.get("node_groups").?.array.items[0];
+    const mem = grp.object.get("members").?.array.items[0];
+    try std.testing.expectEqualStrings("cccc3333_dddd4444", try read(mem, "identity", ""));
+    try std.testing.expectEqualStrings("SelfUS-New", try read(mem, "label_snapshot", ""));
+    try std.testing.expectEqualStrings("cccc3333_dddd4444", try read(grp.object.get("selected_member").?, "identity", ""));
+    try std.testing.expectEqualStrings("cccc3333_dddd4444", try read(grp.object.get("fallback_target").?, "identity", ""));
+    const order = doc.object.get("remaining_xray").?.object.get("outbound_order").?.array.items;
+    try std.testing.expectEqualStrings("node:5@cccc3333_dddd4444", order[1].string);
 }
 
 test "project switchMain handles deleted/replaced main, post-rotation identity, and separate saved draft" {

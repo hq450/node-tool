@@ -177,6 +177,14 @@ pub const Store = struct {
     }
 
     pub fn generation(s: Store, in: Value) !Ref {
+        return s.materializeGeneration(in, false);
+    }
+
+    pub fn draftGeneration(s: Store, in: Value) !Ref {
+        return s.materializeGeneration(in, true);
+    }
+
+    fn materializeGeneration(s: Store, in: Value, allow_partial: bool) !Ref {
         const snap = try auth.snapshot(s.a, try required(in, "snapshot"));
         const options = try required(in, "options");
         if (options != .object) return error.InvalidOptions;
@@ -184,7 +192,12 @@ pub const Store = struct {
             .failure => return error.InvalidCandidate,
             .compiled => |c| c,
         };
-        if (!compiled.plan.ok or !compiled.plan.routingCompiled) return error.InvalidCandidate;
+        if (!compiled.plan.ok or !compiled.plan.routingCompiled) {
+            if (!allow_partial or compiled.plan.errors.len == 0) return error.InvalidCandidate;
+            for (compiled.plan.errors) |e| {
+                if (!isRecoverableDraftError(e.code)) return error.InvalidCandidate;
+            }
+        }
         const stamp = try auth.stamp(s.a, snap, &compiled);
         const payload = .{ .snapshot = snap, .options = options, .slots = compiled.plan.slots, .binding = stamp.binding, .rulesetRev = compiled.plan.rulesetRev };
         // Store JSON values in their decoded form so a readback hashes the
@@ -197,6 +210,20 @@ pub const Store = struct {
         return ref;
     }
 };
+
+pub fn isRecoverableDraftError(code: Text) bool {
+    return ctx.includes(&.{
+        "missing",
+        "group_empty",
+        "group_fallback_missing",
+        "main_group_missing",
+        "main_unavailable",
+        "chain_endpoint",
+        "unsupported_node",
+        "unresolved_preset",
+        "routing_unresolved",
+    }, code);
+}
 
 pub fn reply(w: *std.Io.Writer, value: anytype) !void {
     try std.json.Stringify.value(value, .{}, w);

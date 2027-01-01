@@ -8,7 +8,7 @@ const shunt_hot = @import("shunt_hot.zig");
 const ip_address = @import("ip_address.zig");
 const dns_joint_classify = @import("dns_joint_classify.zig");
 
-const app_version = "0.1.102";
+const app_version = "0.1.103";
 const webtest_cache_gen_rev = "20261228_xray_flat_settings";
 const skipd_socket_path_default = "/tmp/.skipd_server_sock";
 const skipd_magic = "magicv1 ";
@@ -12164,5 +12164,6 @@ test "wireguard xray json outbound generation, endpoint extraction, and chain el
 
 test {
     _ = @import("shunt_catalog.zig");
+    _ = @import("shunt_archive.zig");
     _ = @import("dns_joint_classify.zig");
 }
